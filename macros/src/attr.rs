@@ -12,27 +12,41 @@ use crate::crate_path::resolve_root_str;
 pub enum MetaInfoValue {
     Ident(Ident),
     Str(LitStr),
+    Nested(Ident, Vec<MetaInfoValue>),
 }
 impl Parse for MetaInfoValue {
     fn parse(input: syn::parse::ParseStream) -> Result<Self> {
         if input.peek(LitStr) {
             Ok(Self::Str(input.parse()?))
+        } else if input.peek(Ident) && input.peek2(syn::token::Paren) {
+            let name: Ident = input.parse()?;
+            let content;
+            parenthesized!(content in input);
+            let args = content.parse_terminated(MetaInfoValue::parse, Token![,])?;
+            Ok(Self::Nested(name, args.into_iter().collect()))
         } else {
             Ok(Self::Ident(input.parse()?))
         }
     }
 }
 impl MetaInfoValue {
-    fn text(&self) -> String {
+    fn texts(&self, out: &mut Vec<String>) {
         match self {
-            Self::Ident(i) => i.to_string(),
-            Self::Str(s) => s.value(),
+            Self::Ident(i) => out.push(i.to_string()),
+            Self::Str(s) => out.push(s.value()),
+            Self::Nested(name, args) => {
+                out.push(name.to_string());
+                for arg in args {
+                    arg.texts(out);
+                }
+            }
         }
     }
     fn span(&self) -> Span {
         match self {
             Self::Ident(i) => i.span(),
             Self::Str(s) => s.span(),
+            Self::Nested(name, _) => name.span(),
         }
     }
 }
@@ -44,12 +58,17 @@ pub struct MetaInfoFlag {
 impl MetaInfoFlag {
     pub fn into_tokens(self) -> TokenStream {
         let name = self.name.to_string();
-        let values = self.values.into_iter().map(|v| {
-            let text = v.text();
-            LitStr::new(&text, v.span())
-        });
+        let mut strings = Vec::new();
+        for v in self.values.into_iter() {
+            let span = v.span();
+            let mut texts = Vec::new();
+            v.texts(&mut texts);
+            for text in texts {
+                strings.push(LitStr::new(&text, span));
+            }
+        }
         quote! {
-            (#name, &[#(#values),*])
+            (#name, &[#(#strings),*])
         }
     }
 }

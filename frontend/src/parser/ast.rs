@@ -775,18 +775,7 @@ impl TypeFnParam {
         }
     }
     pub fn lower(name: Name, desc: TypeDesc) -> Self {
-        let lowered: Option<Kind<NoExt>> = match &desc {
-            TypeDesc::Pure(ty) => Some(Kind::OfType(ty.clone())),
-            TypeDesc::AnyType(_) => Some(Kind::AnyType),
-            TypeDesc::ShapeType(shape, args, _) if args.is_empty() => {
-                Some(Kind::Shape(*shape, [].into()))
-            }
-            TypeDesc::ConstLit(bound, _) => bound.as_deref().and_then(|b| match b {
-                TypeDesc::Pure(ty) => Some(Kind::LiteralType(ty.clone())),
-                _ => None,
-            }),
-            _ => None,
-        };
+        let lowered = desc.kind_of();
         match lowered {
             Some(kind) => TypeFnParam::Kinded(name, kind, None),
             None => TypeFnParam::Typed(name, desc, None),
@@ -1210,6 +1199,30 @@ impl TypeDesc {
             TypeDesc::Union(types) | TypeDesc::TypeTuple(types, _) => {
                 types.iter().find_map(TypeDesc::span)
             }
+            _ => None,
+        }
+    }
+
+    pub fn kind_of(&self) -> Option<Kind<NoExt>> {
+        match self {
+            Self::AnyType(_) => Some(Kind::AnyType),
+            Self::ConstLit(Some(cl), _) => match &**cl {
+                Self::Pure(ty) => Some(Kind::LiteralType(ty.clone())),
+                _ => None,
+            },
+            Self::FnLit(..) => Some(Kind::TypeFn(None)),
+            Self::ShapeType(ks, inner, _) => Some(Kind::Shape(
+                *ks,
+                inner
+                    .iter()
+                    .map(TypeDesc::kind_of)
+                    .map(|m| match m {
+                        Some(m) => m,
+                        None => Kind::AnyType,
+                    })
+                    .collect(),
+            )),
+            Self::Pure(ty) => Some(Kind::OfType(ty.clone())),
             _ => None,
         }
     }

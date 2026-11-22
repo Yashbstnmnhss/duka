@@ -2,7 +2,7 @@ use crate::parser::ast::Attrs;
 use duka_shared::{
     attributes::{AttrError, AttrReturns, AttrUsage, Attribute, Attributes},
     constants::catt,
-    effects::{EFFECT_ATOMS, Effect, EffectSet},
+    effects::{EFFECT_ATOMS, Effect, EffectParam, EffectSet},
     errors::Span,
     utils::{OrError, TryDo},
     value::AttrValue,
@@ -60,6 +60,17 @@ pub fn get_effects(attrs: &Attrs) -> TryDo<EffectSet, (String, String, Span)> {
                             format!("{} is marked and denied at once", effect.name()),
                             *key_span,
                         ));
+                    }
+                    let values = match value {
+                        AttrValue::Single(v) => vec![v],
+                        AttrValue::Many(vs) => vs.iter().collect(),
+                    };
+                    for value in values {
+                        if let Some(text) = value.eval_to_str()
+                            && let Some(param) = EffectParam::parse(text.as_ref())
+                        {
+                            effect_set.with_param(param);
+                        }
                     }
                 }
                 None => {

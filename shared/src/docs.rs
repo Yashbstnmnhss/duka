@@ -558,6 +558,7 @@ impl DocType {
             DocType::Param(name) => Type::Param((*name).into()),
             DocType::UserData(name) => Type::UserData {
                 name: (*name).into(),
+                mt: None,
             },
             DocType::Named(name, args) => {
                 let args: Vec<Type> = args
@@ -719,7 +720,7 @@ impl Display for DocType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effects::{Effect, EffectSet};
+    use crate::effects::{Effect, EffectFlags, EffectParam, EffectParamFlags, EffectSet};
 
     #[test]
     fn doc_type_function_carries_vararg_flags() {
@@ -774,9 +775,43 @@ mod tests {
         assert_eq!(
             ft.effects,
             Some(EffectSet {
-                yes: Effect::External as u8 | Effect::Nondet as u8,
-                no: Effect::Control as u8,
+                yes: EffectFlags::from_bits(Effect::External.bit() | Effect::Nondet.bit()),
+                no: EffectFlags::from_bits(Effect::Control.bit()),
+                params: EffectParamFlags::empty(),
             })
+        );
+    }
+
+    #[test]
+    fn effect_parameters_lift_from_the_flags_and_render() {
+        static FLAGS: &[MetaInfoFlag] = &[("effects", &["external", "io", "nondet", "bounded"])];
+        const MEMBER: MetaInfo = MetaInfo {
+            name: "asset",
+            doc: "",
+            example: None,
+            info: MetaItemInfo::Function {
+                returns: ReturnMeta {
+                    text: "",
+                    tys: &[],
+                    var_arg: false,
+                },
+                params: &[],
+                type_params: &[],
+                where_clauses: &[],
+                constraints: &[],
+            },
+            flags: FLAGS,
+        };
+        let Type::Function(Some(ft)) = MEMBER.get_type() else {
+            panic!("expected a function type");
+        };
+        let effects = ft.effects.expect("effects");
+        assert!(effects.has_param(EffectParam::Io));
+        assert!(effects.has_param(EffectParam::Bounded));
+        assert_eq!(effects.params_for(Effect::External).count(), 1);
+        assert_eq!(
+            effects.to_string(),
+            "@effects(external(io), nondet(bounded))"
         );
     }
 

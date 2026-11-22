@@ -75,11 +75,12 @@ pub mod cpar {
 
     // Preserved identifiers
     const_str!(
-        [PRESERVED; 4]
+        [PRESERVED; 5]
         REQUIRE = "require",
         TYPEOF = "typeof",
         AS = "as",
-        ASCONST = "as_const"
+        ASCONST = "as_const",
+        BANG = "bang"
         // SELF = "self",
         // SUPER = "super"
     );
@@ -115,6 +116,8 @@ pub mod ctype {
     const_str!(type sugar SELF_MARKER = "Self");
 
     const_str!(REQUIRE = "RequireType");
+
+    const_str!(BANG_TRAIT = "Bang");
 
     const_str!(NUM = "number");
     const_str!(FLO = "float");
@@ -193,9 +196,10 @@ pub mod ccallish {
         YIELD = "yield"
     );
     const_str!(
-        [FAKES; 2]
+        [FAKES; 3]
         super::cpar::AS,
-        super::cpar::ASCONST
+        super::cpar::ASCONST,
+        super::cpar::BANG
     );
 }
 

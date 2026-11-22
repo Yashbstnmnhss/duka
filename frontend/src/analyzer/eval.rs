@@ -1602,7 +1602,7 @@ impl<'a> EvalCtx<'a> {
         {
             let mut bad: Option<String> = None;
             for ty in ret.tys.iter() {
-                let kind = self.eval_kind(ty);
+                let kind = self.eval_kind_kctx(ty);
                 if let Err(msg) = kind_accepts(&kind, &result) {
                     bad = Some(msg);
                     break;
@@ -1756,11 +1756,13 @@ impl<'a> EvalCtx<'a> {
         }
     }
 
-    fn eval_kind(&mut self, desc: &TypeDesc) -> Kind<NoExt> {
+    /// # In Kind Context!
+    fn eval_kind_kctx(&mut self, desc: &TypeDesc) -> Kind<NoExt> {
         match desc {
             TypeDesc::AnyType(_) => Kind::AnyType,
             TypeDesc::ShapeType(shape, args, _) => {
-                let args: Box<[Kind<NoExt>]> = args.iter().map(|a| self.eval_kind(a)).collect();
+                let args: Box<[Kind<NoExt>]> =
+                    args.iter().map(|a| self.eval_kind_kctx(a)).collect();
                 Kind::Shape(*shape, args)
             }
             TypeDesc::ConstLit(bound, _) => Kind::LiteralType(match bound {
@@ -1768,7 +1770,7 @@ impl<'a> EvalCtx<'a> {
                 None => Type::Any,
             }),
             TypeDesc::Union(members) => {
-                Kind::Either(members.iter().map(|m| self.eval_kind(m)).collect())
+                Kind::Either(members.iter().map(|m| self.eval_kind_kctx(m)).collect())
             }
             TypeDesc::Function(Some(sig)) => {
                 let kind_members = sig
@@ -1780,7 +1782,7 @@ impl<'a> EvalCtx<'a> {
                     Kind::TypeFn(None)
                 } else {
                     let ty = self.eval_type(desc).to_type();
-                    self.kind_of_type(ty)
+                    self.kind_of_type_kctx(ty)
                 }
             }
             TypeDesc::FnLit(params, body) => {
@@ -1798,18 +1800,19 @@ impl<'a> EvalCtx<'a> {
                     Kind::TypeFn(None)
                 } else {
                     let ty = self.eval_type(desc).to_type();
-                    self.kind_of_type(ty)
+                    self.kind_of_type_kctx(ty)
                 }
             }
-            TypeDesc::Pure(ty) => self.kind_of_type(ty.clone()),
+            TypeDesc::Pure(ty) => self.kind_of_type_kctx(ty.clone()),
             _ => {
                 let ty = self.eval_type(desc).to_type();
-                self.kind_of_type(ty)
+                self.kind_of_type_kctx(ty)
             }
         }
     }
 
-    fn kind_of_type(&mut self, ty: Type) -> Kind<NoExt> {
+    /// # In Kind Context!
+    fn kind_of_type_kctx(&mut self, ty: Type) -> Kind<NoExt> {
         match ty {
             Type::Any | Type::Unknown => Kind::AnyType,
             t => Kind::OfType(t),
@@ -1926,7 +1929,7 @@ impl<'a> EvalCtx<'a> {
             let verdict = match param {
                 TypeFnParam::Kinded(_, kind, _) => kind_accepts(kind, arg),
                 TypeFnParam::Typed(_, t, _) => {
-                    let kind = self.eval_kind(t);
+                    let kind = self.eval_kind_kctx(t);
                     kind_accepts(&kind, arg)
                 }
                 _ => Ok(()),

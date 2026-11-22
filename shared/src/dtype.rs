@@ -22,19 +22,26 @@ use crate::{
 pub enum Ty<L> {
     /* Real Type */
     #[tag(literal)]
+    #[tag(pure)]
     Nil,
+    #[tag(pure)]
     #[tag(basic)]
     Bool,
+    #[tag(pure)]
     #[tag(basic)]
     #[tag(numeric)]
     Int,
+    #[tag(pure)]
     #[tag(basic)]
     #[tag(numeric)]
     Float,
+    #[tag(pure)]
     #[tag(basic)]
     String,
+    #[tag(pure)]
     #[tag(array_like)]
     Array(Option<Box<Ty<L>>>),
+    #[tag(pure)]
     #[tag(table_like)]
     /// key/value types, plus the metatable type `set_metatable` attached
     Table(Option<Box<Ty<L>>>, Option<Box<Ty<L>>>, Option<Box<Ty<L>>>),
@@ -54,6 +61,7 @@ pub enum Ty<L> {
     ///
     /// `spawn` hands one back and `go` takes one, so it is a thing of its own
     /// rather than any of the things it carries.
+    #[tag(pure)]
     #[tag(basic)]
     Coroutine,
     /// A userdata value: a payload the runtime owns.
@@ -62,6 +70,7 @@ pub enum Ty<L> {
     /// regular expression -- and an empty name is a userdata of any kind.
     UserData {
         name: Box<str>,
+        mt: Option<Box<Ty<L>>>,
     },
     #[tag(inter)]
     TypeFn {
@@ -100,10 +109,13 @@ pub enum Ty<L> {
 
     /* Special */
     #[default]
+    #[tag(pure)]
     #[tag(top)]
     Any,
+    #[tag(pure)]
     #[tag(top)]
     Unknown,
+    #[tag(pure)]
     #[tag(bottom)]
     Never,
     Union(Box<[Ty<L>]>),
@@ -163,11 +175,36 @@ impl KindShape {
     }
 }
 
+impl<L> Kind<L> {
+    pub fn simple_name_of(&self) -> String {
+        match self {
+            Self::AnyType => "anytype".to_owned(),
+            Self::Either(items) => items
+                .iter()
+                .map(Kind::simple_name_of)
+                .collect::<Vec<_>>()
+                .join(" | "),
+            Self::LiteralType(_) => "const".to_owned(),
+            Self::Shape(s, a) if a.is_empty() => s.name().to_owned(),
+            Self::Shape(s, a) => format!(
+                "{}<{}>",
+                s.name(),
+                a.iter()
+                    .map(Kind::simple_name_of)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Self::OfType(t) => format!("type {}", t.name()),
+            Self::TypeFn(_) => format!("type fn"),
+        }
+    }
+}
+
 impl<L: Display + PartialEq> Display for Kind<L> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Kind::AnyType => write!(f, "type"),
-            Kind::OfType(ty) => write!(f, "{ty}"),
+            Kind::OfType(ty) => write!(f, "type {ty}"),
             Kind::LiteralType(bound) => {
                 if matches!(bound, Ty::Any | Ty::Unknown) {
                     write!(f, "const")
@@ -1711,7 +1748,7 @@ impl<L: Display + PartialEq> Display for Ty<L> {
                 Ty::Any => ctype::ANY.to_owned(),
                 Ty::Unknown => ctype::UNK.to_owned(),
                 Ty::Coroutine => ctype::COR.to_owned(),
-                Ty::UserData { name } => {
+                Ty::UserData { name, .. } => {
                     if name.is_empty() {
                         "userdata".to_owned()
                     } else {
@@ -1800,8 +1837,15 @@ impl Type {
             Type::Rec(inner) => (inner.base(), self),
             base => (base, self),
         };
-        let Type::TypeTable(fields, _) = base else {
-            return None;
+        let fields = match base {
+            Type::TypeTable(fields, _) => fields,
+            // A userdata with a metatable carries its capabilities as fields of
+            // that table; reading a member off it reads the same table.
+            Type::UserData { mt, .. } => match mt.as_deref().map(Type::base) {
+                Some(Type::TypeTable(fields, _)) => fields,
+                _ => return None,
+            },
+            _ => return None,
         };
         fields.iter().find_map(|(key, value)| match key {
             ConstValue::String(s) if s.as_ref() == name.as_bytes() => {
@@ -1827,7 +1871,10 @@ impl Type {
             ctype::COR => Type::Coroutine,
             // a userdata of any kind: the name of one is declared by the
             // runtime, and a program that does not know it says "userdata"
-            "userdata" => Type::UserData { name: "".into() },
+            "userdata" => Type::UserData {
+                name: "".into(),
+                mt: None,
+            },
             _ => return None,
         })
     }
@@ -2063,9 +2110,9 @@ impl Type {
             Type::Coroutine => matches!(actual, Type::Coroutine | Type::Any),
             // A userdata is the userdata it names. An unnamed one is a userdata
             // of any kind, and takes any of them.
-            Type::UserData { name } => match actual {
+            Type::UserData { name, .. } => match actual {
                 Type::Any => true,
-                Type::UserData { name: other } => name.is_empty() || *name == *other,
+                Type::UserData { name: other, .. } => name.is_empty() || *name == *other,
                 _ => false,
             },
             Type::Union(u) => match actual {

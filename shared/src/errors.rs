@@ -192,6 +192,10 @@ pub enum DukaSemanticError {
     InvalidUTF8,
     #[error("Cannot use 'break' or 'continue' outside of a loop")]
     InvalidLoopFlowControl,
+    #[error("This loop may not terminate")]
+    MayNotTerminate,
+    #[error("No member '{1}' on '{0}'")]
+    NoSuchMember(Box<str>, Box<str>),
     /// Only a `do`-expression has a value a `break` could hand back; a loop is
     /// a statement and there is nowhere to put what a `break` carries.
     #[error("Cannot use 'break' with a value inside a loop, only in a 'do' block")]
@@ -352,6 +356,12 @@ impl DukaSemanticError {
             }
             DukaSemanticError::EffectDenied(who) => {
                 format!("An attribute with `deny({who})` or configuration in analyzer denied the effect in current scope")
+            }
+            DukaSemanticError::MayNotTerminate => {
+                "This loop has a constant-true condition and no break, so it may run forever".to_owned()
+            }
+            DukaSemanticError::NoSuchMember(ty, member) => {
+                format!("'{ty}' has no member '{member}'; its members are fixed by the table it was viewed from")
             }
             DukaSemanticError::NotAllReturn => {
                 "Return type was defined here, but not all path has \"return\" statement".to_owned()

@@ -22,6 +22,16 @@ pub enum TypeLeaf {
 /// `TypeContext`, so a closure survives being put into a record or a tuple.
 pub type TypeContext = Ty<TypeLeaf>;
 
+impl TypeLeaf {
+    pub fn kind_of(&self) -> Kind<NoExt> {
+        match self {
+            Self::Final(ty) => Kind::OfType(ty.clone()),
+            Self::Closure(_) => Kind::TypeFn(None),
+            _ => Kind::AnyType,
+        }
+    }
+}
+
 impl Display for TypeLeaf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -90,7 +100,10 @@ pub fn to_type_lossy(value: &TypeContext) -> Type {
         Ty::Float => Ty::Float,
         Ty::String => Ty::String,
         Ty::Coroutine => Ty::Coroutine,
-        Ty::UserData { name } => Ty::UserData { name: name.clone() },
+        Ty::UserData { name, mt } => Ty::UserData {
+            name: name.clone(),
+            mt: mt.as_deref().map(|t| Box::new(to_type_lossy(t))),
+        },
         Ty::Param(name) => Ty::Param(name.clone()),
         Ty::Var(index) => Ty::Var(*index),
         Ty::Literal(value) => Ty::Literal(value.clone()),
@@ -219,13 +232,6 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
 }
 
 fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> Result<(), String> {
-    let slot = |kind: &Kind<NoExt>, inner: &TypeContext| kind_accepts(kind, inner);
-    let reject = |got: &Type| {
-        Err(format!(
-            "expected {}, got {got}",
-            Kind::<NoExt>::Shape(shape, [].into())
-        ))
-    };
     let ty = untag(value);
     match (shape, ty) {
         (KindShape::Object, Ty::Object { args: slots, .. }) => {
@@ -240,7 +246,7 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
                 ));
             }
             for (kind, inner) in args.iter().zip(slots.iter()) {
-                slot(kind, inner)?;
+                kind_accepts(kind, inner)?;
             }
             Ok(())
         }
@@ -249,7 +255,7 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
                 return Err("expected at most one kind argument for type array".to_owned());
             }
             match (args.first(), inner.as_deref()) {
-                (Some(kind), Some(inner)) => slot(kind, inner),
+                (Some(kind), Some(inner)) => kind_accepts(kind, inner),
                 (Some(_), None) | (None, _) => Ok(()),
             }
         }
@@ -260,12 +266,12 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
             if let Some(kind) = args.first()
                 && let Some(k) = k.as_deref()
             {
-                slot(kind, k)?;
+                kind_accepts(kind, k)?;
             }
             if let Some(kind) = args.get(1)
                 && let Some(v) = v.as_deref()
             {
-                slot(kind, v)?;
+                kind_accepts(kind, v)?;
             }
             Ok(())
         }
@@ -285,7 +291,7 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
                 ));
             }
             for (kind, inner) in args.iter().zip(items.iter()) {
-                slot(kind, inner)?;
+                kind_accepts(kind, inner)?;
             }
             Ok(())
         }
@@ -303,7 +309,11 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
                 Err("expected no kind arguments for type pattern".to_owned())
             }
         }
-        (_, other) => reject(&other.to_type()),
+        (_, other) => Err(format!(
+            "expected {}, got {}",
+            Kind::<NoExt>::Shape(shape, [].into()),
+            &other.to_type()
+        )),
     }
 }
 
@@ -371,7 +381,10 @@ pub fn collapse(value: &TypeContext, closures: &mut Vec<TypeClosure>) -> Type {
         Ty::Float => Ty::Float,
         Ty::String => Ty::String,
         Ty::Coroutine => Ty::Coroutine,
-        Ty::UserData { name } => Ty::UserData { name: name.clone() },
+        Ty::UserData { name, mt } => Ty::UserData {
+            name: name.clone(),
+            mt: mt.as_deref().map(|x| Box::new(collapse(x, closures))),
+        },
         Ty::Param(name) => Ty::Param(name.clone()),
         Ty::Var(index) => Ty::Var(*index),
         Ty::Literal(value) => Ty::Literal(value.clone()),

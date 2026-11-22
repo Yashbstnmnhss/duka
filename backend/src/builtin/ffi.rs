@@ -32,7 +32,7 @@ local ok, n = ffi.call("abs", -1)"#
 #[duka_builtin(
     params(code: string),
     returns(bool, ...),
-    flags(@returns(result)),
+    flags(@returns(result), @effects(external, mutable)),
     doc = "Declares the C types and functions a call reads, written the way a header writes them"
 )]
 pub fn impl_cdef(
@@ -54,7 +54,7 @@ pub fn impl_cdef(
 }
 
 #[duka_builtin(
-    flags(@returns(result)),
+    flags(@returns(result), @effects(external, mutable)),
     returns(bool, ...),
     doc = "Looks the declared names up again, after a library was opened"
 )]
@@ -72,7 +72,7 @@ pub fn impl_refresh(api: &mut NativeApi) -> Result<Vec<RuntimeValue>, DukaRuntim
 #[duka_builtin(
     params(path: string),
     returns(bool, ...),
-    flags(@returns(result)),
+    flags(@returns(result), @effects(external, mutable)),
     doc = "Opens a shared library and returns the id a call can name it by"
 )]
 pub fn impl_load(
@@ -96,6 +96,7 @@ pub fn impl_load(
 #[duka_builtin(
     params(id: int),
     returns(bool, ...),
+    flags(@effects(external, mutable)),
     doc = "Closes the library an id names, answering whether it was open"
 )]
 pub fn impl_close(api: &mut NativeApi, id: DukaInt) -> Result<RuntimeValue, DukaRuntimeError> {
@@ -111,7 +112,7 @@ pub fn impl_close(api: &mut NativeApi, id: DukaInt) -> Result<RuntimeValue, Duka
 
 #[duka_builtin(
     params(name: string, args: vararg),
-    flags(@returns(result)),
+    flags(@returns(result), @effects(external, nondet)),
     returns(bool, ...),
     doc = "Calls a declared C function with the given arguments"
 )]
@@ -152,7 +153,7 @@ pub fn impl_call(
 
 #[duka_builtin(
     params(name: string),
-    flags(@returns(result)),
+    flags(@returns(result), @effects(external)),
     returns(bool, ...),
     doc = "Reads a declared C variable"
 )]
@@ -179,7 +180,7 @@ pub fn impl_get(
 
 #[duka_builtin(
     params(name: string, value: any),
-    flags(@returns(result)),
+    flags(@returns(result), @effects(external, mutable)),
     returns(bool, ...),
     doc = "Writes a declared C variable"
 )]

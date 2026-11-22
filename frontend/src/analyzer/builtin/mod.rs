@@ -1,7 +1,8 @@
-use duka_macros::duka_builtin_type_def;
+use duka_macros::{duka_builtin, duka_builtin_type_def};
 use duka_shared::builtin::GlobalBuiltins;
-use duka_shared::dtype::FunctionType;
+use duka_shared::constants::ctype;
 use duka_shared::dtype::{Brand, Constraint, Label, Subject, Ty, Type, Units};
+use duka_shared::dtype::{FunctionType, Kind};
 use duka_shared::effects::{EFFECT_ATOMS, Effect, EffectSet};
 use duka_shared::regex;
 use duka_shared::value::ConstValue;
@@ -13,7 +14,7 @@ use std::sync::{LazyLock, RwLock};
 use crate::analyzer::builtin::arg::{TypeResult, plain};
 use crate::analyzer::modules::ModuleMap;
 use crate::analyzer::objects::ObjectType;
-use crate::analyzer::tyval::{TypeValue, TypeValueExt};
+use crate::analyzer::tyval::{TypeLeaf, TypeValue, TypeValueExt};
 
 pub mod arg;
 mod patterns;
@@ -1164,13 +1165,12 @@ duka_builtin_type_def! {
             let mut v = v.into_iter();
             let f = v.next().expect("Checked");
             let atom = effect_atom(&string_arg(&v.next().expect("Checked"))?)?;
-            let bit = atom as u8;
             plain(tv!(
                 match f.to_type() {
                     Type::Function(Some(mut ft)) => {
                         let mut es = ft.effects.unwrap_or_default();
-                        es.yes |= bit;
-                        es.no &= !bit;
+                        es.yes.insert(atom);
+                        es.no.remove(atom);
                         ft.effects = Some(es);
                         Type::Function(Some(ft))
                     }
@@ -1184,13 +1184,12 @@ duka_builtin_type_def! {
             let mut v = v.into_iter();
             let f = v.next().expect("Checked");
             let atom = effect_atom(&string_arg(&v.next().expect("Checked"))?)?;
-            let bit = atom as u8;
             plain(tv!(
                 match f.to_type() {
                     Type::Function(Some(mut ft)) => {
                         let mut es = ft.effects.unwrap_or_default();
-                        es.yes &= !bit;
-                        es.no |= bit;
+                        es.yes.remove(atom);
+                        es.no.insert(atom);
                         ft.effects = Some(es);
                         Type::Function(Some(ft))
                     }
@@ -1235,6 +1234,33 @@ duka_builtin_type_def! {
                         other
                     ))
                 }
+            }))
+        },
+        #[duka_builtin(doc = "Get the kind of given type", count = 1)]
+        fn KindOf(v: Box<[TypeValue]>) -> TypeResult {
+            plain(tv!(Type::Literal(ConstValue::String(
+                if matches!(&v[0], TypeValue::Ext(TypeLeaf::Closure(_)) | TypeValue::TypeFn { .. }) {
+                    Kind::TypeFn(Some(Box::new(v[0].clone()))).simple_name_of().into_bytes().into_boxed_slice()
+                } else {
+                    match v[0].to_type() {
+                        Ty::Literal(cv) => Kind::LiteralType(cv.type_of()),
+                        ty => Kind::OfType(ty)
+                    }.simple_name_of().into_bytes().into_boxed_slice()
+                })
+            )))
+        },
+        #[duka_builtin(doc = "View a table type as a Bang userdata carrying it as its metatable", count = 1)]
+        fn Bang(v: Box<[TypeValue]>) -> TypeResult {
+            let source = v[0].untag().to_type();
+            if !matches!(source, Type::TypeTable(..)) {
+                return Err(format!(
+                    "Bang takes a table type, got {}",
+                    source
+                ));
+            }
+            plain(tv!(Type::UserData {
+                name: ctype::BANG_TRAIT.into(),
+                mt: Some(Box::new(source)),
             }))
         },
     }
@@ -1359,7 +1385,7 @@ mod tests {
 
     #[test]
     fn effects_read_write_and_merge_through_tables() {
-        use duka_shared::effects::{Effect, EffectSet};
+        use duka_shared::effects::{Effect, EffectFlags, EffectParamFlags, EffectSet};
 
         fn str_key(name: &str) -> ConstValue {
             ConstValue::String(name.as_bytes().into())
@@ -1367,8 +1393,9 @@ mod tests {
 
         let held = FunctionType {
             effects: Some(EffectSet {
-                yes: Effect::Mutable as u8,
-                no: Effect::Throw as u8,
+                yes: EffectFlags::from(Effect::Mutable),
+                no: EffectFlags::from(Effect::Throw),
+                params: EffectParamFlags::empty(),
             }),
             ..Default::default()
         };
@@ -1419,12 +1446,14 @@ mod tests {
             panic!("expected a function type back, got {merged}");
         };
         let mut want = EffectSet {
-            yes: Effect::Mutable as u8,
-            no: Effect::Throw as u8,
+            yes: EffectFlags::from(Effect::Mutable),
+            no: EffectFlags::from(Effect::Throw),
+            params: EffectParamFlags::empty(),
         };
         want.merge(&EffectSet {
-            yes: Effect::Throw as u8,
-            no: 0,
+            yes: EffectFlags::from(Effect::Throw),
+            no: EffectFlags::empty(),
+            params: EffectParamFlags::empty(),
         });
         assert_eq!(ft.effects, Some(want));
 
@@ -1447,7 +1476,7 @@ mod tests {
 
     #[test]
     fn effects_turn_single_atoms_and_meet_a_policy() {
-        use duka_shared::effects::{Effect, EffectSet};
+        use duka_shared::effects::{Effect, EffectFlags, EffectParamFlags, EffectSet};
 
         fn name_arg(name: &str) -> Type {
             Type::Literal(ConstValue::String(name.as_bytes().into()))
@@ -1462,8 +1491,9 @@ mod tests {
 
         let held = Type::Function(Some(FunctionType {
             effects: Some(EffectSet {
-                yes: Effect::Mutable as u8,
-                no: Effect::Throw as u8,
+                yes: EffectFlags::from(Effect::Mutable),
+                no: EffectFlags::from(Effect::Throw),
+                params: EffectParamFlags::empty(),
             }),
             ..Default::default()
         }));
@@ -1476,8 +1506,9 @@ mod tests {
         assert_eq!(
             ft.effects,
             Some(EffectSet {
-                yes: Effect::Mutable as u8 | Effect::Throw as u8,
-                no: 0,
+                yes: EffectFlags::from_bits(Effect::Mutable.bit() | Effect::Throw.bit()),
+                no: EffectFlags::empty(),
+                params: EffectParamFlags::empty(),
             })
         );
 
@@ -1489,8 +1520,9 @@ mod tests {
         assert_eq!(
             ft.effects,
             Some(EffectSet {
-                yes: 0,
-                no: Effect::Mutable as u8 | Effect::Throw as u8,
+                yes: EffectFlags::empty(),
+                no: EffectFlags::from_bits(Effect::Mutable.bit() | Effect::Throw.bit()),
+                params: EffectParamFlags::empty(),
             })
         );
 

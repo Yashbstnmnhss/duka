@@ -26,8 +26,8 @@ end"#
     fn {
         meta:
             impl_open,
-            impl_tmpfile,
-            impl_type
+            impl_tmp_file,
+            impl_io_type
     }
     init {
         stdout: IOOut::new(false).into_value(heap) meta __DUKA_IOOUT_META doc("Standard stream for output"),
@@ -238,10 +238,10 @@ fn input_reader(co: &NativeApi) -> InputSource {
 }
 
 #[duka_builtin(
-    flags(@returns(result), @effects(external)),
+    flags(@returns(result), @effects(external(io))),
     doc = "Opens the file `path` with `mode` (\"r\", \"w\", \"a\", \"r+\", \"w+\", \"a+\", optionally with a \"b\" suffix)",
     params(path: string, mode: string = "r".to_owned(), @default = "\"r\""),
-    returns(vararg)
+    returns(bool, userdata(File))
 )]
 fn impl_open(
     h: &mut Heap,
@@ -260,7 +260,7 @@ fn impl_open(
     params(),
     returns(vararg)
 )]
-fn impl_tmpfile(h: &mut Heap) -> Result<Vec<RuntimeValue>, DukaRuntimeError> {
+fn impl_tmp_file(h: &mut Heap) -> Result<Vec<RuntimeValue>, DukaRuntimeError> {
     match open_temp_file() {
         Ok(file) => Ok(ok(FileData::new(file).into_value(h))),
         Err(e) => Ok(err(h, e)),
@@ -268,12 +268,12 @@ fn impl_tmpfile(h: &mut Heap) -> Result<Vec<RuntimeValue>, DukaRuntimeError> {
 }
 
 #[duka_builtin(
-    name = "typeof",
+    name = "iotype",
     doc = "Returns \"file\" if `v` is an open file handle, \"closed file\" if it is closed, otherwise nil",
     params(v: any),
     returns(type(FileType)?)
 )]
-fn impl_type(h: &mut Heap, v: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
+fn impl_io_type(h: &mut Heap, v: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     let RuntimeValue::UserData(cell) = v else {
         return Ok(RuntimeValue::Nil);
     };

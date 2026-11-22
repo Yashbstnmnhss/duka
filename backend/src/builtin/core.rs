@@ -20,6 +20,7 @@ duka_builtin_def! {
         meta:
             impl_as,
             impl_as_const,
+            impl_bang,
             impl_select,
             impl_require co,
             impl_print co,
@@ -156,6 +157,19 @@ fn impl_as_const(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
 }
 
 #[duka_builtin(
+    name = "bang",
+    doc = "View a table as a Bang userdata whose metatable is that table's shape",
+    example = r#"local Result = bang { __bind = f, __return = g }"#,
+    type_params(T),
+    params(who: T),
+    returns(Bang(T)),
+    flags(@inline(fake), @keywordish())
+)]
+fn impl_bang(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
+    Ok(who)
+}
+
+#[duka_builtin(
     name = "select",
     doc = "Select element(s) or length from var args",
     example = r#"... |$> select(2)   -- [...][2]"#,
@@ -283,7 +297,8 @@ fn impl_try(
     type_params(T),
     params(val: T, msg: string = "Got nil value".to_owned(), @default = "Got nil value"),
     constraint(is_not(0, nil)),
-    returns(T!)
+    returns(T!),
+    flags(@effects(throw))
 )]
 fn impl_expect(val: RuntimeValue, msg: String) -> Result<RuntimeValue, DukaRuntimeError> {
     if val.is_nil() {
@@ -292,7 +307,7 @@ fn impl_expect(val: RuntimeValue, msg: String) -> Result<RuntimeValue, DukaRunti
         Ok(val)
     }
 }
-#[duka_builtin(name = "unwrap", doc = "Unwrap a result", params(val: vararg), returns(vararg))]
+#[duka_builtin(name = "unwrap", doc = "Unwrap a result", params(val: vararg), returns(vararg), flags(@effects(throw)))]
 fn impl_unwrap(mut val: Vec<RuntimeValue>) -> Result<Vec<RuntimeValue>, DukaRuntimeError> {
     match val.as_slice() {
         [RuntimeValue::Bool(false), t] if t.is_string() => {
@@ -339,7 +354,7 @@ fn impl_costatus(
     ))
 }
 
-#[duka_builtin(name = "print", doc = "Prints to standard output", params(args: vararg))]
+#[duka_builtin(name = "print", doc = "Prints to standard output", params(args: vararg), flags(@effects(external)))]
 fn impl_print(
     sv: &mut CoState,
     h: &mut Heap,
@@ -424,7 +439,8 @@ fn impl_get_metatable(val: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeErro
     name = "set_metatable", doc = "Set metatable", 
     type_params(T: table, V: table | nil),
     params(val: T, metatable: V),
-    returns(WithMetatable(T, V))
+    returns(WithMetatable(T, V)),
+    flags(@effects(mutable))
 )]
 fn impl_set_metatable(
     val: RuntimeValue,

@@ -53,6 +53,9 @@ pub enum CoAction {
     Go(CoroutineID, Address, ValueCount, Address),
     /// Create a new coroutine
     Spawn(Address, Address),
+    /// Suspend until the given instant, then resume with the values already
+    /// written to the stack by the native function that emitted this action.
+    Await(Instant),
 
     /// For breakpoints
     #[cfg(feature = "debug")]
@@ -434,6 +437,12 @@ impl Scheduler {
                             trace: self.current_mut().inner.create_trace(),
                         })?;
                 }
+                Await(deadline) => {
+                    let now = Instant::now();
+                    if deadline > now {
+                        std::thread::sleep(deadline - now);
+                    }
+                }
             }
         }))
     }
@@ -458,7 +467,7 @@ impl Scheduler {
         }
         #[cfg(not(feature = "debug"))]
         match self.run(heap)? {
-            Outcome::Finished(f) => break Ok(f),
+            Outcome::Finished(f) => Ok(f),
         }
     }
 

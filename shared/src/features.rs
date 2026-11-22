@@ -63,6 +63,11 @@ pub static FEATURES: &[FeatureInfo] = &[
         since: "0.1",
     },
     FeatureInfo {
+        name: "effects",
+        doc: "Effect annotations, inference and handlers.",
+        since: "0.1",
+    },
+    FeatureInfo {
         name: "debug",
         doc: "Debug system for duka.",
         since: "0.1",

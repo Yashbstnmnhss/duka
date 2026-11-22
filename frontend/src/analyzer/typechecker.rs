@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use duka_shared::attributes::Attributes;
-use duka_shared::constants::{MetaMethod, catt, ccallish, cpar};
+use duka_shared::constants::{MetaMethod, catt, ccallish, cpar, ctype};
 use duka_shared::utils::Symbol;
 use duka_shared::{
     config::StrictConfig,
@@ -15,7 +15,7 @@ use duka_shared::{
         self_marker, substitute_self, to_vars,
     },
     effects::{EFFECT_ATOMS, Effect, EffectSet},
-    errors::{DukaErrorKind, DukaSemanticError, DukaSpannedError, Span},
+    errors::{DukaErrorKind, DukaErrorLevel, DukaSemanticError, DukaSpannedError, Span},
     types::{BinOp, DukaAnalyzer, SourceInfo, UnOp},
     utils::{SymbolTableViewer, SymbolType},
     value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt},
@@ -319,6 +319,35 @@ fn break_types_of(checker: &mut TypeCheckerCtx<'_>, block: &Block, own: Option<&
         gathered.merge(&tys);
     }
     gathered.types.into_vec()
+}
+
+fn has_break(block: &Block) -> bool {
+    for stmt in block.0.iter() {
+        if matches!(stmt.0, NodeKind::Break(..)) {
+            return true;
+        }
+        let found = match &stmt.0 {
+            NodeKind::Do(inner, ..) => has_break(inner),
+            NodeKind::Expr(inner) => match &inner.0 {
+                NodeKind::Do(block, ..) => has_break(block),
+                _ => false,
+            },
+            NodeKind::While(_, blk, ..)
+            | NodeKind::ForNumeric(_, _, _, _, blk, _)
+            | NodeKind::ForGeneric(_, _, blk, ..) => has_break(blk),
+            NodeKind::If(if_) => {
+                has_break(&if_.0.0)
+                    || if_.1.iter().any(|clause| has_break(&clause.0))
+                    || if_.2.as_ref().is_some_and(|els| has_break(els))
+            }
+            NodeKind::Match(m) => m.1.iter().any(|clause| has_break(&clause.1)),
+            _ => false,
+        };
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 fn gather_breaks(
@@ -870,6 +899,19 @@ impl<'a> TypeCheckerCtx<'a> {
     #[inline]
     fn err(&mut self, v: DukaSemanticError, span: Span) {
         self.err_related(v, span, [])
+    }
+
+    fn warn(&mut self, v: DukaSemanticError, span: Span) {
+        if self.returns.collect_mode {
+            return;
+        }
+        self.push_error(DukaSpannedError {
+            level: DukaErrorLevel::Warning,
+            kind: v.into(),
+            span,
+            related: [].into(),
+            source_info: self.env.source.clone(),
+        });
     }
 
     /// The same statement can be read more than once in one pass (once by the
@@ -1982,10 +2024,23 @@ impl TypeCheckerCtx<'_> {
         if self.returns.eff_collect.is_empty() {
             return;
         }
-        let Some(ft) = Self::as_function(sig) else {
-            return;
-        };
-        self.merge_callee_fn_effects(&ft, span);
+        // A callable may be reached through a union of signatures. Every arm is
+        // a possible callee, so all their effects have to reach the collector --
+        // taking only the first would silently drop the rest.
+        match sig {
+            Type::Union(ts) => {
+                for t in ts.iter() {
+                    if let Some(ft) = Self::as_function(t) {
+                        self.merge_fn_effect_set(&ft, span);
+                    }
+                }
+            }
+            _ => {
+                if let Some(ft) = Self::as_function(sig) {
+                    self.merge_fn_effect_set(&ft, span);
+                }
+            }
+        }
     }
 
     /// The collector a body starts from.
@@ -2009,13 +2064,17 @@ impl TypeCheckerCtx<'_> {
         };
         let denied = policy.denied_mask();
         for atom in EFFECT_ATOMS {
-            if effects.yes_has(*atom) && denied & *atom as u8 != 0 {
+            if effects.yes_has(*atom) && denied.contains(*atom) {
                 self.err(DukaSemanticError::EffectDenied(atom.name().into()), span);
             }
         }
     }
 
     fn merge_callee_fn_effects(&mut self, ft: &FunctionType, span: Span) {
+        self.merge_fn_effect_set(ft, span);
+    }
+
+    fn merge_fn_effect_set(&mut self, ft: &FunctionType, span: Span) {
         let Some(effects) = &ft.effects else {
             return;
         };
@@ -2797,6 +2856,12 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
     }
 
     fn visit_node(&mut self, stmt: &crate::parser::ast::Stmt) {
+        if let NodeKind::While(cond, blk, ..) = &stmt.0
+            && matches!(cond.0, NodeKind::Literal(ConstValue::Bool(true)))
+            && !has_break(blk)
+        {
+            self.warn(DukaSemanticError::MayNotTerminate, stmt.1);
+        }
         // the whole `if` has been walked, so its branches can be joined
         if let NodeKind::If(_) = &stmt.0 {
             self.apply_if_join();
@@ -4070,15 +4135,17 @@ impl TypeCheckerCtx<'_> {
                     },
                 }
             }
-            // a userdata is reached through the methods its type declares
-            Type::UserData { name: ud } => self
-                .env
-                .userdata_types
-                .get(ud.as_ref())
-                .and_then(|ms| {
-                    ms.iter()
-                        .find(|(m, _, _)| m.as_ref() == name)
-                        .map(|(_, t, _)| t.clone())
+            // a userdata is reached through its own metatable first, then the
+            // methods its type declares
+            Type::UserData { name: ud, mt } => mt
+                .as_deref()
+                .and_then(|m| type_table_member(m, name))
+                .or_else(|| {
+                    self.env.userdata_types.get(ud.as_ref()).and_then(|ms| {
+                        ms.iter()
+                            .find(|(m, _, _)| m.as_ref() == name)
+                            .map(|(_, t, _)| t.clone())
+                    })
                 })
                 .unwrap_or(Type::Any),
             Type::Table(Some(k), Some(v), _) if matches!(**k, Type::String) => (**v).clone(),
@@ -4493,6 +4560,9 @@ impl TypeCheckerCtx<'_> {
     /// `a.b.c = value`: the record `owner` gains `key`, then every record on the
     /// way back to the symbol is rebuilt with it
     fn assign_into(&mut self, owner: &Path, key: &str, value: &Type, span: Span) {
+        if let Path::Base((name, name_span)) = owner {
+            self.record_global_write(name, *name_span);
+        }
         if self.returns.collect_mode {
             return;
         }
@@ -5110,6 +5180,7 @@ impl TypeCheckerCtx<'_> {
             DocType::Param(name) => TypeDesc::Named((*name).into(), span),
             DocType::UserData(name) => TypeDesc::Pure(Type::UserData {
                 name: (*name).into(),
+                mt: None,
             }),
             DocType::Named(name, args) => {
                 // a called type function is an expression, not a generic
@@ -5638,9 +5709,17 @@ impl TypeCheckerCtx<'_> {
         }
         // A metatable travels in the value's type, so these two are read
         // here rather than left to a signature that cannot name it.
-        if let Path::Base((name, _)) = path {
+        if let Path::Base((name, span)) = path {
             match name.as_str() {
                 cpar::SET_METATABLE => {
+                    if let Some(set) = self.returns.eff_collect.last_mut()
+                        && set.with(Effect::Mutable).is_err()
+                    {
+                        self.err(
+                            DukaSemanticError::EffectDenied(Effect::Mutable.name().into()),
+                            *span,
+                        );
+                    }
                     return Some((vec![self.set_metatable_value(args)], None));
                 }
                 cpar::GET_METATABLE => return Some((vec![self.metatable_of(args)], None)),
@@ -6017,9 +6096,21 @@ impl TypeCheckerCtx<'_> {
         }
         let recv = self.type_of_path(receiver);
         if recv == Type::Unknown {
-            // a member read off `unknown` cannot be typed: whatever it is, it
-            // is not something the checker can name yet
             return Some((vec![Type::Unknown], None));
+        }
+
+        let bang_missing = match &recv {
+            Type::UserData { name: ud, mt } if ud.as_ref() == ctype::BANG_TRAIT => !mt
+                .as_deref()
+                .is_some_and(|m| type_table_member(m, name).is_some()),
+            _ => false,
+        };
+        if bang_missing {
+            self.err(
+                DukaSemanticError::NoSuchMember(ctype::BANG_TRAIT.into(), name.into()),
+                name_span,
+            );
+            return None;
         }
         let member = self.member_type(&recv, name);
         let Some(ft) = Self::as_function(&member) else {
@@ -6038,7 +6129,7 @@ impl TypeCheckerCtx<'_> {
         // A table method written `function(Self, ...)` is the same shape: `:`
         // hands it the table, so the `Self` parameter is the receiver.
         let static_method = match &recv {
-            Type::UserData { name: ud } => {
+            Type::UserData { name: ud, .. } => {
                 self.env.userdata_types.get(ud.as_ref()).is_some_and(|ms| {
                     ms.iter()
                         .any(|(m, _, is_static)| m.as_ref() == name && *is_static)
@@ -6244,6 +6335,17 @@ fn param_of(ty: &Type) -> Option<&Box<str>> {
     match ty {
         Type::Param(name) => Some(name),
         Type::Union(us) => us.iter().find_map(param_of),
+        _ => None,
+    }
+}
+
+fn type_table_member(ty: &Type, name: &str) -> Option<Type> {
+    match ty {
+        Type::TypeTable(fields, _) => fields.iter().find_map(|(key, value)| match key {
+            ConstValue::String(key) if key.as_ref() == name.as_bytes() => Some((**value).clone()),
+            _ => None,
+        }),
+        Type::Union(items) => items.iter().find_map(|item| type_table_member(item, name)),
         _ => None,
     }
 }
@@ -6864,7 +6966,7 @@ fn member_matches_typeof(t: &Type, kind: &str) -> bool {
         "array" | "list" => matches!(t, Type::Array(..) | Type::TypeTuple(..)),
         "coroutine" => matches!(t, Type::Coroutine),
         // a userdata answers with its own type name
-        other => matches!(t, Type::UserData { name } if &**name == other),
+        other => matches!(t, Type::UserData { name, .. } if &**name == other),
     }
 }
 
@@ -7203,7 +7305,8 @@ mod tests {
         BuiltinInfo, DocType, MetaInfo, MetaItemInfo, MetaScope, ParamMeta, ReturnMeta, WhereMeta,
     };
     use duka_shared::dtype::Type;
-    use duka_shared::effects::{Effect, EffectSet};
+    use duka_shared::effects::{Effect, EffectFlags, EffectParamFlags, EffectSet};
+    use duka_shared::errors::DukaErrorLevel;
     use duka_shared::types::{DukaAnalyzer, DukaLexer, DukaParser, SourceName};
 
     use crate::analyzer::DukaTypeChecker;
@@ -7482,6 +7585,148 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_effect_parameter_in_source_is_parsed_and_rendered() {
+        let types = alias_types("@effects(external(io)) function f() end\n");
+        assert_eq!(
+            types.get("f").map(String::as_str),
+            Some("function() @effects(external(io))"),
+            "a source-level effect parameter survives into the type"
+        );
+    }
+
+    #[test]
+    fn writing_a_global_field_carries_its_mutable_effect() {
+        const BLANK: MetaInfo = MetaInfo {
+            name: "blank",
+            doc: "",
+            example: None,
+            info: MetaItemInfo::Module { inner: &[] },
+            flags: &[],
+        };
+        let source = "\
+t = {}
+@effects(deny(mutable)) function caller()
+    t.x = 1
+end
+";
+        let errors = effects_errors(source, &BLANK);
+        assert!(
+            errors.iter().any(|e| matches!(
+                e.kind,
+                DukaErrorKind::Semantic(DukaSemanticError::AttributeInvalidArg(..))
+            )),
+            "writing a global field carries mutable: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn set_metatable_carries_its_mutable_effect() {
+        const BLANK: MetaInfo = MetaInfo {
+            name: "blank",
+            doc: "",
+            example: None,
+            info: MetaItemInfo::Module { inner: &[] },
+            flags: &[],
+        };
+        let source = "\
+@effects(deny(mutable)) function caller()
+    local t = set_metatable({}, {})
+end
+";
+        let errors = effects_errors(source, &BLANK);
+        assert!(
+            errors.iter().any(|e| matches!(
+                e.kind,
+                DukaErrorKind::Semantic(DukaSemanticError::AttributeInvalidArg(..))
+            )),
+            "set_metatable's mutable effect reaches the caller: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn effects_from_every_arm_of_a_function_union_propagate() {
+        const BLANK: MetaInfo = MetaInfo {
+            name: "blank",
+            doc: "",
+            example: None,
+            info: MetaItemInfo::Module { inner: &[] },
+            flags: &[],
+        };
+        let source = "\
+@declare local h: (function(): @effects(throw) | function(): @effects(external))
+@effects(deny(external)) function caller()
+    h()
+end
+";
+        let errors = effects_errors(source, &BLANK);
+        assert!(
+            errors.iter().any(|e| matches!(
+                e.kind,
+                DukaErrorKind::Semantic(DukaSemanticError::AttributeInvalidArg(..))
+            )),
+            "both arms' effects reach the caller: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn an_endless_loop_warns_about_divergence() {
+        let source = "while true do\nend\n";
+        let lexer = LexerWithMacro::new(
+            Cursor::new(source),
+            SourceName::Virtual("test".into()),
+            Default::default(),
+        );
+        let chunk = Parser::parse(
+            lexer.tokenize().unwrap(),
+            duka_shared::config::DukaParserConfig::default(),
+        )
+        .unwrap();
+        let pipeline = crate::analyzer::ScopeAnalyzer
+            .chain(crate::analyzer::BasicAnalyzer)
+            .chain(crate::analyzer::TypeEval)
+            .chain(TypeChecker);
+        let ((_, _), errors) = pipeline.analyze(&chunk, Default::default());
+        let errors: Vec<_> = errors.collect();
+        assert!(
+            errors.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    DukaErrorKind::Semantic(DukaSemanticError::MayNotTerminate)
+                ) && e.level == DukaErrorLevel::Warning
+            }),
+            "an endless loop warns: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_loop_with_a_break_does_not_warn() {
+        let source = "while true do\n    break\nend\n";
+        let lexer = LexerWithMacro::new(
+            Cursor::new(source),
+            SourceName::Virtual("test".into()),
+            Default::default(),
+        );
+        let chunk = Parser::parse(
+            lexer.tokenize().unwrap(),
+            duka_shared::config::DukaParserConfig::default(),
+        )
+        .unwrap();
+        let pipeline = crate::analyzer::ScopeAnalyzer
+            .chain(crate::analyzer::BasicAnalyzer)
+            .chain(crate::analyzer::TypeEval)
+            .chain(TypeChecker);
+        let ((_, _), errors) = pipeline.analyze(&chunk, Default::default());
+        let errors: Vec<_> = errors.collect();
+        assert!(
+            !errors.iter().any(|e| matches!(
+                e.kind,
+                DukaErrorKind::Semantic(DukaSemanticError::MayNotTerminate)
+            )),
+            "a breakable loop does not warn: {errors:?}"
+        );
+    }
+
     fn effects_errors(source: &str, builtin: &MetaInfo) -> Vec<DukaSpannedError> {
         effects_errors_with(source, builtin, Default::default())
     }
@@ -7535,8 +7780,9 @@ mod tests {
 
     fn only(effect: Effect) -> EffectSet {
         EffectSet {
-            yes: effect as u8,
-            no: 0,
+            yes: EffectFlags::from(effect),
+            no: EffectFlags::empty(),
+            params: EffectParamFlags::empty(),
         }
     }
 
@@ -8202,6 +8448,14 @@ return 0
             }
         }
         out
+    }
+
+    #[test]
+    fn diag_type_shadowed_by_value() {
+        let types = alias_types(
+            "type BBBB = { a: int }\ntype ABC = function() -> BBBB\nfunction BBBB() end\n",
+        );
+        eprintln!("DIAG TYPES: {types:?}");
     }
 
     #[test]

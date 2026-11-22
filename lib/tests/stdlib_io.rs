@@ -217,7 +217,7 @@ return a, b
 #[test]
 fn tmpfile_is_writable() {
     let src = r#"
-local ok, f = io.tmpfile()
+local ok, f = io.tmp_file()
 assert(ok, "tmpfile failed: " .. f)
 f:write("tmp data")
 f:seek("set", 0)
@@ -235,10 +235,10 @@ fn io_type_and_is_open() {
         r#"
 local ok, f = io.open(path, "w")
 assert(ok)
-local t_open = io.typeof(f)
+local t_open = io.iotype(f)
 local open_flag = f:is_open()
 f:close()
-local t_closed = io.typeof(f)
+local t_closed = io.iotype(f)
 local open_after = f:is_open()
 return t_open, open_flag, t_closed, open_after
 "#,

@@ -5,6 +5,7 @@ use syn::{DeriveInput, parse_macro_input};
 
 mod attr;
 mod binop;
+mod bitflags;
 mod builtin;
 mod builtin_def;
 mod builtin_type_def;
@@ -101,6 +102,17 @@ pub fn derive_that_error(input: proc_macro::TokenStream) -> proc_macro::TokenStr
 pub fn derive_info(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     generate_info(input).into()
+}
+
+/// Bit flags: `bitflags! { enum Name: u8 { A, B, ... } }`.
+/// Generates the enum with automatic `1 << n` discriminants, `ALL`,
+/// `ALL_VARIANTS`, `bit()`, `name()`, `parse()`, a `NameFlags` set type with
+/// empty/all/contains/insert/remove/intersects, and `From<Name> for NameFlags`.
+/// Derives are taken from the attributes written on the enum, not hardcoded.
+/// A variant's name can be overridden with `#[name("...")]`.
+#[proc_macro]
+pub fn bitflags(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    bitflags::generate_bitflags(input.into()).into()
 }
 
 /// # duka_builtin

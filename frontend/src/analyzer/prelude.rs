@@ -189,7 +189,10 @@ pub fn inject_builtins(
             analysis,
             &name,
             SymbolType::Variable,
-            Type::UserData { name: name.clone() },
+            Type::UserData {
+                name: name.clone(),
+                mt: None,
+            },
             Attributes::default(),
         );
     }
@@ -353,6 +356,7 @@ fn member_field(analysis: &ScopeAnalysis, meta: &MetaInfo) -> Option<(ConstValue
         // methods it has are kept beside the class table
         MetaItemInfo::UserData { ty_name, .. } => Type::UserData {
             name: (*ty_name).into(),
+            mt: None,
         },
         MetaItemInfo::Static { inner, .. } => return member_field(analysis, inner),
         MetaItemInfo::Module { .. } | MetaItemInfo::Type { .. } => return None,
@@ -451,6 +455,7 @@ fn declare_value(analysis: &mut ScopeAnalysis, meta: &MetaInfo) {
             (
                 Type::UserData {
                     name: (*ty_name).into(),
+                    mt: None,
                 },
                 SymbolType::Variable,
             )

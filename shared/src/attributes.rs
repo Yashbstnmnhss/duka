@@ -4,7 +4,7 @@ use crate::{
     constants::catt,
     docs::{Doc, KeywordDoc, MetaInfoFlag},
     dtype::Type,
-    effects::{Effect, EffectSet},
+    effects::{Effect, EffectParam, EffectSet},
     utils::OrError,
     value::{AttrConstValue, AttrValue, ConstValue},
 };
@@ -132,8 +132,11 @@ pub fn get_effects(flags: &'static [MetaInfoFlag]) -> Option<EffectSet> {
     for (key, values) in flags.iter() {
         if *key == catt::EFFECTS {
             for value in values.iter() {
+                let effect_set = set.get_or_insert_with(EffectSet::default);
                 if let Some(effect) = Effect::parse(value) {
-                    let _ = set.get_or_insert_with(EffectSet::default).with(effect);
+                    let _ = effect_set.with(effect);
+                } else if let Some(param) = EffectParam::parse(value) {
+                    effect_set.with_param(param);
                 }
             }
         } else if *key == "deny" {

@@ -1834,7 +1834,10 @@ impl Backend {
                     class_members(objects, class, base_names_class(analysis, &base))
                 }
                 None => match path_resolved(analysis, &base).and_then(|r| r.structured) {
-                    Some(ty) => convert::record_members(&ty),
+                    Some(ty) => match ty.as_ref() {
+                        Type::UserData { .. } => userdata_members(analysis, &ty),
+                        _ => convert::record_members(&ty),
+                    },
                     None => return Ok(None),
                 },
             };
@@ -3839,6 +3842,36 @@ fn class_members(
     out
 }
 
+fn userdata_members(analysis: &compile::DocAnalysis, ty: &Type) -> Vec<(String, String)> {
+    let Type::UserData { name, mt } = ty else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mt_fields: &[(duka_lib::duka_shared::value::ConstValue, Box<Type>)] =
+        match mt.as_deref().map(Type::base) {
+            Some(Type::TypeTable(fields, _)) => fields,
+            _ => &[],
+        };
+    for (key, value) in mt_fields {
+        let duka_lib::duka_shared::value::ConstValue::String(key) = key else {
+            continue;
+        };
+        out.push((
+            String::from_utf8_lossy(key.as_ref()).into_owned(),
+            value.to_string(),
+        ));
+    }
+    if let Some(methods) = analysis.scope.userdata_types.get(name.as_ref()) {
+        for (method, method_ty, is_static) in methods.iter() {
+            if *is_static || out.iter().any(|(n, _)| n == method.as_ref()) {
+                continue;
+            }
+            out.push((method.to_string(), method_ty.to_string()));
+        }
+    }
+    out
+}
+
 /// The `T = int` / `where T: num` block for a generic call, or `None` when the
 /// hovered token is not inside one
 /// What the type parameters of a generic call solved to, recorded against the
@@ -4265,11 +4298,19 @@ fn symbol_hover(
                 // it beats showing nothing
                 None => name.to_string(),
             };
-            convert::to_markup_hover(
-                text,
-                token,
-                &crate::hover::Card::new().signature(signature).render(),
-            )
+            let mut card = crate::hover::Card::new().signature(signature);
+            if let Some(ty @ Type::UserData { .. }) = symbol.ty.as_deref() {
+                let members = userdata_members(analysis, ty);
+                if !members.is_empty() {
+                    let body = members
+                        .iter()
+                        .map(|(method, detail)| format!("- `{method}: {detail}`"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    card = card.prose(body);
+                }
+            }
+            convert::to_markup_hover(text, token, &card.render())
         }
         _ => return None,
     };
@@ -5338,6 +5379,13 @@ mod tests {
     }
 
     #[test]
+    fn a_builtin_hover_carries_an_effect_parameter() {
+        let view = docs::value_builtin_view("io.open").expect("io.open");
+        let signature = view.signature.expect("a signature");
+        assert!(signature.contains("@effects(external(io))"), "{signature}");
+    }
+
+    #[test]
     fn a_call_hover_answers_the_same_wherever_it_is_written() {
         let text = concat!(
             "@inline\n",
@@ -5804,6 +5852,22 @@ local re = regex.compile("a+")
     }
 
     #[test]
+    fn an_opened_file_is_a_file_userdata() {
+        let text = r#"
+local ok, f = io.open("a.txt", "r")
+"#;
+        let analysis = analyze(text);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        assert_eq!(
+            symbol_of(text, &analysis, "f = io.open")
+                .ty_display
+                .as_deref(),
+            Some("File"),
+            "the successful payload of io.open is a File userdata"
+        );
+    }
+
+    #[test]
     fn a_local_initialized_with_nil_shows_the_nil_it_holds() {
         let text = "local a = nil\nreturn 1\n";
         let analysis = analyze(text);
@@ -6012,6 +6076,174 @@ end
             "{:?}",
             b.ty_display
         );
+    }
+
+    #[test]
+    fn bang_views_a_table_as_a_bang_userdata() {
+        let text = "local Result = bang { __bind = function() return 1 end }\n";
+        let analysis = analyze(text);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        assert_eq!(
+            symbol_of(text, &analysis, "Result = bang")
+                .ty_display
+                .as_deref(),
+            Some("Bang"),
+            "bang turns the table into a Bang userdata"
+        );
+    }
+
+    #[test]
+    fn a_bang_userdata_member_hover_reads_its_metatable() {
+        let text = "local Result = bang { __bind = function() return 42 end }\n";
+        let analysis = analyze(text);
+        let container = path_type(&analysis, "Result").expect("a Bang type");
+        let members = convert::record_members(&container);
+        let detail = members
+            .iter()
+            .find(|(name, _)| name == "__bind")
+            .map(|(_, detail)| detail.as_str());
+        assert_eq!(
+            detail,
+            Some("function() -> int"),
+            "member hover reads the mt"
+        );
+    }
+
+    #[test]
+    fn a_bang_userdata_offers_its_operations_as_completion_members() {
+        let text = "local Result = bang { __bind = function() return 42 end }\n";
+        let analysis = analyze(text);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let ty = symbol_of(text, &analysis, "Result = bang")
+            .ty
+            .clone()
+            .unwrap();
+        let members = userdata_members(&analysis, &ty);
+        let names: Vec<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(
+            names.contains(&"__bind"),
+            "the mt operation is offered: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_bang_do_accepts_a_handler_with_the_operation_it_uses() {
+        let text = "\
+local Result = bang { __return = function(...) return 1 end }
+local v = Result! do
+    return 1
+end
+";
+        let analysis = analyze(text);
+        assert!(
+            !analysis
+                .errors
+                .iter()
+                .any(|e| e.to_string().contains("No member")),
+            "the carried operation is not reported missing: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn a_bang_do_rejects_a_handler_missing_the_operation_it_uses() {
+        let text = "\
+local Result = bang { __bind = function(f) return f end }
+local v = Result! do
+    return 1
+end
+";
+        let analysis = analyze(text);
+        assert!(
+            analysis
+                .errors
+                .iter()
+                .any(|e| e.to_string().contains("No member")),
+            "a bang-do using __return needs the handler to carry it: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn a_bang_userdata_accepts_a_member_it_carries() {
+        let text =
+            "local Result = bang { __bind = function() return 1 end }\nlocal x = Result.__bind()\n";
+        let analysis = analyze(text);
+        assert!(
+            analysis.errors.is_empty(),
+            "a carried member calls fine: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn a_bang_userdata_rejects_a_member_it_does_not_carry() {
+        let text = "local Result = bang { __bind = function() return 1 end }\nlocal x = Result.missing()\n";
+        let analysis = analyze(text);
+        assert!(
+            analysis
+                .errors
+                .iter()
+                .any(|e| e.to_string().contains("No member")),
+            "a member absent from the carried metatable is an error: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn a_bang_userdata_resolves_members_from_its_metatable() {
+        let text =
+            "local Result = bang { __bind = function() return 42 end }\nlocal f = Result.__bind\n";
+        let analysis = analyze(text);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let ty = symbol_of(text, &analysis, "f = Result")
+            .ty_display
+            .as_deref();
+        assert_eq!(
+            ty,
+            Some("function() -> int"),
+            "the member comes from the carried metatable"
+        );
+    }
+
+    #[test]
+    fn a_file_userdata_hover_lists_methods_with_signatures() {
+        let text = "local ok, f = io.open(\"a.txt\", \"r\")\n";
+        let analysis = analyze(text);
+        let token = token_of(text, &analysis, "f = io.open");
+        let hover = symbol_hover(
+            &analysis,
+            text,
+            token,
+            symbol_of(text, &analysis, "f = io.open"),
+            "f",
+            None,
+            None,
+        )
+        .expect("a hover");
+        let markup = hover_value(&hover);
+        assert!(markup.contains("File"), "{markup}");
+        assert!(markup.contains("read"), "the method is listed: {markup}");
+        assert!(
+            markup.contains("function"),
+            "the method shows its signature: {markup}"
+        );
+    }
+
+    #[test]
+    fn a_file_userdata_offers_its_methods() {
+        let text = "local ok, f = io.open(\"a.txt\", \"r\")\n";
+        let analysis = analyze(text);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let ty = symbol_of(text, &analysis, "f = io.open")
+            .ty
+            .clone()
+            .unwrap();
+        let members = userdata_members(&analysis, &ty);
+        let names: Vec<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"read"), "{names:?}");
+        assert!(names.contains(&"write"), "{names:?}");
+        assert!(names.contains(&"close"), "{names:?}");
     }
 
     #[test]

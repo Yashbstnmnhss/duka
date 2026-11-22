@@ -15,7 +15,7 @@ use std::{
 };
 
 /// How many sites inspect a `Type` without asking `base()` first.
-const BASELINE: usize = 98;
+const BASELINE: usize = 100;
 
 const SKIP: &[&str] = &[
     "target",

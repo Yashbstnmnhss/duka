@@ -570,6 +570,7 @@ fn impl_randf(sv: &mut CoState) -> Result<RuntimeValue, DukaRuntimeError> {
     name = "set_seed",
     doc = "Set seed for random generation (only accepts integer)",
     params(seed: num),
+    flags(@effects(mutable)),
 )]
 fn impl_set_seed(sv: &mut CoState, seed: DukaFloat) -> Result<(), DukaRuntimeError> {
     sv.rng_state = seed as u32;

@@ -26,6 +26,7 @@ duka_builtin_def! {
             impl_rename,
             impl_get_env,
             impl_clock co,
+            impl_sleep co,
             impl_time,
             impl_date
     }
@@ -42,6 +43,17 @@ fn impl_clock(api: &mut NativeApi) -> Result<RuntimeValue, DukaRuntimeError> {
     } else {
         Ok(RuntimeValue::Nil)
     }
+}
+
+#[duka_builtin(
+    flags(@effects(external)),
+    doc = "Suspend the current coroutine for `ms` milliseconds, then resume",
+    params(ms: int)
+)]
+fn impl_sleep(api: &mut NativeApi, ms: DukaInt) -> Result<(), DukaRuntimeError> {
+    let deadline = Instant::now() + std::time::Duration::from_millis(ms.max(0) as u64);
+    api.emit(crate::vm::CoAction::Await(deadline));
+    Ok(())
 }
 #[duka_builtin(
     flags(@effects(nondet)),
@@ -208,7 +220,7 @@ fn impl_execute(h: &mut Heap, cmd: String) -> Result<Vec<RuntimeValue>, DukaRunt
 }
 
 #[duka_builtin(
-    flags(@returns(exit), @effects(control)),
+    flags(@returns(exit), @effects(control, diverge)),
     doc = "Terminates program with exit code (default = 0)",
     params(code: int = 0)
 )]

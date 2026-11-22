@@ -663,6 +663,11 @@ fn utf16_len(index: &LineIndex, text: &str, span: Span) -> u32 {
 pub fn record_members(ty: &Type) -> Vec<(String, String)> {
     let fields = match ty {
         Type::TypeTable(fields, _) => fields,
+        // A userdata carries its capabilities as fields of its metatable.
+        Type::UserData { mt, .. } => match mt.as_deref().map(Type::base) {
+            Some(Type::TypeTable(fields, _)) => fields,
+            _ => return Vec::new(),
+        },
         // A value inferred from a call is nilable in the default configuration,
         // and its members are the ones the non-nil arm of the union carries.
         Type::Union(items) => {
