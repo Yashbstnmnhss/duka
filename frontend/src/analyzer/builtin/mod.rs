@@ -14,7 +14,9 @@ use std::sync::{LazyLock, RwLock};
 use crate::analyzer::builtin::arg::{TypeResult, plain};
 use crate::analyzer::modules::ModuleMap;
 use crate::analyzer::objects::ObjectType;
-use crate::analyzer::tyval::{TypeLeaf, TypeValue, TypeValueExt};
+use crate::analyzer::tyval::{
+    TypeLeaf, TypeValue, TypeValueExt, brand_value, is_typefn_value, unit_value,
+};
 
 pub mod arg;
 mod patterns;
@@ -152,6 +154,22 @@ pub(crate) fn string_arg(value: &TypeValue) -> Result<String, String> {
     }
 }
 
+pub(crate) fn unit_table_type(units: &Units) -> Type {
+    Type::TypeTable(
+        units
+            .0
+            .iter()
+            .map(|(name, exp)| {
+                (
+                    ConstValue::String(name.as_bytes().to_vec().into_boxed_slice()),
+                    Box::new(Type::Literal(ConstValue::Int(*exp as i64))),
+                )
+            })
+            .collect(),
+        None,
+    )
+}
+
 fn unit_table(units: &Units, mt: Option<Box<TypeValue>>) -> TypeValue {
     Ty::TypeTable(
         units
@@ -168,7 +186,16 @@ fn unit_table(units: &Units, mt: Option<Box<TypeValue>>) -> TypeValue {
     )
 }
 
-fn units_of(value: &TypeValue) -> Result<Units, String> {
+pub(crate) fn is_unit_descriptor(value: &TypeValue) -> bool {
+    match value.untag().to_type() {
+        Ty::TypeTable(_, Some(mt)) => {
+            matches!(&*mt, Ty::TypeTable(fields, _) if fields.iter().any(|(k, _)| matches!(k, ConstValue::String(s) if s.as_ref() == b"__mul")))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn units_of(value: &TypeValue) -> Result<Units, String> {
     let ty = value.to_type();
     let Type::TypeTable(fields, _) = &ty else {
         return Err(format!("expected a unit, got {ty}"));
@@ -190,31 +217,39 @@ fn units_of(value: &TypeValue) -> Result<Units, String> {
     Ok(Units::normalized(items))
 }
 
+fn unit_brand(value: &TypeValue) -> Option<&Brand> {
+    match value.untag() {
+        Ty::Brand(b) => Some(b),
+        Ty::Ext(TypeLeaf::UserData(d)) if &*d.name == ctype::UNIT_UD => {
+            d.payload.as_any().downcast_ref::<Brand>()
+        }
+        _ => None,
+    }
+}
+
 fn unit_algebra(
     left: &TypeValue,
     right: &TypeValue,
     op: fn(&Units, &Units) -> Units,
     not_closed: bool, // division is not closed
 ) -> TypeResult {
-    if let TypeValue::Brand(b) = left
-        && let Brand {
-            base,
-            label: Label::Unit(unit),
-        } = &**b
-        && let TypeValue::Brand(b2) = right
-        && let Brand {
+    if let Some(Brand {
+        base,
+        label: Label::Unit(unit),
+    }) = unit_brand(left)
+        && let Some(Brand {
             base: base2,
             label: Label::Unit(unit2),
-        } = &**b2
+        }) = unit_brand(right)
         && base.is_numeric()
         && base2.is_numeric()
     {
         let float = not_closed || matches!(base, Ty::Float) || matches!(base2, Ty::Float);
         let unit = op(unit, unit2);
-        return plain(Ty::Brand(Box::new(Brand {
+        return plain(brand_value(Brand {
             base: if float { Ty::Float } else { Ty::Int },
             label: Label::Unit(unit),
-        })));
+        }));
     }
 
     let a = units_of(left)?;
@@ -370,10 +405,10 @@ fn sqrt_of(v: Box<[TypeValue]>) -> TypeResult {
                 .iter()
                 .map(|(name, exp)| (name.clone(), exp / 2))
                 .collect();
-            plain(tv!(Type::Brand(Box::new(Brand {
+            plain(brand_value(Brand {
                 base: Type::Float,
                 label: Label::Unit(Units(halved.into_boxed_slice())),
-            }))))
+            }))
         }
     }
 }
@@ -635,6 +670,34 @@ duka_builtin_type_def! {
                     }
                 )))
             )
+        },
+
+        #[duka_builtin(doc = "Bind the leading parameters of F, leaving a function over the rest", params(F: function, Bound: type))]
+        fn Curry(v: Box<[TypeValue]>) -> TypeResult {
+            let f = v[0].to_type();
+            let bound = v[1].to_type();
+            let Type::Function(Some(ft)) = f else {
+                return plain(tv!(Type::Any));
+            };
+            let n = match bound {
+                Type::TypeTuple(items, _) => items.len(),
+                Type::Nil => 0,
+                _ => 1,
+            };
+            let take = n.min(ft.params.len());
+            let rest: Box<[Type]> = ft.params[take..].to_vec().into_boxed_slice();
+            plain(tv!(Type::Function(Some(FunctionType {
+                params: rest,
+                required_params: ft.required_params.map(|r| r.saturating_sub(take)),
+                var_arg: ft.var_arg,
+                var_arg_bind: ft.var_arg_bind,
+                returns: ft.returns,
+                return_var_arg: ft.return_var_arg,
+                return_var_arg_bind: ft.return_var_arg_bind,
+                type_vars: ft.type_vars,
+                sig: ft.sig,
+                effects: ft.effects,
+            }))))
         },
 
         #[duka_builtin(doc = "Remove B in union or type array A", params(A: type, B: type))]
@@ -1044,7 +1107,7 @@ duka_builtin_type_def! {
         fn ParseUnit(v: Box<[TypeValue]>) -> TypeResult {
             let text = string_arg(&v[0])?;
             let units = Units::parse(&text)?;
-            plain(unit_table(&units, None))
+            plain(unit_value(units))
         },
 
         #[duka_builtin(doc = "Give a number the unit a unit name stands for", count = 2)]
@@ -1057,10 +1120,10 @@ duka_builtin_type_def! {
             if units.is_empty() {
                 return plain(tv!(base));
             }
-            plain(tv!(Type::Brand(Box::new(Brand {
+            plain(brand_value(Brand {
                 base,
                 label: Label::Unit(units),
-            }))))
+            }))
         },
 
         #[duka_builtin(doc = "The unit A·B", count = 2)]
@@ -1239,7 +1302,7 @@ duka_builtin_type_def! {
         #[duka_builtin(doc = "Get the kind of given type", count = 1)]
         fn KindOf(v: Box<[TypeValue]>) -> TypeResult {
             plain(tv!(Type::Literal(ConstValue::String(
-                if matches!(&v[0], TypeValue::Ext(TypeLeaf::Closure(_)) | TypeValue::TypeFn { .. }) {
+                if is_typefn_value(&v[0]) {
                     Kind::TypeFn(Some(Box::new(v[0].clone()))).simple_name_of().into_bytes().into_boxed_slice()
                 } else {
                     match v[0].to_type() {

@@ -115,6 +115,10 @@ pub mod ctype {
     const_str!(type sugar REC_PARAM_PREFIX = "__rec_");
     const_str!(type sugar SELF_MARKER = "Self");
 
+    const_str!(UNIT_UD = "Unit");
+    const_str!(BRAND_UD = "Brand");
+    const_str!(PATTERN_UD = "Pattern");
+
     const_str!(REQUIRE = "RequireType");
 
     const_str!(BANG_TRAIT = "Bang");

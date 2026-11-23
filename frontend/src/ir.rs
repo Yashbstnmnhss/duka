@@ -855,6 +855,10 @@ impl IRGenerator {
             DukaIRError::from(DukaIRErrorKind::UnsupportedFeature(expr.to_string().into()))
         })?;
 
+        if matches!(expr, While(..) | ForNumeric(..) | ForGeneric(..)) {
+            return Ok(self.gen_loop_of(expr)?);
+        }
+
         Ok(ExpDesc::Single(match expr {
             Empty => {
                 let reg = self.get_reg(reg)?;
@@ -1393,6 +1397,155 @@ impl IRGenerator {
         Ok(exp)
     }
 
+    /// A loop's `break` slots, mirroring `gen_expr_block`.
+    fn gen_loop_block<F>(
+        &mut self,
+        name: Option<Box<str>>,
+        body: &Block,
+        emit_loop: F,
+    ) -> Result<ExpDesc, DukaIRError>
+    where
+        F: FnOnce(&mut Self) -> Result<(), DukaIRError>,
+    {
+        self.enter(false);
+        let arity = max_break_arity(name.as_deref(), &body.0);
+        let base = self.allocator.top();
+        for slot in base..base + arity {
+            self.scopes.declare_local(cgen::EXPR_BLOCK, slot)?;
+        }
+        if arity > 0 {
+            self.allocator.alloc_consecutive_from(base, arity)?.count();
+            for slot in base..base + arity {
+                self.emit(IR::LoadNil(slot));
+            }
+        }
+        self.expr_blocks.push(ExprBlock { base, arity, name });
+        emit_loop(self)?;
+        self.expr_blocks.pop();
+
+        let out = self.allocator.top();
+        self.allocator.alloc_consecutive_from(out, arity)?.count();
+        for slot in 0..arity {
+            self.emit(IR::Move(out + slot, base + slot));
+        }
+        let exp = ExpDesc::Many((out..out + arity).collect(), None);
+        self.exit_block()?;
+        Ok(exp)
+    }
+
+    fn gen_loop_of(&mut self, kind: NodeKind) -> Result<ExpDesc, DukaIRError> {
+        let (name, body) = match &kind {
+            NodeKind::While(_, blk, _, label)
+            | NodeKind::ForNumeric(_, _, _, _, blk, label)
+            | NodeKind::ForGeneric(_, _, blk, _, label) => {
+                (label_name(label.as_ref()), (**blk).clone())
+            }
+            _ => unreachable!("gen_loop_of called with a non-loop"),
+        };
+        self.gen_loop_block(name, &body, |this| this.gen_loop_kind(kind))
+    }
+
+    fn gen_loop_kind(&mut self, kind: NodeKind) -> Result<(), DukaIRError> {
+        match kind {
+            NodeKind::While(cond, blk, _, label) => {
+                let start = self.labels.new_label(None)?;
+                let end = self.labels.new_label(None)?;
+                let body_depth = self.scopes.len();
+                self.labels
+                    .new_loop(start, end, label_name(label.as_ref()), body_depth);
+                self.emit(IR::Label(start));
+                self.gen_skip_next(*cond, true)?;
+                self.emit(IR::Jump(end));
+                self.gen_block_scoped(*blk, false)?;
+                self.emit(IR::Jump(start));
+                self.emit(IR::Label(end));
+                self.labels.exit_loop();
+            }
+            NodeKind::ForGeneric(vars, from, blk, _, label) => {
+                const GENERATOR_RESULTS: usize = 3;
+                const TFORK_CALL_SLOTS: usize = 3;
+                let start = self.labels.new_label(None)?;
+                let to_call = self.labels.new_label(None)?;
+                let end = self.labels.new_label(None)?;
+                let body_depth = self.scopes.len();
+                self.labels
+                    .new_loop(to_call, end, label_name(label.as_ref()), body_depth);
+                let n = vars.len();
+                let block_size = GENERATOR_RESULTS + (n + 1).max(TFORK_CALL_SLOTS);
+                let a = self.allocator.top();
+                let iter = self.do_consecutive_top(from.to_vec())?;
+                self.allocator
+                    .alloc_consecutive_from(a, block_size)?
+                    .count();
+                let pl = self.take_many(iter, 1)?.remove(0);
+                let reg = self.ensure_allocated(pl, ToReg::New)?;
+                if reg != a {
+                    self.gen_move(a, reg);
+                }
+                let locals = vars
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, var)| match var {
+                        Path::Base((name, _)) => Ok::<_, DukaIRError>((name, a + 3 + 1 + i)),
+                        _ => Err(DukaIRErrorKind::InvalidAST(
+                            format!("Invalid variable name in generic for-loop: {var}").into(),
+                        )
+                        .into()),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.emit(IR::TForPrep(a, to_call));
+                self.emit(IR::Label(start));
+                self.gen_block_with_locals(*blk, false, locals)?;
+                self.emit(IR::Label(to_call));
+                self.emit(IR::TForCall(a, n));
+                self.emit(IR::TForLoop(a, start));
+                self.emit(IR::Label(end));
+                self.labels.exit_loop();
+                self.allocator.free_many(a..a + block_size);
+            }
+            NodeKind::ForNumeric(var, from, limit, step, blk, label) => {
+                let to_start = self.labels.new_label(None)?;
+                let to_continue = self.labels.new_label(None)?;
+                let to_end = self.labels.new_label(None)?;
+                let body_depth = self.scopes.len();
+                self.labels
+                    .new_loop(to_continue, to_end, label_name(label.as_ref()), body_depth);
+                let (var_name, var_span) = match var {
+                    Path::Base((name, span)) => (name, span),
+                    _ => {
+                        return Err(DukaIRErrorKind::InvalidAST(
+                            "Invalid variable name in numeric for-loop".into(),
+                        )
+                        .into());
+                    }
+                };
+                let a = self.allocator.top();
+                let step_expr = match step {
+                    Some(s) => *s,
+                    None => {
+                        crate::parser::ast::Node(NodeKind::Literal(ConstValue::Int(1)), var_span)
+                    }
+                };
+                let ctl = self.do_consecutive_from(vec![*from, *limit, step_expr], a)?;
+                let mut control = self.take_many(ctl, 3)?;
+                let step = self.ensure_allocated(control.pop().unwrap(), ToReg::New)?;
+                let end = self.ensure_allocated(control.pop().unwrap(), ToReg::New)?;
+                let start = self.ensure_allocated(control.pop().unwrap(), ToReg::New)?;
+                self.emit(IR::ForPrep(start, to_end));
+                self.emit(IR::Label(to_start));
+                self.gen_block_with_locals(*blk, false, vec![(var_name, start)])?;
+                self.emit(IR::Label(to_continue));
+                self.emit(IR::ForLoop(start, to_start));
+                self.emit(IR::Label(to_end));
+                self.labels.exit_loop();
+                self.allocator
+                    .free_many(iter::once(end).chain(iter::once(step)));
+            }
+            _ => unreachable!("gen_loop_kind called with a non-loop"),
+        }
+        Ok(())
+    }
+
     /// The `do`-expression a `break` carrying values has to leave them in. A
     /// name cannot just take the innermost: `break ::name::` may sit several
     /// `do`s deep on its way out, and it belongs to the one it names.
@@ -1489,131 +1642,30 @@ impl IRGenerator {
                 self.emit(IR::Label(to_end));
             }
 
-            While(cond, blk, _, label) => {
-                let start = self.labels.new_label(None)?;
-                let end = self.labels.new_label(None)?;
-                let body_depth = self.scopes.len();
-
-                self.labels
-                    .new_loop(start, end, label_name(label.as_ref()), body_depth);
-                self.emit(IR::Label(start));
-
-                self.gen_skip_next(*cond, true)?;
-                self.emit(IR::Jump(end));
-
-                self.gen_block_scoped(*blk, false)?;
-
-                self.emit(IR::Jump(start));
-                self.emit(IR::Label(end));
-                self.labels.exit_loop();
+            While(cond, blk, banged, label) => {
+                let from = self.allocator.top();
+                let ed = self.gen_loop_of(NodeKind::While(cond, blk, banged, label))?;
+                self.take_none(ed);
+                self.allocator.free_many(from..);
             }
             // 注意, 此处vars不包含(bool, ...)的bool, bool仅内部可见, See docs/stdlib.md
-            ForGeneric(vars, from, blk, _, label) => {
+            ForGeneric(vars, from, blk, banged, label) => {
                 if from.len() != 1 {
                     return Err(DukaIRError::from(DukaIRErrorKind::Custom(
                         "Generic for-loop requires exactly one iterator expression".into(),
                     )));
                 }
-                const GENERATOR_RESULTS: usize = 3; // R[a..a+2] 头部: a 迭代器, a+1/a+2 预留
-                const TFORK_CALL_SLOTS: usize = 3; // TForCall 调用协议: a+3 调用槽, a+4.. 返回值
-
-                let start = self.labels.new_label(None)?;
-                let to_call = self.labels.new_label(None)?;
-                let end = self.labels.new_label(None)?;
-                let body_depth = self.scopes.len();
-                // continue 跳 to_call(重新取下一个值),否则会重复当前迭代
-                self.labels
-                    .new_loop(to_call, end, label_name(label.as_ref()), body_depth);
-
-                // R[a] = iterator
-                // R[a+3..] = 循环变量: a+3 是 bool, a+4.. 是值; block 整体预留,见 docs/stdlib.md
-                let n = vars.len();
-                let block_size = GENERATOR_RESULTS + (n + 1).max(TFORK_CALL_SLOTS);
-                let a = self.allocator.top();
-                let ed = self.do_consecutive_top(from.to_vec())?;
-                self.allocator
-                    .alloc_consecutive_from(a, block_size)?
-                    .count();
-
-                let pl = self.take_many(ed, 1)?.remove(0);
-                let reg = self.ensure_allocated(pl, ToReg::New)?;
-                if reg != a {
-                    self.gen_move(a, reg);
-                }
-
-                let locals = vars
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, var)| match var {
-                        Path::Base((name, _)) => Ok::<_, DukaIRError>((name, a + 3 + 1 + i)),
-                        _ => Err(DukaIRErrorKind::InvalidAST(
-                            format!("Invalid variable name in generic for-loop: {var}").into(),
-                        )
-                        .into()),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                self.emit(IR::TForPrep(a, to_call));
-                self.emit(IR::Label(start));
-
-                self.gen_block_with_locals(*blk, false, locals)?;
-
-                self.emit(IR::Label(to_call));
-                self.emit(IR::TForCall(a, n));
-                self.emit(IR::TForLoop(a, start));
-
-                self.emit(IR::Label(end));
-                self.labels.exit_loop();
-
-                self.allocator.free_many(a..a + block_size);
+                let from_reg = self.allocator.top();
+                let ed = self.gen_loop_of(NodeKind::ForGeneric(vars, from, blk, banged, label))?;
+                self.take_none(ed);
+                self.allocator.free_many(from_reg..);
             }
-            ForNumeric(var, from, end, step, blk, label) => {
-                let to_start = self.labels.new_label(None)?;
-                let to_continue = self.labels.new_label(None)?;
-                let to_end = self.labels.new_label(None)?;
-                let body_depth = self.scopes.len();
-                // continue 必须跳到 ForLoop(递增+检查)之前,而非循环体开头,
-                // 否则循环变量不前进会死循环
-                self.labels
-                    .new_loop(to_continue, to_end, label_name(label.as_ref()), body_depth);
-
-                let (var_name, var_span) = match var {
-                    Path::Base((name, span)) => (name, span),
-                    _ => {
-                        return Err(DukaIRErrorKind::InvalidAST(
-                            "Invalid variable name in numeric for-loop".into(),
-                        )
-                        .into());
-                    }
-                };
-                // VM 的 ForPrepare/ForLoop 协议要求 init/limit/step 在三个
-                // 连续寄存器 R[a], R[a+1], R[a+2],因此必须连续求值。
-                let a = self.allocator.top();
-                let step_expr = match step {
-                    Some(s) => *s,
-                    None => {
-                        crate::parser::ast::Node(NodeKind::Literal(ConstValue::Int(1)), var_span)
-                    }
-                };
-                let ed = self.do_consecutive_from(vec![*from, *end, step_expr], a)?;
-                let mut control = self.take_many(ed, 3)?;
-                let step = self.ensure_allocated(control.pop().unwrap(), ToReg::New)?;
-                let end = self.ensure_allocated(control.pop().unwrap(), ToReg::New)?;
-                let from = self.ensure_allocated(control.pop().unwrap(), ToReg::New)?;
-
-                self.emit(IR::ForPrep(from, to_end)); //ForPrep
-                self.emit(IR::Label(to_start));
-
-                self.gen_block_with_locals(*blk, false, vec![(var_name, from)])?;
-
-                self.emit(IR::Label(to_continue));
-                self.emit(IR::ForLoop(from, to_start));
-
-                self.emit(IR::Label(to_end));
-                self.labels.exit_loop();
-
-                self.allocator
-                    .free_many(iter::once(end).chain(iter::once(step)));
+            ForNumeric(var, from, limit, step, blk, label) => {
+                let from_reg = self.allocator.top();
+                let ed =
+                    self.gen_loop_of(NodeKind::ForNumeric(var, from, limit, step, blk, label))?;
+                self.take_none(ed);
+                self.allocator.free_many(from_reg..);
             }
 
             Do(blk, _, label) => {
@@ -1783,11 +1835,7 @@ impl IRGenerator {
                         Some(name) => format!("break ::{name}::").into_boxed_str(),
                     }))
                 })?;
-                // A loop has nothing to hand a value back to, so only a
-                // `do`-expression can take one; `LoopChecker` says so before
-                // codegen ever sees the form.
                 if !values.is_empty() {
-                    debug_assert!(!target.continuable, "a loop takes no `break` value");
                     let blk = self.expr_block_for(named);
                     let (base, arity) = blk.ok_or_else(|| {
                         DukaIRError::from(DukaIRErrorKind::OutOfLoop("break value".into()))

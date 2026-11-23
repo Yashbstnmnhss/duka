@@ -431,6 +431,7 @@ impl<Source: Read> Lexer<Source> {
                             continue;
                         }
                         (TokenKind::Concat, b'.') => TokenKind::Dots,
+                        (TokenKind::Concat, b'=') => TokenKind::RangeInclusive,
 
                         (TokenKind::Colon, b':') => TokenKind::DoubleColon,
                         (TokenKind::Colon, b']') => TokenKind::RSplicer,

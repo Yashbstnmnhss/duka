@@ -2,6 +2,135 @@
 
 use duka_lib::harness::simple_run;
 
+#[test]
+fn a_where_pattern_rejects_a_value_it_cannot_hold() {
+    assert!(
+        simple_run(
+            r#"
+type Port = int where > 0 and <= 65535
+function open(p: Port): int
+    return 1
+end
+open(70000)
+"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_where_pattern_takes_a_value_it_can_hold() {
+    simple_run(
+        r#"
+type Port = int where > 0 and <= 65535
+function open(p: Port): int
+    return 1
+end
+return open(80)
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_where_range_pattern_takes_a_value_in_range() {
+    simple_run(
+        r#"
+type Port = int where 1..65536
+function open(p: Port): int
+    return 1
+end
+return open(80)
+"#,
+    )
+    .unwrap();
+    assert!(
+        simple_run(
+            r#"
+type Port = int where 1..65536
+function open(p: Port): int
+    return 1
+end
+open(70000)
+"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_where_inclusive_range_accepts_both_bounds() {
+    let src = |v: i32| format!(
+        r#"
+type Port = int where 1..=3
+function open(p: Port): int
+    return 1
+end
+return open({v})
+"#
+    );
+    simple_run(&src(1)).unwrap();
+    simple_run(&src(3)).unwrap();
+    assert!(simple_run(&src(4)).is_err());
+}
+
+#[test]
+fn a_where_or_pattern_accepts_either_branch() {
+    let src = |v: i32| format!(
+        r#"
+type Port = int where < 0 or > 100
+function open(p: Port): int
+    return 1
+end
+return open({v})
+"#
+    );
+    simple_run(&src(-1)).unwrap();
+    simple_run(&src(101)).unwrap();
+    assert!(simple_run(&src(50)).is_err());
+}
+
+#[test]
+fn a_where_not_pattern_inverts_a_predicate() {
+    let src = |v: i32| format!(
+        r#"
+type Port = int where not 0
+function open(p: Port): int
+    return 1
+end
+return open({v})
+"#
+    );
+    simple_run(&src(1)).unwrap();
+    assert!(simple_run(&src(0)).is_err());
+}
+
+#[test]
+fn a_where_named_pattern_matches_the_whole_value() {
+    simple_run(
+        r#"
+type Word = string where regex("[a-z]+")
+function say(w: Word): int
+    return 1
+end
+return say("abc")
+"#,
+    )
+    .unwrap();
+    assert!(
+        simple_run(
+            r#"
+type Word = string where regex("[a-z]+")
+function say(w: Word): int
+    return 1
+end
+say("ab1")
+"#
+        )
+        .is_err()
+    );
+}
+
 /// A pattern is checked where the value is known.
 #[test]
 fn a_pattern_rejects_a_literal_it_cannot_hold() {

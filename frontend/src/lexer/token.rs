@@ -178,6 +178,8 @@ pub enum TokenKind {
     #[name("..")]
     #[tag(binop)]
     Concat,
+    #[name("..=")]
+    RangeInclusive,
     #[name("|>")]
     #[tag(binop)]
     Pipeline(Pipeline),

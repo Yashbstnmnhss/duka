@@ -242,6 +242,8 @@ pub enum DukaSemanticError {
     WhereConceptFailed,
     #[error("This requirement does not hold: the concept '{0}' answered false")]
     WhereNamedConceptFailed(Box<str>),
+    #[error("This requirement does not hold: the concept '{0}({1})' answered false")]
+    WhereNamedConceptFailedWithArgs(Box<str>, String),
     #[error("Type argument '{}' does not satisfy '{}', got '{}'")]
     WhereBoundViolated(Box<str>, String, String),
     #[error("Type alias '{0}' refers to itself")]
@@ -442,6 +444,9 @@ impl DukaSemanticError {
                  `nil` and `false` are the only answers that fail. If this mentions a type \
                  parameter then it was decided too early and belongs at the call site"
                 ),
+            DukaSemanticError::WhereNamedConceptFailedWithArgs(name, args) => format!(
+                "\"{name}({args})\" is read for its truth, and `nil` and `false` are the only answers that fail"
+            ),
             DukaSemanticError::WhereBoundViolated(name, bound, got) => format!(
                 "'{name}' has to be a subtype of '{bound}', and '{got}' is not"
             ),

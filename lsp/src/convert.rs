@@ -31,8 +31,12 @@ pub const SEMANTIC_TYPE: u32 = 4;
 pub const SEMANTIC_ATTRIBUTE: u32 = 5;
 pub const SEMANTIC_PROPERTY: u32 = 6;
 pub const SEMANTIC_METAMETHOD: u32 = 7;
+pub const SEMANTIC_OPERATOR: u32 = 8;
+pub const SEMANTIC_NUMBER: u32 = 9;
+pub const SEMANTIC_STRING: u32 = 10;
+pub const SEMANTIC_CONSTANT: u32 = 11;
 /// `...`, both the rest parameter and the spread in a call
-pub const SEMANTIC_VARARG: u32 = 8;
+pub const SEMANTIC_VARARG: u32 = 12;
 
 /// Byte offset of the first character of every line. `Span` columns are
 /// counted in characters while LSP wants UTF-16 code units, so every span
@@ -801,13 +805,18 @@ pub fn semantic_tokens(
     let mut names: HashMap<&str, SymbolType> = HashMap::new();
     let mut keywordish: HashSet<&str> = HashSet::new();
     for scope in table.scopes().iter().rev() {
-        for (name, syms) in &scope.symbols {
+        for (name, syms) in scope.all_symbols() {
             if let Some(sym) = syms.iter().next_back() {
                 if sym.attributes.has_keywordish() {
                     keywordish.insert(name.as_ref());
                 }
                 names
                     .entry(name.as_ref())
+                    .and_modify(|existing| {
+                        if sym.symbol_type.is_type() {
+                            *existing = sym.symbol_type.clone();
+                        }
+                    })
                     .or_insert(sym.symbol_type.clone());
             }
         }
@@ -844,6 +853,11 @@ pub fn semantic_tokens(
                         }
                     }
                 }
+                TokenKind::True | TokenKind::False | TokenKind::Nil => Some(SEMANTIC_CONSTANT),
+                TokenKind::Int(_) | TokenKind::Float(_) => Some(SEMANTIC_NUMBER),
+                TokenKind::String(_) => Some(SEMANTIC_STRING),
+                k if k.is_keyword() => Some(SEMANTIC_KEYWORD),
+                k if k.is_binop() || k.is_unop() => Some(SEMANTIC_OPERATOR),
                 _ => None,
             }
         };
@@ -923,6 +937,47 @@ mod tests {
             assert!(token.delta_start < u32::MAX, "delta_start wrapped at {i}");
         }
         assert_eq!(line, 1);
+    }
+
+    #[test]
+    fn semantic_tokens_cover_tmlanguage_categories() {
+        let text =
+            "local n = 42\nlocal s = \"hi\"\nlocal ok = true\nif n > 0 then\n    n = n + 1\nend\n";
+        let lexer = duka_lib::duka_frontend::prelude::LexerWithMacro::new(
+            std::io::Cursor::new(text.as_bytes()),
+            duka_lib::duka_shared::types::SourceName::Unnamed,
+            Default::default(),
+        );
+        use duka_lib::duka_shared::types::DukaLexer;
+        let stream = lexer.tokenize().expect("tokens");
+        let tokens = &stream.tokens;
+        let data = semantic_tokens(text, tokens, &SymbolTable::default(), &HashMap::new());
+        let mut line = 0u32;
+        let mut character = 0u32;
+        let mut found = HashMap::new();
+        for t in &data {
+            line += t.delta_line;
+            character = if t.delta_line == 0 {
+                character + t.delta_start
+            } else {
+                t.delta_start
+            };
+            let word: String = text
+                .lines()
+                .nth(line as usize)
+                .unwrap_or("")
+                .chars()
+                .skip(character as usize)
+                .take(t.length as usize)
+                .collect();
+            found.insert(word, t.token_type);
+        }
+        assert_eq!(found.get("42"), Some(&SEMANTIC_NUMBER));
+        assert_eq!(found.get("\"hi\""), Some(&SEMANTIC_STRING));
+        assert_eq!(found.get("true"), Some(&SEMANTIC_CONSTANT));
+        assert_eq!(found.get("if"), Some(&SEMANTIC_KEYWORD));
+        assert_eq!(found.get(">"), Some(&SEMANTIC_OPERATOR));
+        assert_eq!(found.get("+"), Some(&SEMANTIC_OPERATOR));
     }
 
     #[test]

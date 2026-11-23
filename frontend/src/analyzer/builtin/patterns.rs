@@ -3,10 +3,10 @@ use duka_shared::dtype::{CmpOp, NumPred, Pattern, Pred, TextPred, Type};
 use duka_shared::value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt};
 
 use super::{TypeResult, plain, string_arg};
-use crate::analyzer::tyval::{TypeValue, TypeValueExt};
+use crate::analyzer::tyval::{TypeValue, TypeValueExt, pattern_value};
 
 fn pat_of(base: Type, pred: Pred) -> TypeResult {
-    plain(tv!(Type::Pattern(Box::new(Pattern { base, pred }))))
+    plain(pattern_value(Pattern { base, pred }))
 }
 
 /// 数值谓词的界跟着底座走:整型底座取精确 `i64`(浮点字面量须是整值),

@@ -962,7 +962,12 @@ name = "pkg2"
             .symbols
             .scopes()
             .iter()
-            .find_map(|scope| scope.symbols.get(name))
+            .find_map(|scope| {
+                scope
+                    .symbols
+                    .get(name)
+                    .or_else(|| scope.type_symbols.get(name))
+            })
             .and_then(|syms| syms.last())
     }
 

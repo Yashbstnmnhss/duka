@@ -1736,6 +1736,12 @@ impl Parse for TypeParamEntry {
                     quote! { ::duka_shared::dtype::Kind::AnyType },
                     "type".to_owned(),
                 )
+            } else if input.peek(Token![fn]) {
+                input.parse::<Token![fn]>()?;
+                (
+                    quote! { ::duka_shared::dtype::Kind::TypeFn(None) },
+                    "type fn".to_owned(),
+                )
             } else {
                 let shape: Ident = input.parse()?;
                 let (variant, text) = match shape.to_string().as_str() {

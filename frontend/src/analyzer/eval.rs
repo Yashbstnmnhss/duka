@@ -42,6 +42,7 @@ use crate::{
 fn kind_spelling(desc: &TypeDesc) -> bool {
     match desc {
         TypeDesc::AnyType(_) | TypeDesc::ShapeType(..) | TypeDesc::ConstLit(..) => true,
+        TypeDesc::FnLit(..) => true,
         TypeDesc::Union(items) => items.iter().any(kind_spelling),
         TypeDesc::Function(Some(sig)) => sig
             .params
@@ -1143,7 +1144,11 @@ impl<'a> EvalCtx<'a> {
                 if let Some(t) = self.lookup_frame(name) {
                     return t;
                 }
-                if let Some(symbol) = self.viewer.lookup_anywhere(name) {
+                if let Some(symbol) = self
+                    .viewer
+                    .lookup_type(name)
+                    .or_else(|| self.viewer.lookup_anywhere(name))
+                {
                     match symbol.symbol_type.clone() {
                         SymbolType::TypeAlias(id) => match self.aliases.get(id) {
                             Some((name, tv)) if self.alias_depth < 32 => {
@@ -1785,24 +1790,7 @@ impl<'a> EvalCtx<'a> {
                     self.kind_of_type_kctx(ty)
                 }
             }
-            TypeDesc::FnLit(params, body) => {
-                let spelling = |p: &TypeFnParam| match p {
-                    TypeFnParam::Typed(_, t, _) => kind_spelling(t),
-                    TypeFnParam::Kinded(..) => true,
-                    _ => false,
-                };
-                let kind_members = params.iter().any(spelling)
-                    || body
-                        .2
-                        .as_ref()
-                        .is_some_and(|r| r.tys.iter().any(kind_spelling));
-                if kind_members {
-                    Kind::TypeFn(None)
-                } else {
-                    let ty = self.eval_type(desc).to_type();
-                    self.kind_of_type_kctx(ty)
-                }
-            }
+            TypeDesc::FnLit(..) => Kind::TypeFn(None),
             TypeDesc::Pure(ty) => self.kind_of_type_kctx(ty.clone()),
             _ => {
                 let ty = self.eval_type(desc).to_type();
@@ -2813,6 +2801,12 @@ impl<'a> EvalCtx<'a> {
         op: &BinOp,
         span: Span,
     ) -> Option<TypeValue> {
+        if let Ty::Ext(crate::analyzer::tyval::TypeLeaf::UserData(d)) = left.untag()
+            && let Some(value) = d.payload.binary(op.clone(), right)
+        {
+            return Some(value);
+        }
+
         let name = match op {
             BinOp::Multiply => "__mul",
             BinOp::Divide => "__div",

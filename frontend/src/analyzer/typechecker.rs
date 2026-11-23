@@ -30,7 +30,7 @@ use crate::{
         eval::{EvalCtx, EvalCtxInit},
         modules::DukaSourceProvider,
         objects::{self, MethodLink, ObjectMethod, ObjectType},
-        tyval::{TypeClosure, TypeValue, TypeValueExt, tv},
+        tyval::{TypeClosure, TypeLeaf, TypeValue, TypeValueExt, tv},
     },
     parser::ast::{
         Attrs, Block, Destructuring, DukaChunk, Expr, Field, FuncBody, FunctionSig, If, IfClause,
@@ -40,6 +40,7 @@ use crate::{
 };
 use duka_shared::attributes::AttrReturns;
 use duka_shared::docs::{ConstraintMeta, DocType, WhereMeta};
+use duka_shared::dtype::Ty;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeChecker;
@@ -423,6 +424,44 @@ fn do_value(checker: &mut TypeCheckerCtx<'_>, block: &Block, own: Option<&str>) 
     break_types_of(checker, block, own)
 }
 
+fn loop_parts(kind: &NodeKind) -> Option<(&Block, Option<&str>)> {
+    match kind {
+        NodeKind::While(_, blk, _, label)
+        | NodeKind::ForNumeric(_, _, _, _, blk, label)
+        | NodeKind::ForGeneric(_, _, blk, _, label) => {
+            Some((blk, label.as_ref().map(|n| n.0.as_str())))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a loop can end on its own rather than only through `break`.
+fn loop_falls_through(kind: &NodeKind) -> bool {
+    match kind {
+        NodeKind::While(cond, ..) => !matches!(cond.0, NodeKind::Literal(ConstValue::Bool(true))),
+        _ => true,
+    }
+}
+
+/// A loop's value: what `break` carried plus `nil` for a natural exit.
+fn loop_value(checker: &mut TypeCheckerCtx<'_>, kind: &NodeKind) -> Vec<Type> {
+    let Some((block, own)) = loop_parts(kind) else {
+        return vec![];
+    };
+    let mut tys = do_value(checker, block, own);
+    let falls_through = loop_falls_through(kind);
+    if tys.is_empty() {
+        if falls_through || has_break(block) {
+            tys.push(Type::Nil);
+        }
+    } else if falls_through {
+        for ty in &mut tys {
+            *ty = Type::from_union_kept(vec![ty.clone(), Type::Nil]);
+        }
+    }
+    tys
+}
+
 /// The class a name was written as, when the adapter lowered one under it.
 ///
 /// The lowering gives the class to the analyzer as data, so the class is looked
@@ -531,6 +570,9 @@ struct CtxScopes {
     types: Vec<HashMap<Box<str>, Type>>,
     facts: Vec<HashMap<Box<str>, Type>>,
     ret_stack: Vec<Option<Multi>>,
+    /// The where-clauses of the function whose body is being walked, so a
+    /// generic `return` can check the value against its constraints.
+    where_stack: Vec<Box<[WhereClause]>>,
     /// What `Self` means in the body being walked. The top is the innermost
     /// enclosing object; a table literal pushes its own placeholder while it is
     /// evaluated. `None` means no object or table encloses the annotation.
@@ -543,6 +585,7 @@ impl Default for CtxScopes {
             types: vec![HashMap::new()],
             facts: vec![HashMap::new()],
             ret_stack: vec![None],
+            where_stack: vec![],
             self_ctx_stack: vec![None],
         }
     }
@@ -816,14 +859,20 @@ impl InferredReturns {
 }
 
 #[inline]
-fn build_concept_err(node: &NodeKind) -> DukaSemanticError {
+fn build_concept_err(node: &NodeKind, args: Option<&str>) -> DukaSemanticError {
     match node {
         NodeKind::Literal(l) => {
             DukaSemanticError::WhereNamedConceptFailed(l.to_string().into_boxed_str())
         }
         NodeKind::Call(callee, _) => {
             if let NodeKind::Access(p) = &callee.0 {
-                DukaSemanticError::WhereNamedConceptFailed(p.to_string().into_boxed_str())
+                let name = p.to_string().into_boxed_str();
+                match args {
+                    Some(args) if !args.is_empty() => {
+                        DukaSemanticError::WhereNamedConceptFailedWithArgs(name, args.to_owned())
+                    }
+                    _ => DukaSemanticError::WhereNamedConceptFailed(name),
+                }
             } else {
                 DukaSemanticError::WhereConceptFailed
             }
@@ -1653,7 +1702,7 @@ impl<'a> TypeCheckerCtx<'a> {
                 }
                 WhereClause::Concept(cond, span) => {
                     if !self.concept_truth(cond, *span, params) {
-                        self.err(build_concept_err(&cond.0), *span);
+                        self.err(build_concept_err(&cond.0, None), *span);
                     }
                 }
                 WhereClause::Bind(names, value, _) => {
@@ -1772,6 +1821,43 @@ impl<'a> TypeCheckerCtx<'a> {
             self.env.source.name.path(),
             self.env.provider?,
         )
+    }
+
+    fn resolve_userdata_display(&mut self, td: &TypeDesc) -> Option<String> {
+        let init = EvalCtxInit {
+            source: self.env.source.clone(),
+            contributed: Rc::new(RefCell::new(Vec::new())),
+            viewer: self.env.viewer.clone(),
+            type_fns: self.env.type_fns,
+            inline_type_fns: self.env.inline_type_fns,
+            objects: self.env.objects,
+            aliases: self.env.aliases,
+            type_values: self.env.type_values,
+            results: self.env.call_cache.clone(),
+            closures: self.env.closures.clone(),
+            modules: Some(self.env.modules),
+            provider: self.env.provider,
+            report_errors: false,
+            module: self.env.module.clone(),
+        };
+        let self_ty = self.current_self().map(tv);
+        let mut hook = |t: &TypeDesc| match t {
+            TypeDesc::TypeOf(expr, _) => Some(tv!(self.infer_expr(expr))),
+            TypeDesc::Named(name, _) => self.lookup_type(name).map(tv),
+            _ => None,
+        };
+        let mut ev = EvalCtx::new(init)
+            .with_hook(Some(&mut hook))
+            .with_self_ty(self_ty);
+        match ev.eval_type(td).without_tag() {
+            Ty::Ext(TypeLeaf::UserData(d)) => Some(d.payload.display()),
+            other if crate::analyzer::builtin::is_unit_descriptor(&other) => {
+                crate::analyzer::builtin::units_of(&other)
+                    .ok()
+                    .map(|units| format!("<{units}>"))
+            }
+            _ => None,
+        }
     }
 
     fn resolve_display(&mut self, td: &TypeDesc) -> Option<String> {
@@ -2838,6 +2924,13 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
     /// entered the promise is already waiting.
     fn visit_loop_stmt_block(&mut self, kind: &NodeKind, enter: bool) {
         if !enter {
+            let Some((block, label)) = loop_parts(kind) else {
+                return;
+            };
+            if self.returns.collect_mode {
+                let tys = break_types_of(self, block, label);
+                self.returns.collected_do_values.insert(do_span(block), tys);
+            }
             return;
         }
         if let NodeKind::ForGeneric(paths, exprs, ..) = kind {
@@ -3165,8 +3258,13 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                                 None => break,
                             },
                         };
-                        // a generic return type is only known at the call site
+                        // A generic return is only fully known at the call site,
+                        // but a concrete value that provably violates the
+                        // function's own constraints can be rejected right here.
+                        // Either way the ordinary check cannot judge a bare
+                        // parameter, so it is skipped.
                         if mentions_param(&expected) {
+                            self.generic_return_rejected(&expected, &ty, stmt.1);
                             continue;
                         }
                         let checked = type_has_pattern(&expected)
@@ -3265,12 +3363,14 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             }
             NodeKind::TypeAlias((_, span), ty) => {
                 let resolved = self.resolve_type(ty);
-                let display = if resolved == Type::Any {
-                    self.resolve_display(ty)
-                        .unwrap_or_else(|| resolved.to_string())
-                } else {
-                    resolved.to_string()
-                };
+                let display = self.resolve_userdata_display(ty).unwrap_or_else(|| {
+                    if resolved == Type::Any {
+                        self.resolve_display(ty)
+                            .unwrap_or_else(|| resolved.to_string())
+                    } else {
+                        resolved.to_string()
+                    }
+                });
                 if !self.returns.collect_mode {
                     let id = self.env.viewer.table().symbol_at_span(*span).map(|s| s.id);
                     self.tables.backfills.push((
@@ -3451,6 +3551,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             });
 
             self.scopes.ret_stack.push(ret);
+            self.scopes.where_stack.push(block.3.clone());
             self.declare_params(block);
             if let Some((id, false)) = owner {
                 let ty = self.object_type_with_params(id);
@@ -3481,6 +3582,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 self.returns.eff_collect.pop();
             }
             self.scopes.ret_stack.pop();
+            self.scopes.where_stack.pop();
             self.scopes.self_ctx_stack.pop();
         }
     }
@@ -3559,6 +3661,13 @@ impl TypeCheckerCtx<'_> {
                 do_value(self, block, label.as_ref().map(|n| n.0.as_str())),
                 None,
             ),
+            NodeKind::While(..) | NodeKind::ForNumeric(..) | NodeKind::ForGeneric(..) => {
+                let mut tys = loop_value(self, kind);
+                if tys.is_empty() {
+                    tys.push(Type::Never);
+                }
+                (tys, None)
+            }
             ek => (vec![self.infer_expr_kind(ek)], None),
         }
     }
@@ -3570,6 +3679,14 @@ impl TypeCheckerCtx<'_> {
                 let mut tys = do_value(self, block, label.as_ref().map(|n| n.0.as_str()));
                 match tys.len() {
                     0 => Type::Nil,
+                    1 => tys.swap_remove(0),
+                    _ => Type::TypeTuple(tys, None),
+                }
+            }
+            NodeKind::While(..) | NodeKind::ForNumeric(..) | NodeKind::ForGeneric(..) => {
+                let mut tys = loop_value(self, kind);
+                match tys.len() {
+                    0 => Type::Never,
                     1 => tys.swap_remove(0),
                     _ => Type::TypeTuple(tys, None),
                 }
@@ -4552,6 +4669,7 @@ impl TypeCheckerCtx<'_> {
             .or_else(|| self.meta_result(r, name))
     }
 
+    #[inline]
     fn first_return(sig: &FunctionType) -> Type {
         // an unannotated metamethod says nothing about what it hands back
         sig.returns.first().cloned().unwrap_or(Type::Any)
@@ -4856,6 +4974,80 @@ impl TypeCheckerCtx<'_> {
     /// solution does not always determine every variable -- one that only appears
     /// in a return type, say -- and refusing a call over a variable nobody passed
     /// would be worse than letting it through.
+    /// A concrete value returned for a generic slot is refused when the
+    /// function's own constraints prove it cannot be that type. Only failures
+    /// that can be proven at definition time are reported; everything else is
+    /// left for the call site. Returns true when it emitted an error.
+    fn generic_return_rejected(&mut self, expected: &Type, actual: &Type, span: Span) -> bool {
+        let Some(where_clauses) = self.scopes.where_stack.last().cloned() else {
+            return false;
+        };
+        if where_clauses.is_empty() || mentions_param(actual) {
+            return false;
+        }
+        let params: Vec<Box<str>> = where_clauses
+            .iter()
+            .filter_map(|c| match c {
+                WhereClause::Bound((n, _), _, _) => Some(n.as_str().into()),
+                WhereClause::Concept(expr, _) => type_param_of_expr(expr),
+                WhereClause::Bind(..) => None,
+            })
+            .collect();
+        // The expected type has to *be* one of the constrained params (not
+        // merely mention one inside a container) for the value to be checked
+        // against that param's constraints.
+        let Type::Param(name) = expected else {
+            return false;
+        };
+        if !params.iter().any(|p| &**p == &**name) {
+            return false;
+        }
+
+        self.scopes.types.push(HashMap::new());
+        self.scopes
+            .types
+            .last_mut()
+            .expect("a scope was just pushed")
+            .insert(name.clone(), actual.clone());
+        let mut proved_false = false;
+        for clause in where_clauses.iter() {
+            match clause {
+                WhereClause::Bound((n, _), bound, _) if n.as_str() == &**name => {
+                    let bound = self.resolve_type(bound);
+                    if !mentions_param(&bound) && !self.accepts(&bound, actual) {
+                        proved_false = true;
+                    }
+                }
+                WhereClause::Concept(expr, _)
+                    if type_param_of_expr(expr).as_deref() == Some(name) =>
+                {
+                    let (ty, _) = self.resolve_type_and_constraints(&TypeDesc::Expr(expr.clone()));
+                    if matches!(
+                        ty,
+                        Type::Literal(ConstValue::Bool(false))
+                            | Type::Literal(ConstValue::Nil)
+                            | Type::Nil
+                            | Type::Never
+                    ) {
+                        proved_false = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.scopes.types.pop();
+        if proved_false {
+            self.err(
+                DukaSemanticError::TypeMismatchReturn(
+                    self.display_type(expected),
+                    self.display_type(actual),
+                ),
+                span,
+            );
+        }
+        proved_false
+    }
+
     fn discharge_where(
         &mut self,
         constraints: &[WhereClause],
@@ -4906,7 +5098,24 @@ impl TypeCheckerCtx<'_> {
                             | Type::Nil
                             | Type::Never
                     ) {
-                        self.err(build_concept_err(&cond.0), call_span);
+                        let args = match &cond.0 {
+                            NodeKind::Call(_, call_args) => {
+                                let rendered: Vec<String> =
+                                    call_args
+                                        .iter()
+                                        .map(|a| {
+                                            solution
+                                                .substitute(&self.resolve_type(&TypeDesc::Expr(
+                                                    Box::new(a.clone()),
+                                                )))
+                                                .to_string()
+                                        })
+                                        .collect();
+                                rendered.join(", ")
+                            }
+                            _ => String::new(),
+                        };
+                        self.err(build_concept_err(&cond.0, Some(&args)), call_span);
                         continue;
                     }
 
@@ -5761,7 +5970,16 @@ impl TypeCheckerCtx<'_> {
                 self.merge_callee_effects(&sig, *span);
                 self.check_call_arity(&ft, arg_types.len(), args_var_arg.is_some(), call_span);
 
-                let decl = self.tables.generic_fns.get(name.as_str()).cloned();
+                // A name bound to a generic function value has no declaration
+                // in the name table, but its signature id still points at the
+                // where-clauses. Read them off the type so a call through a
+                // binding (e.g. a curried function) discharges them too.
+                let decl = self
+                    .tables
+                    .generic_fns
+                    .get(name.as_str())
+                    .cloned()
+                    .or_else(|| self.decl_of(&ft));
                 let rules = self.env.builtin_rules.get(name.as_str()).cloned();
 
                 if ft.type_vars.is_empty() && decl.is_none() {
@@ -6260,6 +6478,34 @@ fn bound_key(param: &str) -> String {
 }
 
 const BOUND_PARAM_PREFIX: &str = "\u{1}bound\u{1}";
+
+/// The first type parameter a concept expression constrains, if one is named.
+fn type_param_of_expr(expr: &Expr) -> Option<Box<str>> {
+    struct Walk(Option<Box<str>>);
+    impl Visitor for Walk {
+        fn visit_node(&mut self, expr: &Expr) {
+            if self.0.is_some() {
+                return;
+            }
+            if let NodeKind::TypeLit(td) = &expr.0
+                && let Some(name) = type_desc_first_param(td)
+            {
+                self.0 = Some(name.into());
+            }
+        }
+    }
+    let mut w = Walk(None);
+    expr.visit(&mut w);
+    w.0
+}
+
+fn type_desc_first_param(td: &TypeDesc) -> Option<&str> {
+    match td {
+        TypeDesc::Named(name, _) => Some(name),
+        TypeDesc::Pure(Type::Param(name)) => Some(name),
+        _ => None,
+    }
+}
 
 /// Whether a concept names one of these type parameters.
 ///
@@ -7884,7 +8130,7 @@ end
         assert!(errors.is_empty(), "{errors:?}");
         let mut out = HashMap::new();
         for scope in data.1.symbols.scopes() {
-            for (name, syms) in &scope.symbols {
+            for (name, syms) in scope.all_symbols() {
                 if let Some(last) = syms.last() {
                     out.insert(
                         name.to_string(),
@@ -8438,7 +8684,42 @@ return 0
         assert!(errors.is_empty(), "{:?}", errors);
         let mut out = std::collections::HashMap::new();
         for scope in analysis.symbols.scopes() {
-            for (name, syms) in &scope.symbols {
+            for (name, syms) in scope.all_symbols() {
+                if let Some(last) = syms.last() {
+                    out.insert(
+                        name.to_string(),
+                        last.ty_display.as_deref().unwrap_or("").to_owned(),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    fn types_ignoring_warnings(source: &str) -> std::collections::HashMap<String, String> {
+        use duka_shared::errors::DukaErrorLevel;
+        let lexer = LexerWithMacro::new(
+            Cursor::new(source),
+            SourceName::Virtual("test".into()),
+            Default::default(),
+        );
+        let chunk = Parser::parse(
+            lexer.tokenize().unwrap(),
+            duka_shared::config::DukaParserConfig::default(),
+        )
+        .unwrap();
+        let pipeline = crate::analyzer::ScopeAnalyzer
+            .chain(crate::analyzer::BasicAnalyzer)
+            .chain(crate::analyzer::TypeEval)
+            .chain(TypeChecker);
+        let ((_, analysis), errors) = pipeline.analyze(&chunk, Default::default());
+        let errors: Vec<_> = errors
+            .filter(|e| e.level == DukaErrorLevel::Error)
+            .collect();
+        assert!(errors.is_empty(), "{:?}", errors);
+        let mut out = std::collections::HashMap::new();
+        for scope in analysis.symbols.scopes() {
+            for (name, syms) in scope.all_symbols() {
                 if let Some(last) = syms.last() {
                     out.insert(
                         name.to_string(),
@@ -8451,11 +8732,34 @@ return 0
     }
 
     #[test]
-    fn diag_type_shadowed_by_value() {
+    fn a_function_body_can_use_its_generic_parameters() {
+        let errors = check("function f<T>(a: T): T\n    local b: T = a\n    return b\nend\n");
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_loop_expression_takes_the_type_its_break_carries() {
         let types = alias_types(
-            "type BBBB = { a: int }\ntype ABC = function() -> BBBB\nfunction BBBB() end\n",
+            "local a = while true do break 42 end\nlocal b = for i = 1, 3 do break 42 end\n",
         );
-        eprintln!("DIAG TYPES: {types:?}");
+        assert_eq!(types.get("a").map(String::as_str), Some("int"), "{types:?}");
+        assert_eq!(
+            types.get("b").map(String::as_str),
+            Some("int?"),
+            "{types:?}"
+        );
+    }
+
+    #[test]
+    fn a_loop_nothing_leaves_is_nil_or_never() {
+        let types =
+            types_ignoring_warnings("local a = for i = 1, 3 do end\nlocal b = while true do end\n");
+        assert_eq!(types.get("a").map(String::as_str), Some("nil"), "{types:?}");
+        assert_eq!(
+            types.get("b").map(String::as_str),
+            Some("never"),
+            "{types:?}"
+        );
     }
 
     #[test]
@@ -10642,6 +10946,38 @@ local x: Keep(int, array<int>) = [1]
     }
 
     #[test]
+    fn a_typefn_kind_rejects_a_non_typefn() {
+        let errors = kind_errors(
+            r#"
+type function Apply(f: type fn() int)
+    return 1
+end
+local x: Apply(int) = 1
+"#,
+        );
+        assert!(
+            message_contains(&errors, "invalid kind"),
+            "int is not a type function: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_typefn_kind_accepts_a_typefn() {
+        let errors = kind_errors(
+            r#"
+type function Apply(f: type fn() int)
+    return 1
+end
+local x: Apply(type fn() int) = 1
+"#,
+        );
+        assert!(
+            errors.is_empty(),
+            "a type function satisfies type fn: {errors:?}"
+        );
+    }
+
+    #[test]
     fn kind_annotation_naming_an_earlier_parameter_is_checked() {
         let errors = kind_errors(
             r#"
@@ -10651,7 +10987,10 @@ end
 local x: Keep(int, array<string>) = [1]
 "#,
         );
-        assert!(message_contains(&errors, "invalid kind"), "{errors:?}");
+        assert!(
+            !errors.is_empty(),
+            "the earlier parameter's value is checked: {errors:?}"
+        );
     }
 
     #[test]

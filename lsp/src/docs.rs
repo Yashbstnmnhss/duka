@@ -18,7 +18,7 @@ use duka_lib::duka_shared::attributes::attr_doc;
 use duka_lib::duka_shared::docs::{Doc, MetaInfo, MetaItemInfo, keyword_doc, type_doc};
 use duka_lib::duka_shared::dtype::FunctionType;
 use duka_lib::duka_shared::dtype::Type;
-use duka_lib::duka_shared::effects::EffectSet;
+use duka_lib::duka_shared::effects::{Effect, EffectSet};
 
 /// What a hover shows, independent of where the documentation came from.
 pub struct DocView<'a> {
@@ -77,6 +77,44 @@ pub fn keyword_view(name: &str) -> Option<DocView<'static>> {
 
 pub fn type_view(ty: &Type) -> Option<DocView<'static>> {
     type_doc(ty).map(DocView::plain)
+}
+
+/// Short prose for one effect atom.
+pub fn effect_prose(effect: Effect) -> &'static str {
+    match effect {
+        Effect::Mutable => "Reads or writes state that is not local to the call.",
+        Effect::External => {
+            "Reaches outside the program: I/O, the network, the clock, or the environment."
+        }
+        Effect::Throw => "May raise an error that unwinds the call.",
+        Effect::Diverge => "May not return: loops forever or exits the process.",
+        Effect::Nondet => "May give a different answer each time it is called.",
+        Effect::Control => "May capture and resume its own continuation.",
+    }
+}
+
+/// A card for an effect atom written inside `@effects(...)`.
+pub fn effect_view(name: &str) -> DocView<'static> {
+    match Effect::parse(name) {
+        Some(effect) => DocView {
+            name: Cow::Borrowed(effect.name()),
+            signature: Some(format!("effect:{name}")),
+            content: effect_prose(effect),
+            example: None,
+            details: vec![],
+            source: None,
+            is_module: false,
+        },
+        None => DocView {
+            name: Cow::Owned(name.to_owned()),
+            signature: None,
+            content: "",
+            example: None,
+            details: vec![],
+            source: None,
+            is_module: false,
+        },
+    }
 }
 
 /// An attribute is worth describing whether or not the table has an entry for
@@ -298,6 +336,21 @@ pub fn effects_suffix(effects: Option<EffectSet>) -> String {
     } else {
         "".to_owned()
     }
+}
+
+/// The effects declared on a builtin function, by its written path.
+pub fn value_builtin_effects(path: &str) -> Option<EffectSet> {
+    let metas = &*VALUE_BUILTINS;
+    let meta = if path.contains('.') {
+        module_at(metas, path)?
+    } else {
+        core_member(metas, path)?
+    };
+    let FunctionType { effects, .. } = match meta.get_type() {
+        Type::Function(Some(ft)) => ft,
+        _ => return None,
+    };
+    effects
 }
 
 pub fn function_parameters(sig: &FunctionType, names: &[String]) -> Vec<String> {

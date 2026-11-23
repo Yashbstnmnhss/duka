@@ -429,6 +429,25 @@ pub enum SymbolType {
     Field(Type),
 }
 
+impl SymbolType {
+    /// Whether this symbol lives in the type namespace rather than the value
+    /// namespace. A single name may be declared in both, so each lookup knows
+    /// which half of the symbol table to consult.
+    pub const fn is_type(&self) -> bool {
+        matches!(
+            self,
+            Self::ObjectClass(_)
+                | Self::TypeAlias(_)
+                | Self::TypeFunction(_)
+                | Self::InlineTypeFunction(_)
+                | Self::TypeParam { .. }
+                | Self::TypeBuiltin
+                | Self::TypeBinding { .. }
+                | Self::Field(_)
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Symbol {
     pub id: usize,
@@ -456,7 +475,10 @@ pub struct Symbols {
     pub parent: Option<usize>,
     pub parent_function: usize,
     pub children: Vec<usize>,
+    /// The value-context namespace
     pub symbols: HashMap<Box<str>, Vec<Symbol>>,
+    /// The type-context namespace
+    pub type_symbols: HashMap<Box<str>, Vec<Symbol>>,
     pub consts: HashMap<Box<str>, ConstValue>,
     pub labels: HashMap<Box<str>, Span>,
     pub gotos: Vec<(Box<str>, Span)>,
@@ -477,7 +499,7 @@ pub struct Symbols {
 /// table.declare_variable("x", Span::EMPTY, true);
 /// let outer = table.lookup_anywhere("x").unwrap().id;
 ///
-/// table.enter(ScopeType::Normal);
+/// table.enter(ScopeType::Default);
 /// let inner = table.declare_variable("x", at(1), false);
 /// assert_ne!(inner, outer);
 /// assert_eq!(table.lookup("x", at(2)).unwrap().id, inner); // shadowed
@@ -489,8 +511,8 @@ pub struct Symbols {
 #[derive(Debug)]
 pub struct SymbolTable {
     pub scopes: Vec<Symbols>,
-    span_mapper: HashMap<Span, (usize, Box<str>, usize)>,
-    symbol_id_mapper: HashMap<usize, (usize, Box<str>, usize)>,
+    span_mapper: HashMap<Span, (usize, Box<str>, usize, bool)>,
+    symbol_id_mapper: HashMap<usize, (usize, Box<str>, usize, bool)>,
     /// Declaration spans by id, so a position inside a declaration finds it even
     /// when the span asked about is not the exact one it was declared with.
     span_index: Vec<(u32, u32, usize)>,
@@ -503,13 +525,20 @@ pub struct SymbolTable {
 pub enum ScopeType {
     Function,
     #[default]
-    Normal,
+    Default,
     Loop,
 }
 
 impl Default for SymbolTable {
     fn default() -> Self {
         Self::with_global()
+    }
+}
+
+impl Symbols {
+    /// Every name in both namespaces, for tools that list symbols.
+    pub fn all_symbols(&self) -> impl Iterator<Item = (&Box<str>, &Vec<Symbol>)> {
+        self.symbols.iter().chain(self.type_symbols.iter())
     }
 }
 
@@ -521,6 +550,7 @@ impl SymbolTable {
                 parent: None,
                 parent_function: 0,
                 symbols: HashMap::new(),
+                type_symbols: HashMap::new(),
                 labels: HashMap::new(),
                 gotos: vec![],
                 scope_type: ScopeType::Function,
@@ -545,6 +575,7 @@ impl SymbolTable {
                 _ => self.scopes[self.current].parent_function,
             },
             symbols: HashMap::new(),
+            type_symbols: HashMap::new(),
             labels: HashMap::new(),
             gotos: vec![],
             scope_type,
@@ -575,16 +606,25 @@ impl SymbolTable {
     fn push(&mut self, scope_idx: usize, key: Box<str>, symbol: Symbol) -> usize {
         let span = symbol.span;
         let id = symbol.id;
-        let symbols = self.scopes[scope_idx]
-            .symbols
-            .entry(key.clone())
-            .or_default();
+        let is_type = symbol.symbol_type.is_type();
+        let symbols = if is_type {
+            self.scopes[scope_idx]
+                .type_symbols
+                .entry(key.clone())
+                .or_default()
+        } else {
+            self.scopes[scope_idx]
+                .symbols
+                .entry(key.clone())
+                .or_default()
+        };
         let idx = symbols.len();
         symbols.push(symbol);
         self.symbol_id_mapper
-            .insert(id, (scope_idx, key.clone(), idx));
+            .insert(id, (scope_idx, key.clone(), idx, is_type));
         if span != Span::EMPTY {
-            self.span_mapper.insert(span, (scope_idx, key, idx));
+            self.span_mapper
+                .insert(span, (scope_idx, key, idx, is_type));
             self.span_index
                 .push((span.start.at_char, span.end.at_char, id));
         }
@@ -598,14 +638,14 @@ impl SymbolTable {
         if span == Span::EMPTY {
             return None;
         }
-        if let Some((scope_idx, key, idx)) = self.span_mapper.get(&span) {
-            return self
-                .scopes
-                .get(*scope_idx)?
-                .symbols
-                .get(key)?
-                .get(*idx)
-                .map(|s| s.id);
+        if let Some((scope_idx, key, idx, is_type)) = self.span_mapper.get(&span) {
+            let scope = self.scopes.get(*scope_idx)?;
+            let list = if *is_type {
+                scope.type_symbols.get(key)
+            } else {
+                scope.symbols.get(key)
+            };
+            return list?.get(*idx).map(|s| s.id);
         }
         let at = span.start.at_char;
         let mut containing: Option<(u32, usize)> = None;
@@ -873,10 +913,14 @@ impl SymbolTable {
     pub fn lookup_unambiguous(&self, key: &str) -> Option<&Symbol> {
         let mut found: Option<&Symbol> = None;
         for scope in &self.scopes {
-            let Some(symbols) = scope.symbols.get(key) else {
-                continue;
-            };
-            let Some(last) = symbols.iter().next_back() else {
+            let Some(last) = scope
+                .symbols
+                .get(key)
+                .into_iter()
+                .chain(scope.type_symbols.get(key))
+                .flatten()
+                .next_back()
+            else {
                 continue;
             };
             match found {
@@ -899,7 +943,13 @@ impl SymbolTable {
     pub fn resolve_at(&self, offset: (u32, u32), key: &str) -> Option<&Symbol> {
         self.scopes
             .iter()
-            .filter_map(|scope| scope.symbols.get(key))
+            .flat_map(|scope| {
+                scope
+                    .symbols
+                    .get(key)
+                    .into_iter()
+                    .chain(scope.type_symbols.get(key))
+            })
             .flatten()
             .filter(|symbol| symbol.owner.is_none())
             // A declaration has to come before the place that reads it, which is
@@ -924,10 +974,15 @@ impl SymbolTable {
     }
 
     pub fn lookup_named(&self, key: &str) -> Option<&Symbol> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.symbols.get(key).and_then(|s| s.iter().next_back()))
+        self.scopes.iter().rev().find_map(|scope| {
+            scope
+                .symbols
+                .get(key)
+                .into_iter()
+                .chain(scope.type_symbols.get(key))
+                .flatten()
+                .next_back()
+        })
     }
 
     /// The innermost declaration of `key`, whichever namespace it is in.
@@ -945,16 +1000,14 @@ impl SymbolTable {
         self.scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.symbols.get(key).and_then(|s| s.iter().next_back()))
+            .find_map(|scope| scope.type_symbols.get(key).and_then(|s| s.last()))
     }
 
     /// [`Self::lookup_type`], but for a viewer already standing in a scope.
     pub fn lookup_type_at(&self, key: &str, who: usize) -> Option<&Symbol> {
         let mut id = who;
         while let Some(scope) = self.scopes.get(id) {
-            if let Some(symbols) = scope.symbols.get(key)
-                && let Some(symbol) = symbols.iter().next_back()
-            {
+            if let Some(symbol) = scope.type_symbols.get(key).and_then(|s| s.last()) {
                 return Some(symbol);
             }
             match scope.parent {
@@ -966,8 +1019,13 @@ impl SymbolTable {
     }
 
     fn symbol_mut_by_id(&mut self, id: usize) -> Option<&mut Symbol> {
-        let (scope_idx, key, idx) = self.symbol_id_mapper.get(&id).cloned()?;
-        let symbols = self.scopes.get_mut(scope_idx)?.symbols.get_mut(&key)?;
+        let (scope_idx, key, idx, is_type) = self.symbol_id_mapper.get(&id).cloned()?;
+        let scope = self.scopes.get_mut(scope_idx)?;
+        let symbols = if is_type {
+            scope.type_symbols.get_mut(&key)?
+        } else {
+            scope.symbols.get_mut(&key)?
+        };
         symbols.get_mut(idx)
     }
 
@@ -1016,8 +1074,13 @@ impl SymbolTable {
     }
 
     pub fn symbol_by_id(&self, id: usize) -> Option<&Symbol> {
-        let &(scope_idx, ref key, idx) = self.symbol_id_mapper.get(&id)?;
-        let symbols = self.scopes.get(scope_idx)?.symbols.get(key)?;
+        let &(scope_idx, ref key, idx, is_type) = self.symbol_id_mapper.get(&id)?;
+        let scope = self.scopes.get(scope_idx)?;
+        let symbols = if is_type {
+            scope.type_symbols.get(key)?
+        } else {
+            scope.symbols.get(key)?
+        };
         symbols.get(idx)
     }
     pub fn scopes(&self) -> &[Symbols] {
@@ -1030,7 +1093,7 @@ impl SymbolTable {
     pub fn global_names(&self) -> HashSet<Box<str>> {
         self.scopes
             .iter()
-            .flat_map(|scope| scope.symbols.iter())
+            .flat_map(|scope| scope.all_symbols())
             .filter(|(_, syms)| syms.iter().any(|s| s.is_global))
             .map(|(name, _)| name.clone())
             .collect()
@@ -1131,10 +1194,16 @@ impl SymbolTable {
     fn lookup_in(&self, key: &str, who: usize, until: Span) -> Option<&Symbol> {
         let mut id = who;
         while let Some(scope) = self.scopes.get(id) {
-            if let Some(symbols) = scope.symbols.get(key)
-                && let Some(symbol) = symbols.iter().rev().find(|s| s.span <= until)
-            {
-                return Some(symbol);
+            let found = scope
+                .symbols
+                .get(key)
+                .into_iter()
+                .chain(scope.type_symbols.get(key))
+                .flatten()
+                .filter(|s| s.span <= until)
+                .max_by_key(|s| s.span);
+            if found.is_some() {
+                return found;
             }
 
             match scope.parent {

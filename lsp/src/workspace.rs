@@ -263,6 +263,7 @@ impl Workspace {
                 doc.invalidated_at = self.revision;
                 doc.analysis = None;
                 doc.line_index = None;
+                self.build_caches.remove(&uri.to_string());
                 true
             }
             None => {
@@ -578,6 +579,10 @@ impl Workspace {
         }
         old[..common].chars().count() as u32
     }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 pub type SharedWorkspace = Mutex<Workspace>;
@@ -608,10 +613,6 @@ impl Workspace {
             .get(uri)
             .filter(|doc| doc.analysis.is_some())
             .map(|doc| doc.revision)
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision
     }
 }
 

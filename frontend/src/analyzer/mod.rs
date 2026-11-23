@@ -870,35 +870,35 @@ impl DukaAnalyzer for ScopeAnalyzer {
             }
             fn visit_if_clause_block(&mut self, _block: &IfClause, enter: bool) {
                 if enter {
-                    self.0.symbols.enter(ScopeType::Normal);
+                    self.0.symbols.enter(ScopeType::Default);
                 } else {
                     self.0.symbols.exit();
                 }
             }
             fn visit_if_clauses_block(&mut self, _block: &If, enter: bool) {
                 if enter {
-                    self.0.symbols.enter(ScopeType::Normal);
+                    self.0.symbols.enter(ScopeType::Default);
                 } else {
                     self.0.symbols.exit();
                 }
             }
             fn visit_if_else_block(&mut self, _block: &If, enter: bool) {
                 if enter {
-                    self.0.symbols.enter(ScopeType::Normal);
+                    self.0.symbols.enter(ScopeType::Default);
                 } else {
                     self.0.symbols.exit();
                 }
             }
             fn visit_match_else_block(&mut self, _block: &Match, enter: bool) {
                 if enter {
-                    self.0.symbols.enter(ScopeType::Normal);
+                    self.0.symbols.enter(ScopeType::Default);
                 } else {
                     self.0.symbols.exit();
                 }
             }
             fn visit_match_clause_block(&mut self, _block: &MatchClause, enter: bool) {
                 if enter {
-                    self.0.symbols.enter(ScopeType::Normal);
+                    self.0.symbols.enter(ScopeType::Default);
                 } else {
                     self.0.symbols.exit();
                 }
@@ -957,7 +957,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
             }
             fn visit_do_stmt_block(&mut self, _block: &NodeKind, enter: bool) {
                 if enter {
-                    self.0.symbols.enter(ScopeType::Normal);
+                    self.0.symbols.enter(ScopeType::Default);
                 } else {
                     self.0.symbols.exit();
                 }

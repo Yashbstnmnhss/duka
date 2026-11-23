@@ -1,6 +1,11 @@
 use std::{collections::HashMap, fmt::Display};
 
-use duka_shared::dtype::{Constraint, Kind, KindShape, NoExt, Ty, Type};
+use duka_shared::{
+    constants::ctype,
+    dtype::{Brand, Constraint, Kind, KindShape, NoExt, Pattern, Ty, Type, Units},
+    types::BinOp,
+    value::ConstValue,
+};
 
 use crate::{
     analyzer::builtin::TypeFunctionBuiltin,
@@ -10,12 +15,151 @@ use crate::{
 /// What the type context adds past the value context: the evaluator's
 /// intermediates. A container in `TypeContext` may hold any of these in any
 /// slot; the value context cannot hold one at all.
-#[derive(Debug, Clone, PartialEq)]
+/// A cloneable, comparable payload the type evaluator carries, materialized
+/// back into a `Type` when it reaches the type system.
+pub trait TypeUserDataPayload: std::fmt::Debug + Send + Sync {
+    fn type_name(&self) -> &'static str;
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn clone_box(&self) -> Box<dyn TypeUserDataPayload>;
+    fn eq_box(&self, other: &dyn TypeUserDataPayload) -> bool;
+    fn as_type(&self) -> Type;
+    fn display(&self) -> String {
+        self.as_type().to_string()
+    }
+    /// The payload's algebra for `*` `/` `^`.
+    fn binary(&self, _op: BinOp, _other: &TypeValue) -> Option<TypeValue> {
+        None
+    }
+}
+
+#[derive(Debug)]
+pub struct TypeUserData {
+    pub name: Box<str>,
+    pub payload: Box<dyn TypeUserDataPayload>,
+}
+
+impl Clone for TypeUserData {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            payload: self.payload.clone_box(),
+        }
+    }
+}
+
+impl PartialEq for TypeUserData {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.payload.eq_box(&*other.payload)
+    }
+}
+
+impl TypeUserDataPayload for Pattern {
+    fn type_name(&self) -> &'static str {
+        ctype::PATTERN_UD
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn TypeUserDataPayload> {
+        Box::new(self.clone())
+    }
+    fn eq_box(&self, other: &dyn TypeUserDataPayload) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Pattern>()
+            .is_some_and(|p| p == self)
+    }
+    fn as_type(&self) -> Type {
+        Ty::Pattern(Box::new(self.clone()))
+    }
+}
+
+fn units_from(value: &TypeValue) -> Option<Units> {
+    match value.untag() {
+        Ty::Ext(TypeLeaf::UserData(d)) if d.payload.type_name() == ctype::UNIT_UD => {
+            d.payload.as_any().downcast_ref::<Units>().cloned()
+        }
+        other => crate::analyzer::builtin::units_of(other).ok(),
+    }
+}
+
+impl TypeUserDataPayload for Units {
+    fn type_name(&self) -> &'static str {
+        ctype::UNIT_UD
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn TypeUserDataPayload> {
+        Box::new(self.clone())
+    }
+    fn eq_box(&self, other: &dyn TypeUserDataPayload) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Units>()
+            .is_some_and(|u| u == self)
+    }
+    fn as_type(&self) -> Type {
+        crate::analyzer::builtin::unit_table_type(self)
+    }
+    fn display(&self) -> String {
+        format!("<{self}>")
+    }
+    fn binary(&self, op: BinOp, other: &TypeValue) -> Option<TypeValue> {
+        let result = match op {
+            BinOp::Multiply => Units::mul(self, &units_from(other)?),
+            BinOp::Divide => Units::div(self, &units_from(other)?),
+            BinOp::Pow => match other.to_type() {
+                Type::Literal(ConstValue::Int(n)) => self.pow(i32::try_from(n).ok()?),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(unit_value(result))
+    }
+}
+
+impl TypeUserDataPayload for Brand {
+    fn type_name(&self) -> &'static str {
+        ctype::BRAND_UD
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn clone_box(&self) -> Box<dyn TypeUserDataPayload> {
+        Box::new(self.clone())
+    }
+    fn eq_box(&self, other: &dyn TypeUserDataPayload) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Brand>()
+            .is_some_and(|b| b == self)
+    }
+    fn as_type(&self) -> Type {
+        Ty::Brand(Box::new(self.clone()))
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum TypeLeaf {
     Final(Type),
     Closure(Box<TypeClosure>),
     Tagged { ty: Box<TypeContext>, id: usize },
     Constraints(Box<[Constraint]>),
+    UserData(TypeUserData),
+}
+
+impl PartialEq for TypeLeaf {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Final(a), Self::Final(b)) => a == b,
+            (Self::Closure(a), Self::Closure(b)) => a == b,
+            (Self::Tagged { ty: a, .. }, Self::Tagged { ty: b, .. }) => a == b,
+            (Self::Constraints(a), Self::Constraints(b)) => a == b,
+            (Self::UserData(a), Self::UserData(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// The context the evaluator works in: every container slot is a
@@ -27,6 +171,7 @@ impl TypeLeaf {
         match self {
             Self::Final(ty) => Kind::OfType(ty.clone()),
             Self::Closure(_) => Kind::TypeFn(None),
+            Self::UserData(d) => Kind::OfType(d.payload.as_type()),
             _ => Kind::AnyType,
         }
     }
@@ -39,6 +184,7 @@ impl Display for TypeLeaf {
             TypeLeaf::Tagged { ty, .. } => write!(f, "{ty}"),
             TypeLeaf::Closure(tc) => write!(f, "Closure({})", tc.name()),
             TypeLeaf::Constraints(cs) => write!(f, "constraints[{}]", cs.len()),
+            TypeLeaf::UserData(d) => write!(f, "{}", d.payload.display()),
         }
     }
 }
@@ -49,6 +195,37 @@ impl Default for TypeLeaf {
     }
 }
 
+pub fn as_pattern(value: &TypeValue) -> Option<&Pattern> {
+    match value.untag() {
+        Ty::Pattern(p) => Some(p),
+        Ty::Ext(TypeLeaf::UserData(d)) if &*d.name == ctype::PATTERN_UD => {
+            d.payload.as_any().downcast_ref::<Pattern>()
+        }
+        _ => None,
+    }
+}
+
+pub fn pattern_value(pattern: Pattern) -> TypeValue {
+    Ty::Ext(TypeLeaf::UserData(TypeUserData {
+        name: ctype::PATTERN_UD.into(),
+        payload: Box::new(pattern),
+    }))
+}
+
+pub fn unit_value(units: Units) -> TypeValue {
+    Ty::Ext(TypeLeaf::UserData(TypeUserData {
+        name: ctype::UNIT_UD.into(),
+        payload: Box::new(units),
+    }))
+}
+
+pub fn brand_value(brand: Brand) -> TypeValue {
+    Ty::Ext(TypeLeaf::UserData(TypeUserData {
+        name: ctype::BRAND_UD.into(),
+        payload: Box::new(brand),
+    }))
+}
+
 /// The type a value denotes when only comparison or printing matters: a
 /// closure is `any` because there is no table to intern it into, and the
 /// containers are rebuilt around that.
@@ -57,6 +234,7 @@ pub fn to_type_lossy(value: &TypeContext) -> Type {
         Ty::Ext(TypeLeaf::Final(ty)) => ty.clone(),
         Ty::Ext(TypeLeaf::Tagged { ty, .. }) => to_type_lossy(ty),
         Ty::Ext(TypeLeaf::Closure(_)) | Ty::Ext(TypeLeaf::Constraints(_)) => Ty::Any,
+        Ty::Ext(TypeLeaf::UserData(d)) => d.payload.as_type(),
         Ty::Union(ts) => Ty::Union(ts.iter().map(to_type_lossy).collect()),
         Ty::TypeTuple(items, rest) => Ty::TypeTuple(
             items.iter().map(to_type_lossy).collect(),
@@ -178,6 +356,17 @@ fn explode(ty: &Type) -> TypeValue {
     }
 }
 
+/// Whether a value is a type function, in any evaluator shape.
+pub fn is_typefn_value(value: &TypeValue) -> bool {
+    match untag(value) {
+        Ty::Ext(TypeLeaf::Closure(_)) => true,
+        Ty::Ext(TypeLeaf::Final(Type::TypeFn { .. })) => true,
+        Ty::TypeFn { .. } => true,
+        Ty::Union(items) => items.iter().all(is_typefn_value),
+        _ => false,
+    }
+}
+
 pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String> {
     let expanded;
     let value = match untag(value) {
@@ -187,7 +376,8 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
         }
         other => other,
     };
-    if kind_undecided(value) {
+    // TypeFn is a real constraint; the undecided rule would pass everything.
+    if !matches!(kind, Kind::TypeFn(_)) && kind_undecided(value) {
         return Ok(());
     }
     let ty = value;
@@ -216,10 +406,13 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
             other => Err(format!("expected a literal type, got {other}")),
         },
         Kind::Shape(shape, args) => shape_accepts(*shape, args, value),
-        Kind::TypeFn(_) => match ty {
-            Ty::Ext(TypeLeaf::Closure(_)) => Ok(()),
-            other => Err(format!("expected a type function, got {other}")),
-        },
+        Kind::TypeFn(_) => {
+            if is_typefn_value(value) {
+                Ok(())
+            } else {
+                Err(format!("expected a type function, got {}", value.to_type()))
+            }
+        }
         Kind::Either(members) => {
             for member in members.iter() {
                 if kind_accepts(member, value).is_ok() {
@@ -302,7 +495,7 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
                 Err("expected no kind arguments for type union".to_owned())
             }
         }
-        (KindShape::Pattern, Ty::Pattern(..)) => {
+        (KindShape::Pattern, other) if as_pattern(other).is_some() => {
             if args.is_empty() {
                 Ok(())
             } else {
@@ -335,6 +528,7 @@ pub fn collapse(value: &TypeContext, closures: &mut Vec<TypeClosure>) -> Type {
             }
         }
         TypeLeaf::Constraints(_) => Ty::Any,
+        TypeLeaf::UserData(d) => d.payload.as_type(),
     };
     match value {
         Ty::Ext(ext) => leaf(ext),
@@ -417,6 +611,33 @@ mod tests {
 
     fn unit_mul(_: Box<[TypeValue]>) -> crate::analyzer::builtin::arg::TypeResult {
         Err("test stub".to_owned())
+    }
+
+    #[test]
+    fn a_pattern_value_is_userdata_and_materializes_back() {
+        use duka_shared::dtype::{CmpOp, NumPred, Pred};
+
+        let p = Pattern {
+            base: Type::Int,
+            pred: Pred::Int(NumPred::cmp(CmpOp::Gt, 0)),
+        };
+        let value = pattern_value(p.clone());
+        assert!(matches!(value, Ty::Ext(TypeLeaf::UserData(_))));
+        assert_eq!(value.to_type(), Ty::Pattern(Box::new(p.clone())));
+        assert_eq!(as_pattern(&value), Some(&p));
+    }
+
+    #[test]
+    fn a_unit_value_is_userdata_and_materializes_back() {
+        use duka_shared::dtype::Label;
+
+        let b = Brand {
+            base: Type::Int,
+            label: Label::Unit(duka_shared::dtype::Units::default()),
+        };
+        let value = brand_value(b.clone());
+        assert!(matches!(value, Ty::Ext(TypeLeaf::UserData(_))));
+        assert_eq!(value.to_type(), Ty::Brand(Box::new(b)));
     }
 
     #[test]

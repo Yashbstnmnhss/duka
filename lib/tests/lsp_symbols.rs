@@ -18,7 +18,7 @@ fn names(src: &str) -> Vec<(String, String)> {
     table
         .scopes
         .iter()
-        .flat_map(|scope| scope.symbols.iter())
+        .flat_map(|scope| scope.all_symbols())
         .map(|(name, symbols)| {
             let kind = symbols
                 .first()

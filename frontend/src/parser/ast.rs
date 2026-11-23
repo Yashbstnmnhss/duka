@@ -138,7 +138,6 @@ pub enum NodeKind {
     Match(Match),
 
     /// var, start value, condition, step, body
-    #[tag(stmt_only)]
     #[tag(tcx)]
     ForNumeric(
         Path,
@@ -150,7 +149,6 @@ pub enum NodeKind {
         Box<Block>,
         #[nonvisiting] Option<Name>,
     ),
-    #[tag(stmt_only)]
     #[tag(tcx)]
     ForGeneric(
         Box<[Path]>,
@@ -161,7 +159,6 @@ pub enum NodeKind {
         #[nonvisiting] bool, /* banged? */
         #[nonvisiting] Option<Name>,
     ),
-    #[tag(stmt_only)]
     #[tag(tcx)]
     While(
         Box<Node>,

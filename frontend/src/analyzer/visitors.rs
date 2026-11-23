@@ -259,9 +259,9 @@ checker! {
 
     },
     fn visit_node(&mut self, stmt: &Stmt) {
-        let (to, is_break, carries) = match &stmt.0 {
-            NodeKind::Break(to, values, false) => (to.as_ref(), true, !values.is_empty()),
-            NodeKind::Continue(to) => (to.as_ref(), false, false),
+        let (to, is_break) = match &stmt.0 {
+            NodeKind::Break(to, _, false) => (to.as_ref(), true),
+            NodeKind::Continue(to) => (to.as_ref(), false),
             _ => return,
         };
 
@@ -281,13 +281,7 @@ checker! {
                 self.error(DukaSemanticError::InvalidLoopFlowControl, stmt.1, []);
                 return;
             };
-            if is_break {
-                // the body it names may sit outside the loop it is written in,
-                // so a value is fine as long as that body is a `do`
-                if carries && hit.is_loop() {
-                    self.error(DukaSemanticError::InvalidLoopBreakValue, stmt.1, []);
-                }
-            } else if !hit.is_loop() {
+            if !is_break && !hit.is_loop() {
                 // restarting a `do` would re-enter it, which nothing here can
                 // express
                 self.error(DukaSemanticError::InvalidLoopFlowControl, stmt.1, []);
@@ -305,16 +299,8 @@ checker! {
             }
             return;
         }
-        match self.bodies.last() {
-            None | Some(Enclosing::Function) => {
-                self.error(DukaSemanticError::InvalidLoopFlowControl, stmt.1, [])
-            }
-            Some(Enclosing::Loop(_)) if carries => {
-                // a loop is a statement: whatever the `break` carried has
-                // nowhere to go, only a `do` block has a value for it
-                self.error(DukaSemanticError::InvalidLoopBreakValue, stmt.1, []);
-            }
-            _ => {}
+        if matches!(self.bodies.last(), None | Some(Enclosing::Function)) {
+            self.error(DukaSemanticError::InvalidLoopFlowControl, stmt.1, [])
         }
     }
 }

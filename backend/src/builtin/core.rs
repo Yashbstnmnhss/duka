@@ -163,7 +163,7 @@ fn impl_as_const(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     type_params(T),
     params(who: T),
     returns(Bang(T)),
-    flags(@inline(fake), @keywordish())
+    flags(@inline(fake), @keywordish(), @feature(bang_func))
 )]
 fn impl_bang(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     Ok(who)
@@ -224,7 +224,7 @@ fn impl_clone(h: &mut Heap, val: RuntimeValue) -> Result<RuntimeValue, DukaRunti
             let t = t.borrow();
             RuntimeValue::Table(h.alloc(GcCell::new(RuntimeDukaTable {
                 inner: t.inner.clone(),
-                metatable: t.metatable,
+                metatable: t.metatable.clone(),
             })))
         }
         _ => val,
@@ -235,15 +235,20 @@ fn impl_collect_garbage(api: &mut NativeApi) -> Result<(), DukaRuntimeError> {
     api.request_gc();
     Ok(())
 }
-#[duka_builtin(name = "curry", doc = "Bind arguments to a function partially", params(f: fn, args: vararg), returns(any))]
+#[duka_builtin(
+    name = "curry",
+    doc = "Bind arguments to a function partially",
+    type_params(F, ...Bound),
+    params(f: F, args: vararg<Bound>),
+    returns(Curry(F, Bound))
+)]
 fn impl_curry(
     h: &mut Heap,
-    sv: &mut CoState,
-    api: &mut NativeApi,
+    _sv: &mut CoState,
+    _api: &mut NativeApi,
     f: RuntimeValue,
     args: Vec<RuntimeValue>,
 ) -> Result<RuntimeValue, DukaRuntimeError> {
-    let _ = (sv, api);
     if !f.is_function() {
         return Ok(f);
     }

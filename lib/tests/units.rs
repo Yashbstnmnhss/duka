@@ -1,6 +1,20 @@
-//! Units as type tables with metatable operators.
+//! Units as type-context userdata with Rust-defined algebra.
 
 use duka_lib::harness::simple_run;
+
+#[test]
+fn unit_algebra_needs_no_metamethod_table() {
+    // `Unit` is userdata now; the operators work without a `__mul` table on it.
+    simple_run(
+        r#"
+type Meter = Unit("m")
+type Second = Unit("s")
+type Velocity = WithUnit(float, (Meter / Second))
+return as.<Velocity>(1.0)
+"#,
+    )
+    .unwrap();
+}
 
 #[test]
 fn a_unit_divides_into_a_derived_unit() {

@@ -201,8 +201,6 @@ export type function IsSubOf(A, B) = IsSubType(A, B)
 
 export type Unsigned = Patterns.GePat(int, 0)
 
-type UnitMT = { __mul = MulUnit, __div = DivUnit, __pow = PowUnit }
-
 export type function Unit(text)
-    return WithMetatable(ParseUnit(text), UnitMT)
+    return ParseUnit(text)
 end

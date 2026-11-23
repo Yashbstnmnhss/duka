@@ -22,6 +22,7 @@ pub struct ObjectMethod {
     /// Where the body is, so a checker walking into it can tell which class the
     /// method belongs to and what `self` is.
     pub body_span: Span,
+    /// Starting with `:` means this is a method on instance, instead of a static function
     pub is_static: bool,
 }
 ///object类型本身

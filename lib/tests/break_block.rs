@@ -222,18 +222,43 @@ fn the_desugarers_own_label_is_not_something_a_source_can_write() {
 }
 
 #[test]
-fn break_with_a_value_inside_a_loop_is_an_error() {
-    assert!(simple_run_last("for i = 1, 3 do break i end").is_err());
-    assert!(simple_run_last("while true do break 1 end").is_err());
-    assert!(
+fn a_loop_that_runs_out_is_nil() {
+    assert_eq!(
+        simple_run_last("local x = for i = 1, 3 do end\nreturn x").unwrap(),
+        RuntimeValue::Nil
+    );
+}
+
+#[test]
+fn an_inner_loop_keeps_its_own_break_value() {
+    assert_eq!(
+        simple_run_last(
+            "local x = while true do for i = 1, 3 do break 7 end break 42 end\nreturn x"
+        )
+        .unwrap(),
+        RuntimeValue::Int(42)
+    );
+}
+
+#[test]
+fn break_with_a_value_inside_a_loop_yields_the_value() {
+    assert_eq!(
+        simple_run_last("local x = for i = 1, 3 do break i end\nreturn x").unwrap(),
+        RuntimeValue::Int(1)
+    );
+    assert_eq!(
+        simple_run_last("local x = while true do break 42 end\nreturn x").unwrap(),
+        RuntimeValue::Int(42)
+    );
+    assert_eq!(
         simple_run_last(
             r#"
-            for k, v in pairs({1}) do
-                break k
-            end
+            local k = for i, v in ipairs([1]) do break i end
+            return k
             "#
         )
-        .is_err()
+        .unwrap(),
+        RuntimeValue::Int(0)
     );
 }
 

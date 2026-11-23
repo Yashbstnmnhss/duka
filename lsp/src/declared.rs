@@ -3,9 +3,13 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use duka_lib::duka_frontend::lexer::token::TokenKind;
+use duka_lib::duka_shared::attributes::ATTRIBUTES;
 use duka_lib::duka_shared::docs::{
     ConstraintMeta, DocType, MetaInfo, MetaItemInfo, ParamMeta, ReturnMeta, VarMeta, WhereMeta,
 };
+use duka_lib::duka_shared::effects::{EFFECT_ATOMS, Effect};
+use duka_lib::duka_shared::errors::Span;
 use tower_lsp::lsp_types::Url;
 
 use crate::docs;
@@ -420,6 +424,37 @@ static FILES: std::sync::LazyLock<Vec<Generated>> = std::sync::LazyLock::new(|| 
         line_of: types.line_of,
     });
 
+    let mut attributes = Writer::new(PREAMBLE);
+    for (name, _, doc) in ATTRIBUTES {
+        attributes.doc(doc.get_doc().content);
+        attributes
+            .line_of
+            .insert(format!("@{name}"), attributes.line);
+        attributes.raw(&format!("@{name}"));
+        attributes.raw("");
+    }
+    out.push(Generated {
+        name: "attributes.duka".to_owned(),
+        text: attributes.text,
+        line_of: attributes.line_of,
+    });
+
+    let mut effects = Writer::new(PREAMBLE);
+    for effect in EFFECT_ATOMS {
+        let name = effect.name();
+        effects.doc(crate::docs::effect_prose(*effect));
+        effects
+            .line_of
+            .insert(format!("effect:{name}"), effects.line);
+        effects.raw(&format!("@effects({name})"));
+        effects.raw("");
+    }
+    out.push(Generated {
+        name: "effects.duka".to_owned(),
+        text: effects.text,
+        line_of: effects.line_of,
+    });
+
     out
 });
 
@@ -470,9 +505,119 @@ pub fn text_for(uri: &Url) -> Option<&'static str> {
         .find(|file| file.uri().as_ref() == Some(uri))
         .map(|file| file.text.as_str())
 }
+
+/// The previous token that carries meaning, skipping comments and EOF.
+fn prev_sig(tokens: &[(TokenKind, Span)], mut at: usize) -> Option<usize> {
+    while at > 0 {
+        at -= 1;
+        if !tokens[at].0.is_comment() && !tokens[at].0.is_terminator() {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The virtual-file key for an `@attribute` or an effect atom in `@effects(...)`.
+pub fn virtual_key(tokens: &[(TokenKind, Span)], index: usize) -> Option<String> {
+    let TokenKind::Ident(name) = &tokens.get(index)?.0 else {
+        return None;
+    };
+    let name = name.as_str();
+
+    if let Some(p) = prev_sig(tokens, index)
+        && matches!(tokens[p].0, TokenKind::At)
+    {
+        return Some(format!("@{name}"));
+    }
+
+    if Effect::parse(name).is_none() {
+        return None;
+    }
+
+    let mut depth = 0usize;
+    let mut at = index;
+    while let Some(p) = prev_sig(tokens, at) {
+        match &tokens[p].0 {
+            TokenKind::RParen => depth += 1,
+            TokenKind::LParen if depth > 0 => depth -= 1,
+            TokenKind::LParen => {
+                let is_effects = prev_sig(tokens, p)
+                    .is_some_and(|a| matches!(&tokens[a].0, TokenKind::Ident(n) if n == "effects"))
+                    && prev_sig(tokens, p)
+                        .and_then(|a| prev_sig(tokens, a))
+                        .is_some_and(|a| matches!(tokens[a].0, TokenKind::At));
+                if is_effects {
+                    return Some(format!("effect:{name}"));
+                }
+            }
+            _ => {}
+        }
+        at = p;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    use duka_lib::duka_frontend::prelude::LexerWithMacro;
+    use duka_lib::duka_shared::types::{DukaLexer, SourceName};
+
+    fn key_at(src: &str, name: &str) -> Option<String> {
+        let lexer = LexerWithMacro::new(
+            Cursor::new(src.as_bytes()),
+            SourceName::Unnamed,
+            Default::default(),
+        );
+        let stream = lexer.tokenize().expect("tokens");
+        let toks = &stream.tokens[..];
+        let i = toks
+            .iter()
+            .position(|(k, _)| matches!(k, TokenKind::Ident(n) if n == name))
+            .expect("ident present");
+        virtual_key(toks, i)
+    }
+
+    #[test]
+    fn an_attribute_name_gets_the_attribute_key() {
+        assert_eq!(
+            key_at("@declare\nfunction f()\nend\n", "declare"),
+            Some("@declare".to_owned())
+        );
+    }
+
+    #[test]
+    fn effect_atoms_in_an_effects_group_get_effect_keys() {
+        let src = "@effects(external, deny(throw))\nfunction f()\nend\n";
+        assert_eq!(key_at(src, "external"), Some("effect:external".to_owned()));
+        assert_eq!(key_at(src, "throw"), Some("effect:throw".to_owned()));
+    }
+
+    #[test]
+    fn a_user_variable_named_like_an_effect_is_not_hijacked() {
+        assert_eq!(key_at("local throw = 1\n", "throw"), None);
+        assert_eq!(key_at("local effects = 1\n", "effects"), None);
+    }
+
+    #[test]
+    fn an_effect_atom_outside_an_effects_group_is_not_hijacked() {
+        let src = "local x = f(throw)\n";
+        assert_eq!(key_at(src, "throw"), None);
+    }
+
+    #[test]
+    fn the_virtual_files_have_keys_for_attributes_and_effects() {
+        assert_eq!(
+            locate("@effects").map(|(uri, _)| uri.as_str().to_owned()),
+            Some("duka-virtual:/attributes.duka".to_owned())
+        );
+        assert_eq!(
+            locate("effect:throw").map(|(uri, _)| uri.as_str().to_owned()),
+            Some("duka-virtual:/effects.duka".to_owned())
+        );
+    }
 
     /// A static is a value the runtime provides, so it is written as one: the
     /// name is the value's and the type is what it holds.

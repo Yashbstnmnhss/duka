@@ -15,6 +15,7 @@ use duka_lib::duka_frontend::lexer::token::TokenKind;
 use duka_lib::duka_shared::constants::{ccallish, cgen, cpar, csugar, ctype};
 use duka_lib::duka_shared::{
     dtype::{FunctionType, Type},
+    effects::EffectSet,
     errors::Span,
     types::SourceName,
     utils::SymbolType,
@@ -378,17 +379,6 @@ impl Backend {
     /// Publishes diagnostics now: the file the reader just touched, then every
     /// other open document, since one of them may read the file the errors
     /// moved out of.
-    async fn publish(&self, uri: &Url) {
-        let mut order = vec![uri.clone()];
-        order.extend(
-            lock(&self.workspace)
-                .open_uris()
-                .into_iter()
-                .filter(|open| open != uri),
-        );
-        publish_round(&self.client, &self.workspace, &self.published, &order).await;
-    }
-
     /// Schedules a publish once the typing pauses. A newer edit for the same
     /// file takes over the schedule, so a burst of changes costs one analysis.
     fn schedule_publish(&self, uri: &Url) {
@@ -423,8 +413,81 @@ impl Backend {
         });
     }
 
-    /// The inlay hints of one document: what a declaration inferred, what each
-    /// call site's parameters are called, and where a `goto` lands.
+    /// The `(` of the call whose callee name is at `i`.
+    fn call_paren(tokens: &[(TokenKind, Span)], i: usize) -> Option<usize> {
+        let mut paren = i + 1;
+        if matches!(tokens.get(paren).map(|(t, _)| t), Some(TokenKind::Dot))
+            && matches!(tokens.get(paren + 1).map(|(t, _)| t), Some(TokenKind::Less))
+        {
+            paren += 2;
+            let mut depth = 1usize;
+            while let Some((tk, _)) = tokens.get(paren) {
+                match tk {
+                    TokenKind::Less => depth += 1,
+                    TokenKind::Greater => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                paren += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            paren += 1;
+        }
+        matches!(tokens.get(paren).map(|(t, _)| t), Some(TokenKind::LParen)).then_some(paren)
+    }
+
+    /// The declared effects of the callee at `span`.
+    fn callee_effects(
+        analysis: &compile::DocAnalysis,
+        span: Span,
+        kind: &TokenKind,
+    ) -> Option<EffectSet> {
+        if let Some(link) = analysis.scope.links.iter().find(|l| l.name_span == span)
+            && let Some(object) = analysis.scope.objects.get(link.owner)
+            && let Some(method) = object.methods.iter().find(|m| m.span == link.decl_span)
+        {
+            return method.sig.effects;
+        }
+        let table = &analysis.scope.symbols;
+        let symbol = table
+            .symbol_at_span(span)
+            .or_else(|| {
+                analysis
+                    .scope
+                    .uses
+                    .get(&span)
+                    .and_then(|id| table.symbol_by_id(*id))
+            })
+            .or_else(|| {
+                ident_name(kind)
+                    .and_then(|name| table.resolve_at((span.start.line, span.start.column), name))
+            });
+        if let Some(symbol) = symbol
+            && let Some(ty) = symbol.ty.as_deref()
+            && let Some(effects) = as_function(ty).and_then(|ft| ft.effects)
+        {
+            return Some(effects);
+        }
+        crate::docs::value_builtin_effects(&member_or_name(analysis, span))
+    }
+
+    fn effect_hint_label(effects: Option<EffectSet>) -> Option<String> {
+        let effects = effects?;
+        if effects.yes.is_empty() && effects.no.is_empty() {
+            return None;
+        }
+        let suffix = crate::docs::effects_suffix(Some(effects));
+        (!suffix.trim().is_empty()).then_some(suffix)
+    }
+
+    /// The inferred type on a declaration, parameter names at call sites, and
+    /// the target a `goto` lands on.
     fn inlay_hints_for(
         analysis: &compile::DocAnalysis,
         text: &str,
@@ -508,37 +571,7 @@ impl Backend {
             if !matches!(kind, TokenKind::Ident(_)) {
                 continue;
             }
-            // `f.<T>(x)` writes the type arguments between the name and the
-            // call, so the paren has to be found past them
-            let mut paren = i + 1;
-            if matches!(
-                analysis.tokens.tokens.get(paren).map(|(t, _)| t),
-                Some(TokenKind::Dot)
-            ) && matches!(
-                analysis.tokens.tokens.get(paren + 1).map(|(t, _)| t),
-                Some(TokenKind::Less)
-            ) {
-                paren += 2;
-                let mut depth = 1usize;
-                while let Some((tk, _)) = analysis.tokens.tokens.get(paren) {
-                    match tk {
-                        TokenKind::Less => depth += 1,
-                        TokenKind::Greater => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    paren += 1;
-                }
-                if depth != 0 {
-                    continue;
-                }
-                paren += 1;
-            }
-            let Some((TokenKind::LParen, _)) = analysis.tokens.tokens.get(paren) else {
+            let Some(paren) = Self::call_paren(&analysis.tokens.tokens, i) else {
                 continue;
             };
             // A standard library function has no declaration to read the
@@ -625,6 +658,54 @@ impl Backend {
                     data: None,
                 });
             }
+        }
+
+        // effects the callee declares, written just after the closing paren
+        for (i, (kind, span)) in analysis.tokens.tokens.iter().enumerate() {
+            if !matches!(kind, TokenKind::Ident(_)) {
+                continue;
+            }
+            let Some(paren) = Self::call_paren(&analysis.tokens.tokens, i) else {
+                continue;
+            };
+            if in_a_declaration(text, *span) {
+                continue;
+            }
+            let Some(label) = Self::effect_hint_label(Self::callee_effects(analysis, *span, kind))
+            else {
+                continue;
+            };
+            let mut depth = 0usize;
+            let mut close = None;
+            for (k, s) in analysis.tokens.tokens.iter().skip(paren) {
+                match k {
+                    TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                    TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(s);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else {
+                continue;
+            };
+            if !in_range(index.range(text, *close)) {
+                continue;
+            }
+            hints.push(InlayHint {
+                position: index.position(text, close.end.line, close.end.column),
+                label: InlayHintLabel::String(label),
+                kind: Some(InlayHintKind::TYPE),
+                text_edits: None,
+                tooltip: None,
+                padding_left: Some(true),
+                padding_right: Some(false),
+                data: None,
+            });
         }
 
         // where a `goto` lands, which is the one thing a label has that the
@@ -744,6 +825,10 @@ impl LanguageServer for Backend {
                                         SemanticTokenType::PROPERTY,
                                         SemanticTokenType::EVENT,
                                         SemanticTokenType::OPERATOR,
+                                        SemanticTokenType::NUMBER,
+                                        SemanticTokenType::STRING,
+                                        SemanticTokenType::ENUM_MEMBER,
+                                        SemanticTokenType::PARAMETER,
                                     ],
                                     token_modifiers: vec![],
                                 },
@@ -816,9 +901,10 @@ impl LanguageServer for Backend {
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        let _ = self
-            .contained(self.publish(&params.text_document.uri))
-            .await;
+        self.contained(async {
+            self.schedule_publish(&params.text_document.uri);
+        })
+        .await;
     }
 
     async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
@@ -1065,6 +1151,33 @@ impl Backend {
             })));
         }
 
+        let declared_location = |uri: Url, line: u32| {
+            let end = crate::declared::text_for(&uri)
+                .map(|text| {
+                    let index = convert::LineIndex::new(text);
+                    index.line_text(text, line as usize).encode_utf16().count() as u32
+                })
+                .unwrap_or(0);
+            Location {
+                uri,
+                range: Range::new(Position::new(line, 0), Position::new(line, end)),
+            }
+        };
+
+        if let TokenKind::Ident(_) = &token.0
+            && let Some(index) = analysis
+                .tokens
+                .tokens
+                .iter()
+                .position(|(_, s)| *s == token.1)
+            && let Some(key) = crate::declared::virtual_key(&analysis.tokens.tokens, index)
+            && let Some((uri, line)) = crate::declared::locate(&key)
+        {
+            return Ok(Some(GotoDefinitionResponse::Scalar(declared_location(
+                uri, line,
+            ))));
+        }
+
         if let TokenKind::Ident(name) = &token.0 {
             let name = name.clone();
             let line_index = &snap.line_index;
@@ -1073,16 +1186,9 @@ impl Backend {
                     .map(|base| format!("{base}.{name}"))
                     .unwrap_or(name);
             if let Some((uri, line)) = crate::declared::locate(&path) {
-                let end = crate::declared::text_for(&uri)
-                    .map(|text| {
-                        let index = convert::LineIndex::new(text);
-                        index.line_text(text, line as usize).encode_utf16().count() as u32
-                    })
-                    .unwrap_or(0);
-                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                    uri,
-                    range: Range::new(Position::new(line, 0), Position::new(line, end)),
-                })));
+                return Ok(Some(GotoDefinitionResponse::Scalar(declared_location(
+                    uri, line,
+                ))));
             }
         }
 
@@ -1248,6 +1354,13 @@ impl Backend {
                     })
             })
         {
+            return Ok(Some(convert::to_markup_hover(text, token, &view.render())));
+        }
+
+        if let Some(key) = crate::declared::virtual_key(&analysis.tokens.tokens, idx)
+            && let Some(name) = key.strip_prefix("effect:")
+        {
+            let view = docs::effect_view(name);
             return Ok(Some(convert::to_markup_hover(text, token, &view.render())));
         }
 
@@ -2970,7 +3083,7 @@ fn completion_items(
     let mut truncated = false;
 
     'scopes: for scope in analysis.scope.symbols.scopes.iter().rev() {
-        for (name, syms) in &scope.symbols {
+        for (name, syms) in scope.all_symbols() {
             if items.len() >= MAX_COMPLETION_ITEMS {
                 truncated = true;
                 break 'scopes;
@@ -3267,11 +3380,13 @@ fn diagnostics_of(snapshot: &Snapshot, uri: &Url) -> HashMap<Url, Vec<Diagnostic
     }
     // a module that is reachable twice is analyzed once but its errors can
     // still arrive twice, the client should only ever see one
-    let mut seen: HashSet<(u32, u32, u32, u32, String)> = HashSet::new();
+    let mut seen: HashSet<(String, u32, u32, u32, u32, String)> = HashSet::new();
     for err in &snapshot.analysis.errors {
         let text = convert::error_text(err);
         let span = err.span();
+        let target = convert::error_uri(err, uri);
         let key = (
+            target.to_string(),
             span.start.line,
             span.start.column,
             span.end.line,
@@ -3281,7 +3396,6 @@ fn diagnostics_of(snapshot: &Snapshot, uri: &Url) -> HashMap<Url, Vec<Diagnostic
         if !seen.insert(key) {
             continue;
         }
-        let target = convert::error_uri(err, uri);
         groups
             .entry(target)
             .or_default()
@@ -3292,8 +3406,9 @@ fn diagnostics_of(snapshot: &Snapshot, uri: &Url) -> HashMap<Url, Vec<Diagnostic
 
 /// Where one diagnostic sits, so a module's error that reached the round
 /// through two documents is sent once.
-fn diagnostic_key(diagnostic: &Diagnostic) -> (u32, u32, u32, u32, String) {
+fn diagnostic_key(target: &Url, diagnostic: &Diagnostic) -> (String, u32, u32, u32, u32, String) {
     (
+        target.to_string(),
         diagnostic.range.start.line,
         diagnostic.range.start.character,
         diagnostic.range.end.line,
@@ -3387,15 +3502,16 @@ async fn publish_round(
     order: &[Url],
 ) {
     let mut groups: HashMap<Url, Vec<Diagnostic>> = HashMap::new();
-    let mut seen: HashSet<(u32, u32, u32, u32, String)> = HashSet::new();
+    let mut seen: HashSet<(String, u32, u32, u32, u32, String)> = HashSet::new();
     for uri in order {
         let Some(snapshot) = snapshot_of(client, workspace, uri).await else {
             continue;
         };
         for (target, diagnostics) in diagnostics_of(&snapshot, uri) {
-            let fresh = diagnostics
+            let fresh: Vec<_> = diagnostics
                 .into_iter()
-                .filter(|diagnostic| seen.insert(diagnostic_key(diagnostic)));
+                .filter(|diagnostic| seen.insert(diagnostic_key(&target, diagnostic)))
+                .collect();
             groups.entry(target).or_default().extend(fresh);
         }
     }
@@ -4751,6 +4867,119 @@ mod tests {
         assert_eq!(params[0].position, Position::new(3, 16));
         assert_eq!(label(&params[1]), "val: ");
         assert_eq!(params[1].position, Position::new(3, 21));
+    }
+
+    #[test]
+    fn a_failing_concept_names_its_arguments() {
+        let analysis = analyze(
+            "type function Odd(T) = SameAs(T, int)\n\
+             function f<T>(a: T) where Odd(T) return 1 end\n\
+             local x = f(\"s\")\n",
+        );
+        let errs: Vec<String> = analysis.errors.iter().map(|e| e.to_string()).collect();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("Odd") && e.contains("string")),
+            "the error should name the concept and the failing argument: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn a_generic_return_is_checked_against_its_constraints() {
+        let bad = analyze(
+            "type function Integral(T) = SameAs(T, int)\n\
+             function f<T>(a: T): T where Integral(T) return nil end\n",
+        );
+        let errs: Vec<String> = bad.errors.iter().map(|e| e.to_string()).collect();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("return") || e.contains("match")),
+            "{errs:?}"
+        );
+        let ok = analyze(
+            "type function Integral(T) = SameAs(T, int)\n\
+             function f<T>(a: T): T where Integral(T) return a end\n",
+        );
+        let errs: Vec<String> = ok.errors.iter().map(|e| e.to_string()).collect();
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
+    fn curry_keeps_the_where_constraints() {
+        let text = "\
+type function Integral(T) = SameAs(T, int)\n\
+function f<T>(a: T, b: T): T where Integral(T) return b end\n\
+local g = curry(f, 1)\n\
+local ok = g(2)\n\
+local bad = g(\"x\")\n";
+        let analysis = analyze(text);
+        let errs: Vec<String> = analysis.errors.iter().map(|e| e.to_string()).collect();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("concept") || e.contains("Integral") || e.contains("SameAs")),
+            "the curried call must discharge the concept: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn curry_infers_the_remaining_parameters() {
+        let text = "\
+local function add(a: int, b: int, c: int): int return a + b + c end\n\
+local f = curry(add, 1)\n\
+local g = curry(add, 1, 2)\n";
+        let analysis = analyze(text);
+        let f = symbol_of(text, &analysis, "f =");
+        let g = symbol_of(text, &analysis, "g =");
+        assert_eq!(f.ty_display.as_deref(), Some("function(int, int) -> int"));
+        assert_eq!(g.ty_display.as_deref(), Some("function(int) -> int"));
+    }
+
+    #[test]
+    fn a_unit_alias_hovers_as_a_unit_not_a_table() {
+        let text = "type U = Unit(\"m/s\")\n";
+        let analysis = analyze(text);
+        let s = symbol_of(text, &analysis, "U =");
+        assert_eq!(s.ty_display.as_deref(), Some("<m/s>"));
+    }
+
+    #[test]
+    fn a_call_shows_the_callees_declared_effects() {
+        let src = "@effects(external)\nfunction reads()\nend\nreads()\n";
+        let analysis = analyze(src);
+        let range = Range {
+            start: Position::new(0, 0),
+            end: Position::new(100, 0),
+        };
+        let hints = Backend::inlay_hints_for(&analysis, src, range);
+        let labels: Vec<_> = hints
+            .iter()
+            .filter(|h| h.kind == Some(InlayHintKind::TYPE))
+            .filter_map(|h| match &h.label {
+                InlayHintLabel::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            labels.iter().any(|l| l.contains("@effects(external)")),
+            "{labels:?}"
+        );
+    }
+
+    #[test]
+    fn a_quiet_function_gets_no_effect_hint() {
+        let src = "function pure()\nend\npure()\n";
+        let analysis = analyze(src);
+        let range = Range {
+            start: Position::new(0, 0),
+            end: Position::new(100, 0),
+        };
+        let hints = Backend::inlay_hints_for(&analysis, src, range);
+        assert!(
+            hints
+                .iter()
+                .all(|h| !matches!(&h.label, InlayHintLabel::String(s) if s.contains("@effects"))),
+            "{hints:?}"
+        );
     }
 
     #[test]
@@ -6146,6 +6375,33 @@ end
     }
 
     #[test]
+    fn a_type_name_survives_a_same_named_function_in_full_pipeline() {
+        let text = r#"
+type BBBB = { a: true }
+type ABC = function() -> BBBB : @effects(external = io)
+type EofABC = GetEffects(ABC)
+type TEST = (ABC == function() -> BBBB : @effects(external = io))
+function BBBB()
+    to_number(123)
+end
+"#;
+        let analysis = analyze(text);
+        assert!(
+            analysis.errors.is_empty(),
+            "the type name is not shadowed: {:?}",
+            analysis.errors
+        );
+        let abc = symbol_of(text, &analysis, "ABC =");
+        assert!(
+            abc.ty_display
+                .as_deref()
+                .is_some_and(|t| t.contains("a: true") && !t.contains("-> any")),
+            "BBBB resolves to its type even with a same-named function: {:?}",
+            abc.ty_display.as_deref()
+        );
+    }
+
+    #[test]
     fn a_bang_do_rejects_a_handler_missing_the_operation_it_uses() {
         let text = "\
 local Result = bang { __bind = function(f) return f end }
@@ -7179,6 +7435,14 @@ end
         assert!(view.content.contains("immutable"), "{}", view.content);
         let value = view.render();
         assert!(value.contains("```duka"), "{value}");
+    }
+
+    #[test]
+    fn an_effect_atom_has_a_hover_card() {
+        let view = docs::effect_view("throw");
+        assert!(view.content.contains("unwinds"), "{}", view.content);
+        let value = view.render();
+        assert!(value.contains("effect:throw"), "{value}");
     }
 
     #[test]

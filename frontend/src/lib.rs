@@ -479,6 +479,27 @@ break
     }
 
     #[test]
+    fn incremental_parse_drops_an_error_the_edit_fixed() {
+        let old = "local a = \nlocal b = 2\nreturn a + b\n";
+        let (_, old_errors, cache) =
+            Parser::parse_lenient_incremental(from_string!(old), Default::default(), None, None);
+        assert!(!old_errors.is_empty(), "first line is a syntax error");
+
+        let new = "local a = 1\nlocal b = 2\nreturn a + b\n";
+        let changed_at = old.find("local a").unwrap() as u32;
+        let (_, errors, _) = Parser::parse_lenient_incremental(
+            from_string!(&new),
+            Default::default(),
+            Some(cache),
+            Some(changed_at),
+        );
+        assert!(
+            errors.is_empty(),
+            "an error fixed by the edit must not be carried over: {errors:?}"
+        );
+    }
+
+    #[test]
     fn incremental_parse_tracks_split_type_closers() {
         let old = "local a: array<array<int>> = {{1}}\nlocal tail = 1\nreturn tail\n";
         let (_, errors, cache) =
