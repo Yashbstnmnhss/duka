@@ -521,6 +521,7 @@ impl Backend {
                             | TokenKind::Function
                             | TokenKind::Fn
                             | TokenKind::Object
+                            | TokenKind::For
                             | TokenKind::Comma
                     )
                 });
@@ -1244,7 +1245,11 @@ impl Backend {
             })));
         }
 
-        let sym = resolve_symbol(analysis, token.1);
+        let sym = resolve_symbol(analysis, token.1).or_else(|| {
+            // A type name in an annotation is not a value-path `Access`, so the
+            // scope pass does not record it in `uses`. Resolve it by name.
+            ident_name(&token.0).and_then(|name| analysis.scope.symbols.lookup_type(name))
+        });
         if let Some(sym) = sym
             && here(&sym.span)
         {
@@ -1388,6 +1393,20 @@ impl Backend {
                 return Ok(docs::keyword_view(name)
                     .map(|view| convert::to_markup_hover(text, token, &view.render())));
             }
+        }
+
+        if analysis.roles.get(span) == Some(&crate::roles::Role::Concept) {
+            let name = ident_name(kind).unwrap_or_default();
+            let signature = analysis
+                .scope
+                .symbols
+                .lookup_type(name)
+                .map(|symbol| type_fn_signature(analysis, symbol, name))
+                .unwrap_or_else(|| format!("concept {name}"));
+            let card = crate::hover::Card::new()
+                .signature(format!("(concept) {signature}"))
+                .render();
+            return Ok(Some(convert::to_markup_hover(text, token, &card)));
         }
 
         if let Some((container, detail)) =
@@ -3337,29 +3356,19 @@ fn rendered_where(
     analysis: &compile::DocAnalysis,
     symbol: &duka_lib::duka_shared::utils::Symbol,
 ) -> Option<String> {
-    let id = as_function(symbol.ty.as_deref()?)?.sig?;
-    let sigs = analysis.scope.signatures.lock().ok()?;
-    let sig = sigs.get(id)?;
-    if sig.constraints.is_empty() {
-        return None;
+    let _ = analysis;
+    let decl = as_function(symbol.ty.as_deref()?)?.decl.as_ref()?;
+    let mut parts: Vec<String> = decl
+        .params
+        .iter()
+        .filter_map(|p| p.bound.as_ref().map(|b| format!("{}: {}", p.name.0, b)))
+        .collect();
+    parts.extend(decl.wheres.iter().map(|w| w.to_string()));
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
     }
-    Some(
-        sig.constraints
-            .iter()
-            .map(|clause| match clause {
-                duka_lib::duka_frontend::parser::ast::WhereClause::Bound((n, _), ty, _) => {
-                    format!("{n}: {ty}")
-                }
-                duka_lib::duka_frontend::parser::ast::WhereClause::Concept(expr, _) => {
-                    duka_lib::duka_frontend::analyzer::tcx::render(expr)
-                }
-                duka_lib::duka_frontend::parser::ast::WhereClause::Bind(de, ty, _) => {
-                    format!("type {de} = {ty}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", "),
-    )
 }
 
 fn is_ident_char(c: char) -> bool {
@@ -4870,6 +4879,25 @@ mod tests {
     }
 
     #[test]
+    fn a_numeric_for_variable_gets_an_inlay_type() {
+        let src = "for i = 1, 10 do\n    local x = i\nend\nreturn 0\n";
+        let analysis = analyze(src);
+        let range = Range {
+            start: Position::new(0, 0),
+            end: Position::new(100, 0),
+        };
+        let hints = Backend::inlay_hints_for(&analysis, src, range);
+        let types: Vec<_> = hints
+            .iter()
+            .filter(|h| matches!(h.kind, Some(InlayHintKind::TYPE)))
+            .collect();
+        assert!(
+            types.iter().any(|h| h.position == Position::new(0, 5)),
+            "the loop variable should carry a type hint: {types:?}"
+        );
+    }
+
+    #[test]
     fn a_failing_concept_names_its_arguments() {
         let analysis = analyze(
             "type function Odd(T) = SameAs(T, int)\n\
@@ -5791,6 +5819,47 @@ local g = curry(add, 1, 2)\n";
             link.decl_span,
             analysis.scope.objects[link.owner].methods[0].span
         );
+    }
+
+    #[test]
+    fn goto_resolves_a_type_alias_reference() {
+        let text = "type Point = { x: int }\nlocal p: Point = { x = 1 }\n";
+        let analysis = analyze(text);
+        let pos = Position {
+            line: 1,
+            character: 10,
+        };
+        let token = convert::token_at(text, pos, &analysis.tokens.tokens).expect("Point token");
+        let sym = resolve_symbol(&analysis, token.1)
+            .or_else(|| {
+                ident_name(&token.0).and_then(|name| analysis.scope.symbols.lookup_type(name))
+            })
+            .expect("alias symbol");
+        let alias = SymbolType::TypeAlias(0);
+        assert_eq!(
+            std::mem::discriminant(&sym.symbol_type),
+            std::mem::discriminant(&alias)
+        );
+        assert_ne!(sym.span, duka_lib::duka_shared::errors::Span::EMPTY);
+    }
+
+    #[test]
+    fn a_concept_name_is_marked_as_a_concept() {
+        let text = "type function Sized(t: type)\n    return true\nend\nlocal function f<T>(x: T)\n    where Sized(T)\n    return 1\nend\n";
+        let analysis = analyze(text);
+        let concept_span = analysis
+            .roles
+            .iter()
+            .find(|(_, role)| **role == crate::roles::Role::Concept)
+            .map(|(span, _)| *span)
+            .expect("a concept role");
+        let token = analysis
+            .tokens
+            .tokens
+            .iter()
+            .find(|(_, span)| *span == concept_span)
+            .expect("the concept token");
+        assert_eq!(ident_name(&token.0), Some("Sized"));
     }
 
     #[test]
@@ -7607,7 +7676,9 @@ end
             .type_at_span
             .get(&token.1)
             .expect("a member of a builtin module resolves");
-        assert!(ty.to_string().contains("GtPat"), "{ty}");
+        // the body is a value now, so the pure `Type` at the token is just a
+        // callable shape; the name comes from the builtin docs view
+        assert!(ty.to_string().contains("function"), "{ty}");
     }
 
     #[test]

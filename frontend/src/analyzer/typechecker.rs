@@ -22,7 +22,7 @@ use duka_shared::{
 };
 
 use crate::analyzer::{BindingKind, BuiltinRules, GenericBinding, ModuleType, attributes};
-use crate::analyzer::{TypeSig, sig_id};
+
 use crate::solver;
 use crate::{
     analyzer::{
@@ -30,7 +30,7 @@ use crate::{
         eval::{EvalCtx, EvalCtxInit},
         modules::DukaSourceProvider,
         objects::{self, MethodLink, ObjectMethod, ObjectType},
-        tyval::{TypeClosure, TypeLeaf, TypeValue, TypeValueExt, tv},
+        tyval::{TypeLeaf, TypeValue, TypeValueExt, tv},
     },
     parser::ast::{
         Attrs, Block, Destructuring, DukaChunk, Expr, Field, FuncBody, FunctionSig, If, IfClause,
@@ -542,8 +542,6 @@ struct CtxEnv<'a> {
     /// What the builtins say about their own calls
     builtin_rules: &'a HashMap<Box<str>, BuiltinRules>,
     call_cache: Arc<Mutex<CallResults>>,
-    closures: Arc<Mutex<Vec<TypeClosure>>>,
-    signatures: Arc<Mutex<Vec<TypeSig>>>,
     modules: &'a HashMap<Box<str>, ModuleType>,
     /// The module this file is, when it is one. `None` for the entry.
     ///
@@ -912,8 +910,6 @@ impl<'a> TypeCheckerCtx<'a> {
                 userdata_types: &data.1.userdata_types,
                 builtin_rules: &data.1.builtin_rules,
                 call_cache: data.1.call_cache.clone(),
-                closures: data.1.closures.clone(),
-                signatures: data.1.signatures.clone(),
                 modules: &data.1.modules,
                 module,
                 provider,
@@ -1133,17 +1129,7 @@ impl<'a> TypeCheckerCtx<'a> {
     }
 
     fn accepts(&self, expected: &Type, actual: &Type) -> bool {
-        objects::accepts(
-            expected,
-            actual,
-            self.env.objects,
-            &self
-                .env
-                .signatures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-            self.env.strict.fn_types,
-        )
+        objects::accepts(expected, actual, self.env.objects, self.env.strict.fn_types)
     }
 
     fn accepts_value(&self, expected: &Type, actual: &Type, cv: Option<&ConstValue>) -> bool {
@@ -1152,11 +1138,6 @@ impl<'a> TypeCheckerCtx<'a> {
             actual,
             cv,
             self.env.objects,
-            &self
-                .env
-                .signatures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
             self.env.strict.fn_types,
         )
     }
@@ -1447,9 +1428,9 @@ impl<'a> TypeCheckerCtx<'a> {
         (out, std::mem::take(&mut *contributed.borrow_mut()))
     }
 
-    /// A type read without reporting: the declaration of a generic function
-    /// cannot answer a type function whose arguments are still unknown, and
-    /// that is a question for the call site rather than a mistake.
+    /// A type read for a generic declaration. Structural errors such as cycles
+    /// are still reported; only a `Self` whose owner is not yet known is left
+    /// to the enclosing pass, the same as any pre-pass annotation.
     fn resolve_type_quiet(&mut self, ty: &TypeDesc) -> Type {
         let contributed = Rc::new(RefCell::new(Vec::new()));
         self.resolve_type_with(ty, contributed, false)
@@ -1468,36 +1449,37 @@ impl<'a> TypeCheckerCtx<'a> {
         match ty {
             TypeDesc::Pure(t) => t.clone(),
             other => {
-                let init = EvalCtxInit {
-                    source: self.env.source.clone(),
-                    contributed,
-                    viewer: self.env.viewer.clone(),
-                    type_fns: self.env.type_fns,
-                    inline_type_fns: self.env.inline_type_fns,
-                    objects: self.env.objects,
-                    aliases: self.env.aliases,
-                    type_values: self.env.type_values,
-                    results: self.env.call_cache.clone(),
-                    closures: self.env.closures.clone(),
-                    modules: Some(self.env.modules),
-                    provider: self.env.provider,
-                    report_errors,
-                    module: self.env.module.clone(),
+                let (r, errs) = {
+                    let init = EvalCtxInit {
+                        source: self.env.source.clone(),
+                        contributed,
+                        viewer: self.env.viewer.clone(),
+                        type_fns: self.env.type_fns,
+                        inline_type_fns: self.env.inline_type_fns,
+                        objects: self.env.objects,
+                        aliases: self.env.aliases,
+                        type_values: self.env.type_values,
+                        results: self.env.call_cache.clone(),
+                        modules: Some(self.env.modules),
+                        provider: self.env.provider,
+                        report_errors,
+                        module: self.env.module.clone(),
+                    };
+                    let self_ty = self.current_self().map(tv);
+                    let mut hook = |t: &TypeDesc| match t {
+                        TypeDesc::TypeOf(expr, _) => Some(tv!(self.infer_expr(expr))),
+                        TypeDesc::Named(name, _) => self.lookup_type(name).map(tv),
+                        _ => None,
+                    };
+                    let mut ev = EvalCtx::new(init)
+                        .with_hook(Some(&mut hook))
+                        .with_self_ty(self_ty);
+                    let value = ev.eval_type(other);
+                    let provided = std::mem::take(&mut ev.provided);
+                    ev.contributed.borrow_mut().extend(provided);
+                    let r = ev.to_type(&value);
+                    (r, std::mem::take(&mut ev.errors))
                 };
-                let self_ty = self.current_self().map(tv);
-                let mut hook = |t: &TypeDesc| match t {
-                    TypeDesc::TypeOf(expr, _) => Some(tv!(self.infer_expr(expr))),
-                    TypeDesc::Named(name, _) => self.lookup_type(name).map(tv),
-                    _ => None,
-                };
-                let mut ev = EvalCtx::new(init)
-                    .with_hook(Some(&mut hook))
-                    .with_self_ty(self_ty);
-                let value = ev.eval_type(other);
-                let provided = std::mem::take(&mut ev.provided);
-                ev.contributed.borrow_mut().extend(provided);
-                let r = ev.to_type(&value);
-                let errs = std::mem::take(&mut ev.errors);
                 self.out.errors.extend(errs);
                 r
             }
@@ -1834,7 +1816,6 @@ impl<'a> TypeCheckerCtx<'a> {
             aliases: self.env.aliases,
             type_values: self.env.type_values,
             results: self.env.call_cache.clone(),
-            closures: self.env.closures.clone(),
             modules: Some(self.env.modules),
             provider: self.env.provider,
             report_errors: false,
@@ -1871,7 +1852,6 @@ impl<'a> TypeCheckerCtx<'a> {
             aliases: self.env.aliases,
             type_values: self.env.type_values,
             results: self.env.call_cache.clone(),
-            closures: self.env.closures.clone(),
             modules: Some(self.env.modules),
             provider: self.env.provider,
             report_errors: false,
@@ -1945,6 +1925,10 @@ impl TypeCheckerCtx<'_> {
             })
             .collect();
         let bound_names: Vec<&str> = bound.iter().map(|b| b.as_ref()).collect();
+        // `...X` reads X as a type expression: a builtin type name is the type
+        // of every trailing value, while a where-bound pack keeps the bind path
+        // so the solver can expand it at the call site.
+        let mut splice_ty: Option<Type> = None;
         let declared: (Box<[Type]>, bool, Option<Box<str>>) = match ret {
             Some(r) => (
                 if r.ensure.is_some() && r.tys.is_empty() {
@@ -1971,7 +1955,12 @@ impl TypeCheckerCtx<'_> {
                         .collect()
                 },
                 r.var_arg,
-                r.var_arg_bind.as_ref().map(|(name, span)| {
+                r.var_arg_bind.as_ref().and_then(|(name, span)| {
+                    let builtin = Type::from_keyword(name.as_str());
+                    if builtin.is_some() {
+                        splice_ty = builtin;
+                        return None;
+                    }
                     if !type_params
                         .iter()
                         .any(|TypeParam((n, _), .., mode, _)| n == name && *mode == ParamMode::Pack)
@@ -1979,7 +1968,7 @@ impl TypeCheckerCtx<'_> {
                     {
                         self.err(DukaSemanticError::UnknownType(name.clone().into()), *span);
                     }
-                    name.clone().into_boxed_str()
+                    Some(name.clone().into_boxed_str())
                 }),
             ),
             None => match inferred {
@@ -1998,7 +1987,9 @@ impl TypeCheckerCtx<'_> {
             Some(AttrReturns::Exit) => ([].into(), false, None),
             None => declared,
         };
-        let return_var_arg = if return_var_arg || return_var_arg_bind.is_some() {
+        let return_var_arg = if let Some(ty) = splice_ty {
+            Some(Box::new(ty))
+        } else if return_var_arg || return_var_arg_bind.is_some() {
             Some(Box::new(Type::Any))
         } else {
             None
@@ -2101,7 +2092,7 @@ impl TypeCheckerCtx<'_> {
             return_var_arg: return_var_arg.map(|t| Box::new(to_vars(&t, &names))),
             return_var_arg_bind,
             type_vars: type_vars.into(),
-            sig: sig_id(body, &self.env.signatures),
+            decl: crate::analyzer::tcx::make_fn_decl(body),
             effects,
         }))
     }
@@ -2937,6 +2928,23 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             self.declare_for_vars(paths, exprs);
             return;
         }
+        if let NodeKind::ForNumeric(path, start, _, _, _, _) = kind
+            && let Path::Base((name, span)) = path
+        {
+            let ty = self
+                .tables
+                .expr_types
+                .get(&start.1)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let saved = std::mem::take(&mut self.out.errors);
+                    let ty = self.infer_expr(start);
+                    self.out.errors = saved;
+                    ty
+                });
+            self.declare_with_display(name, *span, ty.clone(), ty);
+            return;
+        }
         let cond = match kind {
             NodeKind::While(cond, ..) => &**cond,
             NodeKind::ForNumeric(_, _, cond, ..) => &**cond,
@@ -3546,7 +3554,12 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                     if !block.4.always_returns() {
                         self.err(DukaSemanticError::NotAllReturn, r.span);
                     }
-                    Some((tys, r.var_arg.then(|| Box::new(Type::Any))))
+                    let tail = r
+                        .var_arg_bind
+                        .as_ref()
+                        .and_then(|(name, _)| Type::from_keyword(name.as_str()))
+                        .unwrap_or(Type::Any);
+                    Some((tys, r.var_arg.then(|| Box::new(tail))))
                 }
             });
 
@@ -3619,8 +3632,8 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
 
 impl TypeCheckerCtx<'_> {
     #[inline(always)]
-    fn infer_expr(&mut self, Node(kind, _): &Expr) -> Type {
-        self.infer_expr_kind(kind)
+    fn infer_expr(&mut self, Node(kind, span): &Expr) -> Type {
+        self.infer_expr_kind(kind, *span)
     }
 
     fn infer_expr_list(&mut self, list: &[Expr]) -> Multi {
@@ -3628,16 +3641,16 @@ impl TypeCheckerCtx<'_> {
         let mut va = None;
         if let Some((last, rest)) = list.split_last() {
             for e in rest {
-                res.push(self.infer_expr_kind(&e.0));
+                res.push(self.infer_expr_kind(&e.0, e.1));
             }
-            let (mut ts, var_arg) = self.infer_expr_kind_multi(&last.0);
+            let (mut ts, var_arg) = self.infer_expr_kind_multi(&last.0, last.1);
             res.append(&mut ts);
             va = var_arg;
         }
         (res, va)
     }
 
-    fn infer_expr_kind_multi(&mut self, kind: &NodeKind) -> Multi {
+    fn infer_expr_kind_multi(&mut self, kind: &NodeKind, span: Span) -> Multi {
         match kind {
             NodeKind::VarArg => (vec![], Some(Box::new(Type::Any))),
             NodeKind::Call(callee, args) => {
@@ -3668,11 +3681,11 @@ impl TypeCheckerCtx<'_> {
                 }
                 (tys, None)
             }
-            ek => (vec![self.infer_expr_kind(ek)], None),
+            ek => (vec![self.infer_expr_kind(ek, span)], None),
         }
     }
 
-    fn infer_expr_kind(&mut self, kind: &NodeKind) -> Type {
+    fn infer_expr_kind(&mut self, kind: &NodeKind, span: Span) -> Type {
         match kind {
             NodeKind::Literal(lit) => lit.type_of(),
             NodeKind::Do(block, _, label) => {
@@ -3708,7 +3721,7 @@ impl TypeCheckerCtx<'_> {
                                 ))
                             }
                             Field::NameValue(n, v, None) => {
-                                let e = self.infer_expr_kind(&v.0);
+                                let e = self.infer_expr_kind(&v.0, v.1);
                                 vec.push((
                                     ConstValue::String(n.0.as_bytes().to_vec().into_boxed_slice()),
                                     Box::new(e),
@@ -3724,7 +3737,7 @@ impl TypeCheckerCtx<'_> {
                 for (idx, f) in fields.iter().enumerate() {
                     let Field::Value(e) = f else { continue };
                     if idx == last {
-                        let (mut ts, _) = self.infer_expr_kind_multi(&e.0);
+                        let (mut ts, _) = self.infer_expr_kind_multi(&e.0, e.1);
                         elems.append(&mut ts);
                     } else {
                         elems.push(self.infer_expr(e));
@@ -3781,13 +3794,13 @@ impl TypeCheckerCtx<'_> {
                         }
                         Type::Unknown => Type::Unknown,
                         other => self
-                            .meta_result(other, MetaMethod::Unm.name())
+                            .meta_result(other, MetaMethod::Unm.name(), span)
                             .unwrap_or_else(|| operator_fallback(&[other])),
                     },
                     UnOp::Length => match &ty {
                         Type::String => Type::Int,
                         Type::Unknown => Type::Unknown,
-                        other => match self.meta_result(other, MetaMethod::Len.name()) {
+                        other => match self.meta_result(other, MetaMethod::Len.name(), span) {
                             // a length is a count: a `__len` that names no return
                             // still hands the operator one
                             Some(Type::Any) => Type::Int,
@@ -3803,7 +3816,7 @@ impl TypeCheckerCtx<'_> {
                         Type::Int | Type::Bool => ty,
                         Type::Unknown => Type::Unknown,
                         other => self
-                            .meta_result(other, MetaMethod::BNot.name())
+                            .meta_result(other, MetaMethod::BNot.name(), span)
                             .unwrap_or_else(|| operator_fallback(&[other])),
                     },
                 }
@@ -3815,7 +3828,7 @@ impl TypeCheckerCtx<'_> {
                     if matches!(lt, Type::Unknown) || matches!(rt, Type::Unknown) {
                         return Type::Unknown;
                     }
-                    self.meta_binary(&lt, &rt, MetaMethod::Concat.name())
+                    self.meta_binary(&lt, &rt, MetaMethod::Concat.name(), span)
                         .unwrap_or(Type::String)
                 }
                 BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::ShiftL | BinOp::ShiftR => {
@@ -3827,7 +3840,7 @@ impl TypeCheckerCtx<'_> {
                         // a bit operator cannot read bits off `unknown`
                         (Type::Unknown, _) | (_, Type::Unknown) => Type::Unknown,
                         _ => self
-                            .meta_binary(&lt, &rt, binop_metamethod(op).unwrap_or(""))
+                            .meta_binary(&lt, &rt, binop_metamethod(op).unwrap_or(""), span)
                             .unwrap_or(Type::Any),
                     }
                 }
@@ -4491,7 +4504,7 @@ impl TypeCheckerCtx<'_> {
             (Type::Float, Type::Int) | (Type::Int, Type::Float) => Type::Float,
             _ => {
                 return self
-                    .meta_binary(left, right, binop_metamethod(op).unwrap_or(""))
+                    .meta_binary(left, right, binop_metamethod(op).unwrap_or(""), span)
                     .unwrap_or_else(|| operator_fallback(&[left, right]));
             }
         };
@@ -4641,14 +4654,15 @@ impl TypeCheckerCtx<'_> {
         Some(Type::from_union_kept(answers))
     }
 
-    fn meta_result(&mut self, ty: &Type, name: &str) -> Option<Type> {
+    fn meta_result(&mut self, ty: &Type, name: &str, span: Span) -> Option<Type> {
         let ty = ty.base();
         if let Type::Union(ts) = ty {
-            return ts.iter().find_map(|t| self.meta_result(t, name));
+            return ts.iter().find_map(|t| self.meta_result(t, name, span));
         }
         if matches!(ty, Type::Object { .. })
             && let Some(m) = self.find_method(ty, name)
         {
+            self.merge_fn_effect_set(&m.sig, span);
             return Some(Self::first_return(&m.sig));
         }
         let mt = match ty {
@@ -4656,17 +4670,20 @@ impl TypeCheckerCtx<'_> {
             _ => return None,
         };
         match self.member_type(mt.as_deref()?, name) {
-            Type::Function(Some(ft)) => Some(Self::first_return(&ft)),
+            Type::Function(Some(ft)) => {
+                self.merge_fn_effect_set(&ft, span);
+                Some(Self::first_return(&ft))
+            }
             _ => None,
         }
     }
 
-    fn meta_binary(&mut self, l: &Type, r: &Type, name: &str) -> Option<Type> {
+    fn meta_binary(&mut self, l: &Type, r: &Type, name: &str, span: Span) -> Option<Type> {
         if name.is_empty() {
             return None;
         }
-        self.meta_result(l, name)
-            .or_else(|| self.meta_result(r, name))
+        self.meta_result(l, name, span)
+            .or_else(|| self.meta_result(r, name, span))
     }
 
     #[inline]
@@ -5569,11 +5586,6 @@ impl TypeCheckerCtx<'_> {
                     &checked,
                     cv.as_ref(),
                     self.env.objects,
-                    &self
-                        .env
-                        .signatures
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
                     self.env.strict.fn_types,
                 )
             {
@@ -5793,14 +5805,75 @@ impl TypeCheckerCtx<'_> {
     /// `given` are the type arguments written at the call site, which take
     /// precedence over what the arguments imply.
     fn decl_of(&self, ft: &FunctionType) -> Option<GenericDecl> {
-        let id = ft.sig?;
-        let table = self.env.signatures.lock().ok()?;
-        let s = table.get(id)?;
+        use crate::analyzer::typechecker::{GenericDecl, ParamMode};
+        use crate::parser::ast::{ReturnAnnotation, TypeParam, WhereClause};
+
+        let decl = ft.decl.as_ref()?;
+        let params = decl
+            .params
+            .iter()
+            .map(|p| {
+                TypeParam(
+                    (p.name.0.to_string(), p.name.1),
+                    p.bound
+                        .as_ref()
+                        .map(|b| crate::analyzer::tcx::type_expr_to_type_desc(b)),
+                    p.default
+                        .as_ref()
+                        .map(|d| crate::analyzer::tcx::type_expr_to_type_desc(d)),
+                    if p.pack {
+                        ParamMode::Pack
+                    } else {
+                        ParamMode::Fixed
+                    },
+                    p.literal,
+                )
+            })
+            .collect();
+        let constraints = decl
+            .wheres
+            .iter()
+            .filter_map(|w| match w {
+                duka_shared::dtype::FnWhere::Bound(name, ty) => Some(WhereClause::Bound(
+                    (name.to_string(), Span::EMPTY),
+                    Box::new(crate::analyzer::tcx::type_expr_to_type_desc(ty)),
+                    Span::EMPTY,
+                )),
+                duka_shared::dtype::FnWhere::Concept(e) => Some(WhereClause::Concept(
+                    Box::new(crate::analyzer::tcx::type_expr_to_expr(e)),
+                    Span::EMPTY,
+                )),
+                duka_shared::dtype::FnWhere::Bind(..) => None,
+            })
+            .collect();
+        let ensure = decl
+            .ensure
+            .as_ref()
+            .map(|e| Box::new(crate::analyzer::tcx::type_expr_to_expr(e)));
+        let returns = decl.returns.as_ref().map(|r| ReturnAnnotation {
+            tys: r
+                .tys
+                .iter()
+                .map(crate::analyzer::tcx::type_expr_to_type_desc)
+                .collect(),
+            var_arg: r.var_arg,
+            var_arg_bind: r
+                .var_arg_bind
+                .as_ref()
+                .map(|n| (n.to_string(), Span::EMPTY)),
+            span: Span::EMPTY,
+            ensure: r.ensure.as_ref().map(|e| {
+                (
+                    Box::new(crate::analyzer::tcx::type_expr_to_expr(e)),
+                    Span::EMPTY,
+                )
+            }),
+        });
         Some(GenericDecl {
-            params: s.params.clone(),
-            constraints: s.constraints.clone(),
-            ensure: s.ensure.clone(),
-            returns: s.returns.clone(),
+            params,
+            constraints,
+            ensure,
+            returns,
         })
     }
 
@@ -5958,7 +6031,7 @@ impl TypeCheckerCtx<'_> {
                 let Some(ft) = Self::as_function(&sig) else {
                     // a table (or a class instance) with a `__call` is callable:
                     // what the call hands back is what the metamethod returns
-                    if let Some(ret) = self.meta_result(&sig, MetaMethod::Call.name()) {
+                    if let Some(ret) = self.meta_result(&sig, MetaMethod::Call.name(), *span) {
                         return Some((vec![ret], None));
                     }
                     if !callable_shape_unknown(&sig) {
@@ -6128,7 +6201,9 @@ impl TypeCheckerCtx<'_> {
                             return Some((vec![Type::Unknown], None));
                         }
                         let Some(ft) = Self::as_function(&sig) else {
-                            if let Some(ret) = self.meta_result(&sig, MetaMethod::Call.name()) {
+                            if let Some(ret) =
+                                self.meta_result(&sig, MetaMethod::Call.name(), *span)
+                            {
                                 return Some((vec![ret], None));
                             }
                             if !callable_shape_unknown(&sig) {
@@ -6759,7 +6834,7 @@ pub(crate) fn substitute_params(ty: &Type, subst: &HashMap<Box<str>, Type>) -> T
                 .map(|t| Box::new(substitute_params(t, subst))),
             return_var_arg_bind: ft.return_var_arg_bind.clone(),
             type_vars: ft.type_vars.clone(),
-            sig: ft.sig,
+            decl: ft.decl.clone(),
             effects: ft.effects,
         })),
         Type::Rec(inner) => Type::Rec(Box::new(substitute_params(inner, subst))),
@@ -6856,7 +6931,7 @@ pub(crate) fn substitute_back_edges(ty: &Type, subst: &HashMap<Box<str>, Type>) 
                 .map(|t| Box::new(substitute_back_edges(t, subst))),
             return_var_arg_bind: ft.return_var_arg_bind.clone(),
             type_vars: ft.type_vars.clone(),
-            sig: ft.sig,
+            decl: ft.decl.clone(),
             effects: ft.effects,
         })),
         other => other.clone(),

@@ -849,6 +849,7 @@ pub fn semantic_tokens(
                         match roles.get(span) {
                             Some(Role::MethodCall) => Some(SEMANTIC_FUNCTION),
                             Some(Role::FieldAccess) => Some(SEMANTIC_PROPERTY),
+                            Some(Role::Concept) => Some(SEMANTIC_FUNCTION),
                             None => ident_semantic_type(&names, &keywordish, kind, prev),
                         }
                     }

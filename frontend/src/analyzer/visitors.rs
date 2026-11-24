@@ -1063,7 +1063,6 @@ fn type_to_checker(ty: Type, target: Expr) -> NodeKind {
         | Type::Var(_)
         | Type::TypeTable(..)
         | Type::TypeTuple(_, _)
-        | Type::TypeFn { .. }
         | Type::Rec(_) => NodeKind::Literal(ConstValue::Bool(true)),
         Type::Literal(lv) => NodeKind::Binary(
             //字面量类型则相当于与常量比较

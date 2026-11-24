@@ -109,7 +109,7 @@ There are two special types both used in type-context and value-context.
 
 - In generics: `...` prefix means a vararg generic `...Ts`, it will collect all types from `f<int, float, string>()` and become a type tuple `[int, float, string]`
 - In function: `...` represents **vararg** in arguments position or **multiple returns** in return annotation.
-    - With an exact type `...type`, you can bound `...` like a type tuple (See below).
+    - `...X` reads X as a type expression. A plain type such as `...int` means zero or more of that type as the open tail; a where-bound pack such as `...T` is expanded from the tuple it bound to.
     - With `...Ts` vararg generic, you can bound `...` with `...: Ts`, then types for `...` will be collected into `Ts`, and `Ts` becomes a type tuple.
     - **For return annotation**: you can expand a type tuple as current function's multiple return types
     ```duka {2}
@@ -233,10 +233,20 @@ read a labelled value as its base.
 
 ### With `Pattern`
 
-A pattern is a value constraint carried by a type, written `int*`. It is the
-value-level counterpart of a `where` clause: a `where` is a condition on types
-and is resolved at once, a pattern travels with the type and is only read when a
-value meets it.
+A pattern is a value constraint carried by a type. Write it after `&`:
+`int & (> 0 and <= 65535)` is the type of an integer in that range. `&` is the
+pattern suffix here, not the intersection operator used between two record
+types. It is the value-level counterpart of a `where` clause: a `where` is a
+condition on types and is resolved at once, a pattern travels with the type and
+is only read when a value meets it.
+
+```duka
+type Port = int & (> 0 and <= 65535)
+type Mail = string & regex("[^@]+@[^@]+")
+```
+
+Inside the pattern you can use comparisons (`>`, `>=`, `<`, `<=`, `==`, `~=`),
+ranges (`1..10`, `1..=10`), `and`, `or`, `not`, and the named constructors below.
 
 There are only two kinds:
 

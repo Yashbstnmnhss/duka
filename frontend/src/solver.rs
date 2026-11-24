@@ -432,8 +432,8 @@ impl<'a> Solver<'a> {
         match self.solution.bindings.get(var) {
             Some(known) if *known == candidate => false,
             Some(known) => {
-                if objects::accepts(known, &candidate, self.objects, &[], self.fn_types)
-                    || objects::accepts(&candidate, known, self.objects, &[], self.fn_types)
+                if objects::accepts(known, &candidate, self.objects, self.fn_types)
+                    || objects::accepts(&candidate, known, self.objects, self.fn_types)
                 {
                     let widened = known.clone() | candidate;
                     self.solution.bindings.insert(var.into(), widened);
@@ -615,7 +615,7 @@ impl<'a> Solver<'a> {
             // a bound that still mentions a variable cannot be checked
             if !Self::has_info(&bound)
                 || self.mentions(&bound)
-                || objects::accepts(&bound, &binding, self.objects, &[], self.fn_types)
+                || objects::accepts(&bound, &binding, self.objects, self.fn_types)
             {
                 continue;
             }
@@ -699,7 +699,7 @@ impl Solution {
                         .clone()
                         .filter(|b| !matches!(self.bindings.get(&**b), Some(Type::TypeTuple(..)))),
                     type_vars: ft.type_vars.clone(),
-                    sig: ft.sig,
+                    decl: ft.decl.clone(),
                     effects: ft.effects,
                 }))
             }

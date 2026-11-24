@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     constants::{ckind, ctype},
     effects::EffectSet,
+    errors::Span,
+    types::{BinOp, Spanned, UnOp},
     utils::{MultiPeekable, MultiPeekableExtension},
     value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt},
 };
@@ -71,11 +73,6 @@ pub enum Ty<L> {
     UserData {
         name: Box<str>,
         mt: Option<Box<Ty<L>>>,
-    },
-    #[tag(inter)]
-    TypeFn {
-        id: usize,
-        name: Box<str>,
     },
     /* Epyt Laer */
 
@@ -297,7 +294,7 @@ pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
                     pack: v.pack,
                 })
                 .collect(),
-            sig: ft.sig,
+            decl: ft.decl.clone(),
             effects: ft.effects,
         })),
         Type::Rec(inner) => Type::Rec(Box::new(map_type(inner, f))),
@@ -1371,6 +1368,7 @@ pub const SELF_MARKER: &str = ctype::SELF_MARKER;
 pub fn self_marker() -> Box<str> {
     SELF_MARKER.into()
 }
+#[inline]
 /// Replaces every `$Self` a table body holds with the recursive type itself.
 pub fn substitute_self(ty: &Type, self_ty: &Type) -> Type {
     map_type(ty, &mut |node| match node {
@@ -1387,6 +1385,217 @@ pub fn rec_name(marker: &str) -> &str {
         return "Self";
     }
     marker.strip_prefix(REC_PARAM_PREFIX).unwrap_or(marker)
+}
+
+/// A type-level expression
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeExpr(pub TypeExprKind, pub Span);
+
+pub type TypeName = Spanned<Box<str>>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypePath {
+    Base(TypeName),
+    Expr(Box<TypeExpr>),
+    Chain(Box<TypePath>, TypePathSuffix),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypePathSuffix {
+    NilCheck,
+    Dot(TypeName),
+    Index(Box<TypeExpr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypeExprKind {
+    Rec(Box<TypeExpr>),
+    SelfRef,
+    Nilable(Box<TypeExpr>),
+    NonNil(Box<TypeExpr>),
+    Ref(Box<str>),
+    Type(Box<Type>), // type
+    Access(TypePath),
+    ConstType(ConstValue), // Literal type
+    Call(Box<TypeExpr>, Box<[TypeExpr]>),
+    Union(Box<[TypeExpr]>),
+    Array(Option<Box<TypeExpr>>),
+    Table(Option<Box<TypeExpr>>, Option<Box<TypeExpr>>),
+    Tuple(Box<[TypeExpr]>, Option<Box<TypeExpr>>),
+    Record(Box<[(Box<str>, TypeExpr)]>),
+    Splice(Box<TypeExpr>),
+    Unary(Box<TypeExpr>, UnOp),
+    Binary(Box<TypeExpr>, Box<TypeExpr>, BinOp),
+    VarArg,
+}
+
+impl Display for TypePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TypePath::Expr(e) => write!(f, "({e})"),
+            TypePath::Base((name, _)) => write!(f, "{name}"),
+            TypePath::Chain(base, suffix) => match suffix {
+                TypePathSuffix::NilCheck => write!(f, "{base}?"),
+                TypePathSuffix::Dot((name, _)) => write!(f, "{base}.{name}"),
+                TypePathSuffix::Index(e) => write!(f, "{base}[{e}]"),
+            },
+        }
+    }
+}
+
+impl Display for TypeExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            TypeExprKind::Union(tys) => write!(
+                f,
+                "{}",
+                tys.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ),
+            TypeExprKind::Table(None, None) => write!(f, "table"),
+            TypeExprKind::Table(None, Some(v)) => write!(f, "table<any, {v}>"),
+            TypeExprKind::Table(Some(k), None) => write!(f, "table<{k}, any>"),
+            TypeExprKind::Table(Some(k), Some(v)) => write!(f, "table<{k}, {v}>"),
+            TypeExprKind::Array(None) => write!(f, "array"),
+            TypeExprKind::Array(Some(ty)) => write!(f, "array<{ty}>"),
+            TypeExprKind::SelfRef => write!(f, "Self"),
+            TypeExprKind::Rec(inner) => write!(f, "(recursive) {inner}"),
+            TypeExprKind::Nilable(who) => write!(f, "{who}?"),
+            TypeExprKind::NonNil(who) => write!(f, "{who}!"),
+            TypeExprKind::Ref(name) => write!(f, "{name}"),
+            TypeExprKind::Type(ty) => write!(f, "{ty}"),
+            TypeExprKind::Access(path) => write!(f, "{path}"),
+            TypeExprKind::ConstType(v) => write!(f, "{v}"),
+            TypeExprKind::Call(callee, args) => write!(
+                f,
+                "{}({})",
+                callee,
+                args.iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            TypeExprKind::Tuple(items, rest) => {
+                let mut parts: Vec<String> = items.iter().map(|i| i.to_string()).collect();
+                if let Some(rest) = rest {
+                    parts.push(rest.to_string());
+                }
+                write!(f, "[{}]", parts.join(", "))
+            }
+            TypeExprKind::Record(fields) => write!(
+                f,
+                "{{{}}}",
+                fields
+                    .iter()
+                    .map(|(n, v)| format!("{n} = {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            TypeExprKind::Splice(inner) => write!(f, "...{inner}"),
+            TypeExprKind::Unary(inner, op) => write!(f, "{op}{inner}"),
+            TypeExprKind::Binary(l, r, op) => write!(f, "{l} {op} {r}"),
+            TypeExprKind::VarArg => write!(f, "..."),
+        }
+    }
+}
+
+/// A `where` clause stored on a function type, in a form builtins can read and
+/// rewrite. `Concept` holds a type-level expression as its data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FnWhere {
+    Bound(Box<str>, TypeExpr),
+    Bind(TypeDestructuring, TypeExpr),
+    Concept(TypeExpr),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypeDestructuring {
+    Name(TypeName),
+    Table(Box<[(TypeName, TypeDestructTerm)]>),
+    Array(Box<[TypeDestructTerm]>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypeDestructTerm {
+    Bind(TypeName),
+    Ignored,
+    Rest(Option<TypeName>),
+    Term(TypeDestructuring),
+}
+
+impl Display for TypeDestructTerm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TypeDestructTerm::Bind((n, _)) => write!(f, "{n}"),
+            TypeDestructTerm::Ignored => write!(f, "_"),
+            TypeDestructTerm::Rest(Some((n, _))) => write!(f, "...{n}"),
+            TypeDestructTerm::Rest(None) => write!(f, "..."),
+            TypeDestructTerm::Term(d) => write!(f, "{d}"),
+        }
+    }
+}
+
+impl Display for TypeDestructuring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TypeDestructuring::Name((n, _)) => write!(f, "{n}"),
+            TypeDestructuring::Table(terms) => write!(
+                f,
+                "{{ {} }}",
+                terms
+                    .iter()
+                    .map(|((n, _), t)| format!("{n} = {t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            TypeDestructuring::Array(terms) => write!(
+                f,
+                "[{}]",
+                terms
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+impl Display for FnWhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FnWhere::Bound(name, ty) => write!(f, "{name}: {ty}"),
+            FnWhere::Bind(names, ty) => write!(f, "type {names} = {ty}"),
+            FnWhere::Concept(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnTypeParam {
+    pub name: TypeName,
+    pub bound: Option<TypeExpr>,
+    pub default: Option<TypeExpr>,
+    pub pack: bool,
+    pub literal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnReturn {
+    pub tys: Box<[TypeExpr]>,
+    pub var_arg: bool,
+    pub var_arg_bind: Option<Box<str>>,
+    pub ensure: Option<TypeExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnDecl {
+    pub params: Box<[FnTypeParam]>,
+    pub wheres: Box<[FnWhere]>,
+    pub ensure: Option<TypeExpr>,
+    pub returns: Option<FnReturn>,
 }
 
 /// A type parameter a signature declares, the `T` of `as.<T>(v: any): T`.
@@ -1445,7 +1654,7 @@ fn folds_into(wider: &Type, narrower: &Type) -> bool {
     ) || matches!(narrower, Type::Literal(_))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct FunctionType {
     pub params: Box<[Type]>,
     /// leading params that must be supplied; the rest have defaults. None means all required.
@@ -1463,12 +1672,29 @@ pub struct FunctionType {
     pub return_var_arg_bind: Option<Box<str>>,
     /// The type parameters this signature declares, empty for a plain one
     pub type_vars: Box<[TypeVar]>,
-    /// The declaration beside this signature: its `where` list, postcondition and
-    /// returns as written, in the analysis this signature came from
-    pub sig: Option<usize>,
+    /// The declaration behind this signature, held by value: type parameters,
+    /// where clauses, postcondition and returns as written. Self-contained, so
+    /// a builtin can read and rewrite it without an external table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decl: Option<Box<FnDecl>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<EffectSet>,
 }
+
+impl std::hash::Hash for FunctionType {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.params.hash(state);
+        self.required_params.hash(state);
+        self.var_arg.hash(state);
+        self.var_arg_bind.hash(state);
+        self.returns.hash(state);
+        self.return_var_arg.hash(state);
+        self.return_var_arg_bind.hash(state);
+        self.type_vars.hash(state);
+        self.effects.hash(state);
+    }
+}
+
 impl FunctionType {
     /// This signature with its bound variables written as names.
     ///
@@ -1712,9 +1938,6 @@ impl<L: Display + PartialEq> Display for Ty<L> {
                     },
                     mt,
                 ),
-                // the name is what a reader can be shown; the id is the
-                // implementation's handle on the body and means nothing written
-                Ty::TypeFn { name, .. } => format!("type function {name}"),
                 Ty::Object { name, args, mt, .. } => with_mt(
                     if args.is_empty() {
                         name.to_string()
@@ -1963,8 +2186,11 @@ impl Type {
             Type::Any => true,
             Type::Function(None) => matches!(actual, Type::Function(..) | Type::Any),
             Type::Function(Some(ft)) => match actual {
-                Type::Function(None) | Type::Any => true,
+                Type::Any => true,
                 Type::Function(Some(ft2)) => ft.accepts(ft2),
+                // an untyped function signature says nothing about what it
+                // takes or returns, so it cannot stand in for a typed one
+                Type::Function(None) => false,
                 _ => false,
             },
             Type::Int if matches!(actual, Type::Literal(ConstValue::Int(..))) => true,
@@ -1982,7 +2208,9 @@ impl Type {
             Type::Array(inner) => match actual {
                 Type::Array(a) => match (inner, a) {
                     (None, _) => true,
-                    (Some(ai), None) => ai.accepts(&Type::Any),
+                    // a typed element slot cannot take an untyped array: that
+                    // array may hold a value of any element type
+                    (Some(_), None) => false,
                     (Some(ai), Some(aa)) => ai.accepts(aa),
                 },
                 Type::TypeTuple(tys, rest) => {
@@ -1995,12 +2223,12 @@ impl Type {
                 Type::Table(ak, av, amt) => {
                     let k_ok = match (k, ak) {
                         (None, _) => true,
-                        (Some(ki), None) => ki.accepts(&Type::Any),
+                        (Some(_), None) => false,
                         (Some(ki), Some(ak)) => ki.accepts(ak),
                     };
                     let v_ok = match (v, av) {
                         (None, _) => true,
-                        (Some(vi), None) => vi.accepts(&Type::Any),
+                        (Some(_), None) => false,
                         (Some(vi), Some(av)) => vi.accepts(av),
                     };
                     let mt_ok = match (mt.as_deref(), amt.as_deref()) {
@@ -2059,13 +2287,6 @@ impl Type {
                 }
                 _ => false,
             },
-            // Two type functions are the same type function when they are the
-            // same interned body, and there is no subtyping between them: one
-            // does not stand in for another, and neither stands in for a
-            // function type, because applying one is not calling the other.
-            Type::TypeFn { id, .. } => {
-                matches!(actual, Type::TypeFn { id: aid, .. } if aid == id)
-            }
             Type::TypeTable(fields, _) => match actual {
                 Type::TypeTable(af, _) => fields.iter().all(|(k, dv)| {
                     af.iter()

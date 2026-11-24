@@ -285,10 +285,6 @@ pub fn to_type_lossy(value: &TypeContext) -> Type {
         Ty::Param(name) => Ty::Param(name.clone()),
         Ty::Var(index) => Ty::Var(*index),
         Ty::Literal(value) => Ty::Literal(value.clone()),
-        Ty::TypeFn { id, name } => Ty::TypeFn {
-            id: *id,
-            name: name.clone(),
-        },
         Ty::Function(ft) => Ty::Function(ft.clone()),
         Ty::Brand(brand) => Ty::Brand(brand.clone()),
         Ty::Pattern(pattern) => Ty::Pattern(pattern.clone()),
@@ -298,19 +294,11 @@ pub fn to_type_lossy(value: &TypeContext) -> Type {
 pub fn kind_undecided(value: &TypeValue) -> bool {
     let value = untag(value);
     if let Some(ty) = value.as_type() {
-        return matches!(
-            ty,
-            Ty::Any | Ty::Unknown | Ty::Param(_) | Ty::Var(_) | Ty::TypeFn { .. }
-        );
+        return matches!(ty, Ty::Any | Ty::Unknown | Ty::Param(_) | Ty::Var(_));
     }
     matches!(
         value,
-        Ty::Param(_)
-            | Ty::Var(_)
-            | Ty::TypeFn { .. }
-            | Ty::Unknown
-            | Ty::Any
-            | Ty::Ext(TypeLeaf::Constraints(_))
+        Ty::Param(_) | Ty::Var(_) | Ty::Unknown | Ty::Any | Ty::Ext(TypeLeaf::Constraints(_))
     )
 }
 
@@ -360,8 +348,6 @@ fn explode(ty: &Type) -> TypeValue {
 pub fn is_typefn_value(value: &TypeValue) -> bool {
     match untag(value) {
         Ty::Ext(TypeLeaf::Closure(_)) => true,
-        Ty::Ext(TypeLeaf::Final(Type::TypeFn { .. })) => true,
-        Ty::TypeFn { .. } => true,
         Ty::Union(items) => items.iter().all(is_typefn_value),
         _ => false,
     }
@@ -510,47 +496,39 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
     }
 }
 
-pub fn collapse(value: &TypeContext, closures: &mut Vec<TypeClosure>) -> Type {
-    let mut leaf = |value: &TypeLeaf| match value {
+pub fn collapse(value: &TypeContext) -> Type {
+    let leaf = |value: &TypeLeaf| match value {
         TypeLeaf::Final(ty) => ty.clone(),
-        TypeLeaf::Tagged { ty, .. } => collapse(ty, closures),
-        TypeLeaf::Closure(c) => {
-            let id = match closures.iter().position(|k| k == c.as_ref()) {
-                Some(id) => id,
-                None => {
-                    closures.push((**c).clone());
-                    closures.len() - 1
-                }
-            };
-            Ty::TypeFn {
-                id,
-                name: c.name().into(),
-            }
-        }
+        TypeLeaf::Tagged { ty, .. } => collapse(ty),
+        // A type function is a value, not a type. The pure `Type` cannot carry
+        // its body, so a closure that reaches here degrades to an unannotated
+        // function type: it still reads as callable, but it cannot stand in for
+        // a concrete type. Callers that need to apply it keep the `TypeContext`.
+        TypeLeaf::Closure(_) => Ty::Function(None),
         TypeLeaf::Constraints(_) => Ty::Any,
         TypeLeaf::UserData(d) => d.payload.as_type(),
     };
     match value {
         Ty::Ext(ext) => leaf(ext),
-        Ty::Union(ts) => Ty::Union(ts.iter().map(|x| collapse(x, closures)).collect()),
+        Ty::Union(ts) => Ty::Union(ts.iter().map(collapse).collect()),
         Ty::TypeTuple(items, rest) => Ty::TypeTuple(
-            items.iter().map(|x| collapse(x, closures)).collect(),
-            rest.as_deref().map(|x| Box::new(collapse(x, closures))),
+            items.iter().map(collapse).collect(),
+            rest.as_deref().map(|x| Box::new(collapse(x))),
         ),
-        Ty::Array(inner) => Ty::Array(inner.as_deref().map(|x| Box::new(collapse(x, closures)))),
+        Ty::Array(inner) => Ty::Array(inner.as_deref().map(|x| Box::new(collapse(x)))),
         Ty::Table(k, v, mt) => Ty::Table(
-            k.as_deref().map(|x| Box::new(collapse(x, closures))),
-            v.as_deref().map(|x| Box::new(collapse(x, closures))),
-            mt.as_deref().map(|x| Box::new(collapse(x, closures))),
+            k.as_deref().map(|x| Box::new(collapse(x))),
+            v.as_deref().map(|x| Box::new(collapse(x))),
+            mt.as_deref().map(|x| Box::new(collapse(x))),
         ),
         Ty::TypeTable(items, mt) => Ty::TypeTable(
             items
                 .iter()
-                .map(|(k, v)| (k.clone(), Box::new(collapse(v, closures))))
+                .map(|(k, v)| (k.clone(), Box::new(collapse(v))))
                 .collect(),
-            mt.as_deref().map(|x| Box::new(collapse(x, closures))),
+            mt.as_deref().map(|x| Box::new(collapse(x))),
         ),
-        Ty::Rec(inner) => Ty::Rec(Box::new(collapse(inner, closures))),
+        Ty::Rec(inner) => Ty::Rec(Box::new(collapse(inner))),
         Ty::Object {
             id,
             name,
@@ -562,9 +540,9 @@ pub fn collapse(value: &TypeContext, closures: &mut Vec<TypeClosure>) -> Type {
             id: *id,
             name: name.clone(),
             base: *base,
-            args: args.iter().map(|x| collapse(x, closures)).collect(),
+            args: args.iter().map(collapse).collect(),
             module: module.clone(),
-            mt: mt.as_deref().map(|x| Box::new(collapse(x, closures))),
+            mt: mt.as_deref().map(|x| Box::new(collapse(x))),
         },
         Ty::Any => Ty::Any,
         Ty::Unknown => Ty::Unknown,
@@ -577,15 +555,11 @@ pub fn collapse(value: &TypeContext, closures: &mut Vec<TypeClosure>) -> Type {
         Ty::Coroutine => Ty::Coroutine,
         Ty::UserData { name, mt } => Ty::UserData {
             name: name.clone(),
-            mt: mt.as_deref().map(|x| Box::new(collapse(x, closures))),
+            mt: mt.as_deref().map(|x| Box::new(collapse(x))),
         },
         Ty::Param(name) => Ty::Param(name.clone()),
         Ty::Var(index) => Ty::Var(*index),
         Ty::Literal(value) => Ty::Literal(value.clone()),
-        Ty::TypeFn { id, name } => Ty::TypeFn {
-            id: *id,
-            name: name.clone(),
-        },
         Ty::Function(ft) => Ty::Function(ft.clone()),
         Ty::Brand(brand) => Ty::Brand(brand.clone()),
         Ty::Pattern(pattern) => Ty::Pattern(pattern.clone()),
@@ -641,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn collapse_interns_a_closure_inside_a_record() {
+    fn collapse_degrades_a_closure_to_a_function_type() {
         let record = TypeContext::TypeTable(
             vec![(
                 ConstValue::String(b"__mul".to_vec().into_boxed_slice()),
@@ -652,13 +626,11 @@ mod tests {
             )],
             None,
         );
-        let mut closures = vec![];
-        let ty = collapse(&record, &mut closures);
+        let ty = collapse(&record);
         let Ty::TypeTable(fields, _) = ty else {
             panic!("the record shape is kept");
         };
-        assert!(matches!(*fields[0].1, Ty::TypeFn { .. }));
-        assert_eq!(closures.len(), 1, "the closure is interned once");
+        assert_eq!(*fields[0].1, Ty::Function(None));
     }
 
     #[test]
@@ -671,7 +643,7 @@ mod tests {
             None,
         );
         let value = TypeContext::TypeTuple(vec![inner], Some(Box::new(Ty::String)));
-        let ty = collapse(&value, &mut vec![]);
+        let ty = collapse(&value);
         let Ty::TypeTuple(items, rest) = ty else {
             panic!("the tuple shape is kept");
         };
@@ -688,7 +660,7 @@ mod tests {
             )],
             None,
         );
-        assert_eq!(collapse(&lift(&ty), &mut vec![]), ty);
+        assert_eq!(collapse(&lift(&ty)), ty);
     }
 }
 
@@ -733,7 +705,7 @@ pub trait TypeValueExt {
     fn untag(&self) -> &Self;
     fn as_type(&self) -> Option<&Type>;
     fn to_type(&self) -> Type;
-    fn to_type_in(&self, closures: &mut Vec<TypeClosure>) -> Type;
+    fn to_type_in(&self) -> Type;
 }
 
 impl TypeValueExt for TypeValue {
@@ -768,8 +740,8 @@ impl TypeValueExt for TypeValue {
         to_type_lossy(self)
     }
     #[inline]
-    fn to_type_in(&self, closures: &mut Vec<TypeClosure>) -> Type {
-        collapse(self, closures)
+    fn to_type_in(&self) -> Type {
+        collapse(self)
     }
 }
 

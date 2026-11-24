@@ -1,4 +1,4 @@
-use duka_macros::{duka_builtin, duka_builtin_type_def};
+use duka_macros::duka_builtin_type_def;
 use duka_shared::builtin::GlobalBuiltins;
 use duka_shared::constants::ctype;
 use duka_shared::dtype::{Brand, Constraint, Label, Subject, Ty, Type, Units};
@@ -566,6 +566,25 @@ duka_builtin_type_def! {
             }))
         },
 
+        #[duka_builtin(doc = "The keys of a record or table type as literal types", count = 1)]
+        fn Keys(v: Box<[TypeValue]>) -> TypeResult {
+            let keys: Vec<Type> = match v[0].to_type() {
+                Type::TypeTable(fields, _) => fields
+                    .iter()
+                    .map(|(k, _)| match k {
+                        ConstValue::String(s) => Type::Literal(ConstValue::String(s.clone())),
+                        other => Type::Literal(other.clone()),
+                    })
+                    .collect(),
+                Type::Table(key, _, _) => key
+                    .as_deref()
+                    .map(|k| vec![k.clone()])
+                    .unwrap_or_default(),
+                _ => vec![],
+            };
+            plain(tv!(Type::TypeTuple(keys, None)))
+        },
+
         #[duka_builtin(doc = "Whether A is an iterable type value", count = 1)]
         fn IsIterable(v: Box<[TypeValue]>) -> TypeResult {
             plain(tv!(
@@ -695,7 +714,7 @@ duka_builtin_type_def! {
                 return_var_arg: ft.return_var_arg,
                 return_var_arg_bind: ft.return_var_arg_bind,
                 type_vars: ft.type_vars,
-                sig: ft.sig,
+                decl: ft.decl,
                 effects: ft.effects,
             }))))
         },
@@ -750,7 +769,7 @@ duka_builtin_type_def! {
         #[duka_builtin(doc = "Remove an element in type tuple or type table by its index or key", params(A: type, B: type))]
         fn Remove(v: Box<[TypeValue]>) -> TypeResult {
             let mut v = v.into_iter();
-            let first = v.next().expect("Checked").without_tag();
+            let first = tv!(v.next().expect("Checked").to_type());
             let second = v.next().expect("Checked").without_tag();
             plain(match (first, second) {
                 (tv!(Type::TypeTuple(mut t, rest)), tv!(Type::Literal(ConstValue::Int(idx)))) => {

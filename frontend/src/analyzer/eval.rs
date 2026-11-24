@@ -76,7 +76,6 @@ impl DukaAnalyzer for TypeEval {
             aliases: &analysis.aliases,
             type_values: &analysis.type_values,
             results: analysis.call_cache.clone(),
-            closures: analysis.closures.clone(),
             modules: Some(&analysis.modules),
             provider: None,
             report_errors: false,
@@ -111,7 +110,6 @@ impl TypeEval {
             aliases: &analysis.aliases,
             type_values: &analysis.type_values,
             results: analysis.call_cache.clone(),
-            closures: analysis.closures.clone(),
             modules: Some(&analysis.modules),
             provider,
             report_errors: false,
@@ -145,10 +143,10 @@ pub(crate) struct EvalCtxInit<'a> {
     /// The type functions and values a name in the type namespace starts with.
     pub type_values: &'a HashMap<Box<str>, TypeValue>,
     pub results: Arc<Mutex<CallResults>>,
-    /// The interned type function bodies `Type::TypeFn` names by id.
-    pub closures: Arc<Mutex<Vec<TypeClosure>>>,
     pub modules: Option<&'a ModuleMap>,
     pub provider: Option<&'a dyn DukaSourceProvider>,
+    /// Whether a `Self` with no owner should be reported. The type-evaluation
+    /// pre-pass walks annotations before it knows which object they belong to.
     pub report_errors: bool,
     /// The module this file is, when it is one. Every class it declares is
     /// stamped with it, so a class that leaves through a `require` says which
@@ -172,8 +170,6 @@ pub(crate) struct EvalCtx<'a> {
     type_values: &'a HashMap<Box<str>, TypeValue>,
     frames: Vec<HashMap<Box<str>, (TypeValue, bool)>>,
     results: Arc<Mutex<CallResults>>,
-    /// The interned type function bodies `Type::TypeFn` names by id.
-    closures: Arc<Mutex<Vec<TypeClosure>>>,
     modules: Option<&'a ModuleMap>,
     provider: Option<&'a dyn DukaSourceProvider>,
     report_errors: bool,
@@ -261,7 +257,6 @@ impl<'a> EvalCtx<'a> {
             type_values: init.type_values,
             frames: vec![HashMap::new()],
             results: init.results,
-            closures: init.closures,
             modules: init.modules,
             provider: init.provider,
             report_errors: init.report_errors,
@@ -361,18 +356,7 @@ impl<'a> EvalCtx<'a> {
     /// what a type constructor needs: a value that is going *into* a type must
     /// not lose a type function on the way.
     pub(crate) fn to_type(&self, value: &TypeValue) -> Type {
-        value.to_type_in(&mut self.closures.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    /// The body a `Type::TypeFn` names, if this analysis is the one that interned
-    /// it.
-    fn closure_of(&self, id: usize) -> Option<TypeValue> {
-        self.closures
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .map(|c| closure!(Box::new(c.clone())))
+        value.to_type_in()
     }
 
     fn inline_value(&self, name: &str, id: usize) -> Option<TypeValue> {
@@ -413,7 +397,6 @@ impl<'a> EvalCtx<'a> {
             aliases: &module.analysis.aliases,
             type_values: self.type_values,
             results: self.results.clone(),
-            closures: self.closures.clone(),
             modules: self.modules,
             provider: self.provider,
             report_errors: self.report_errors,
@@ -432,36 +415,34 @@ impl<'a> EvalCtx<'a> {
     /// answering itself -- the cycle is reported and the back edge reads `any`.
     fn module_table(&mut self, module: &'a ModuleType, span: Span) -> TypeValue {
         if self.module_stack.contains(&module.key) {
-            if self.report_errors {
-                self.errors.push(DukaSpannedError {
-                    kind: DukaSemanticError::CircularRequire(module.key.clone()).into(),
-                    level: Default::default(),
-                    span,
-                    related: [].into(),
-                    source_info: self.source.clone(),
-                });
-            }
+            self.errors.push(DukaSpannedError {
+                kind: DukaSemanticError::CircularRequire(module.key.clone()).into(),
+                level: Default::default(),
+                span,
+                related: [].into(),
+                source_info: self.source.clone(),
+            });
             return tv!(Type::Any);
         }
         self.module_stack.push(module.key.clone());
-        let mut fields: Vec<(ConstValue, Box<Type>)> = Vec::new();
+        let mut fields: Vec<(ConstValue, Box<TypeValue>)> = Vec::new();
         for (name, kind) in module.exported.iter() {
-            let ty = match kind {
+            let value: TypeValue = match kind {
                 ExportedTypeKind::Object(id) => module
                     .analysis
                     .objects
                     .get(*id)
                     .map(|class| {
-                        sanitize_foreign(Type::Object {
+                        tv!(sanitize_foreign(Type::Object {
                             id: *id,
                             name: class.name.clone(),
                             base: class.base,
                             args: Box::new([]),
                             module: Some(module.key.clone()),
                             mt: None,
-                        })
+                        }))
                     })
-                    .unwrap_or(Type::Any),
+                    .unwrap_or_else(|| tv!(Type::Any)),
                 ExportedTypeKind::Alias(id) => {
                     let Some((_, tv)) = module.analysis.aliases.get(*id) else {
                         continue;
@@ -470,44 +451,46 @@ impl<'a> EvalCtx<'a> {
                     ev.module_stack = self.module_stack.clone();
                     let res = ev.eval_type(tv);
                     self.errors.extend(ev.errors);
-                    sanitize_foreign(self.to_type(&res))
+                    tv!(sanitize_foreign(self.to_type(&res)))
                 }
+                // a type function keeps its body in the context: a `Type` has
+                // nowhere to put it, so the closure is stored as the field value
                 ExportedTypeKind::TypeFn(id) => match module.analysis.type_fns.get(*id) {
-                    Some(fn_def) => self.to_type(&closure!(Box::new(TypeClosure::duka(
+                    Some(fn_def) => closure!(Box::new(TypeClosure::duka(
                         &fn_def.name,
                         fn_def.params.clone(),
                         fn_def.body.clone(),
                         vec![],
-                    )))),
-                    None => Type::Any,
+                    ))),
+                    None => tv!(Type::Any),
                 },
                 ExportedTypeKind::InlineFn(id) => match module.analysis.inline_type_fns.get(*id) {
-                    Some(f) => self.to_type(&closure!(Box::new(TypeClosure::inline(
+                    Some(f) => closure!(Box::new(TypeClosure::inline(
                         &f.name,
                         f.params.clone(),
                         &f.ret_ty
-                    ),))),
-                    None => Type::Any,
+                    ))),
+                    None => tv!(Type::Any),
                 },
             };
             fields.push((
                 ConstValue::String(name.as_bytes().to_vec().into_boxed_slice()),
-                Box::new(ty),
+                Box::new(value),
             ));
         }
         for (name, ty) in module.value.members.iter() {
-            let ty = if module.value_is_declared(name) {
-                sanitize_foreign(ty.clone())
+            let value = if module.value_is_declared(name) {
+                tv!(sanitize_foreign(ty.clone()))
             } else {
-                Type::Any
+                tv!(Type::Any)
             };
             fields.push((
                 ConstValue::String(name.as_bytes().to_vec().into_boxed_slice()),
-                Box::new(ty),
+                Box::new(value),
             ));
         }
         self.module_stack.pop();
-        tv!(Type::TypeTable(fields, None))
+        Ty::TypeTable(fields, None)
     }
 
     /// The class a type names, wherever it was declared.
@@ -780,6 +763,12 @@ impl<'a> EvalCtx<'a> {
                         return Some((**value).clone());
                     }
                 }
+                Ty::Table(_, Some(value), _) => return Some((**value).clone()),
+                Ty::Array(Some(inner)) => {
+                    if matches!(key, ConstValue::Int(_)) {
+                        return Some((**inner).clone());
+                    }
+                }
                 Ty::TypeTuple(items, _) => {
                     if let ConstValue::Int(index) = key {
                         let at = if index < 0 {
@@ -805,20 +794,7 @@ impl<'a> EvalCtx<'a> {
             // reading through it lands on the back edge. Putting the recursive
             // type back is what makes `LList(int)[1][1]` the tail again instead
             // of a placeholder that nothing else can read.
-            .map(|v| tv!(substitute_back_edges(&v.to_type(), &self.rec_back)))
-            // A type function that was put into this type comes back out as one,
-            // because that is what it was before it went in and what applying it
-            // needs. Reading it as a bare `Type::TypeFn` would leave the caller
-            // holding an id it cannot do anything with.
-            .map(|v| match v.as_type() {
-                Some(Type::TypeFn { id, name }) => {
-                    self.closure_of(*id).unwrap_or(tv!(Type::TypeFn {
-                        id: *id,
-                        name: name.clone(),
-                    }))
-                }
-                _ => v,
-            });
+            .map(|v| tv!(substitute_back_edges(&v.to_type(), &self.rec_back)));
         if found.is_none() {
             self.err(fn_name, "unsupported access expression", span);
         }
@@ -904,11 +880,6 @@ impl<'a> EvalCtx<'a> {
             return match &self.self_ty {
                 Some(t) => t.clone(),
                 None => {
-                    // The type-evaluation pass walks every annotation before the
-                    // checker knows which method body it is in. It answers for
-                    // the shapes and must stay quiet; the checker resolves the
-                    // same annotation with the enclosing type in hand, and it is
-                    // the one that reports a `Self` with nothing around it.
                     if self.report_errors {
                         self.diag(DukaSemanticError::SelfOutsideType, *span);
                     }
@@ -999,19 +970,12 @@ impl<'a> EvalCtx<'a> {
             // goes in as a `Type` and has to come out as the same thing. A type
             // function among them is interned rather than dropped, which is what
             // lets a record field or an array element hold one.
-            TypeDesc::Array(e) => {
-                let e = e.as_deref().map(|e| self.eval_type(e));
-                tv!(Type::Array(e.as_ref().map(|e| Box::new(self.to_type(e)))))
-            }
-            TypeDesc::Table(k, v) => {
-                let k = k.as_deref().map(|k| self.eval_type(k));
-                let v = v.as_deref().map(|v| self.eval_type(v));
-                tv!(Type::Table(
-                    k.as_ref().map(|k| Box::new(self.to_type(k))),
-                    v.as_ref().map(|v| Box::new(self.to_type(v))),
-                    None,
-                ))
-            }
+            TypeDesc::Array(e) => Ty::Array(e.as_deref().map(|e| Box::new(self.eval_type(e)))),
+            TypeDesc::Table(k, v) => Ty::Table(
+                k.as_deref().map(|k| Box::new(self.eval_type(k))),
+                v.as_deref().map(|v| Box::new(self.eval_type(v))),
+                None,
+            ),
             TypeDesc::Union(ts) => {
                 let mut acc = Type::Never;
                 for t in ts.iter() {
@@ -1038,15 +1002,22 @@ impl<'a> EvalCtx<'a> {
                             var_arg: ft.var_arg,
                             returns: returns.into(),
                             return_var_arg: if ft.return_var_arg {
-                                Some(Box::new(Type::Any))
+                                Some(Box::new(
+                                    ft.return_var_arg_bind
+                                        .as_ref()
+                                        .and_then(|(name, _)| Type::from_keyword(name.as_str()))
+                                        .unwrap_or(Type::Any),
+                                ))
                             } else {
                                 None
                             },
                             effects: ft.effects,
-                            return_var_arg_bind: ft
-                                .return_var_arg_bind
-                                .as_ref()
-                                .map(|(name, _)| name.as_str().into()),
+                            return_var_arg_bind: ft.return_var_arg_bind.as_ref().and_then(
+                                |(name, _)| {
+                                    (!Type::from_keyword(name.as_str()).is_some())
+                                        .then(|| name.as_str().into())
+                                },
+                            ),
                             ..Default::default()
                         })
                     }
@@ -1155,12 +1126,10 @@ impl<'a> EvalCtx<'a> {
                                 if self.expanding_aliases.contains(&id) {
                                     // the definition is still being expanded:
                                     // this reference is the cycle itself
-                                    if self.report_errors {
-                                        self.diag(
-                                            DukaSemanticError::CircularTypeAlias(name.clone()),
-                                            *span,
-                                        );
-                                    }
+                                    self.diag(
+                                        DukaSemanticError::CircularTypeAlias(name.clone()),
+                                        *span,
+                                    );
                                     return tv!(Type::Unknown);
                                 }
                                 self.expanding_aliases.push(id);
@@ -1722,10 +1691,11 @@ impl<'a> EvalCtx<'a> {
         span: Span,
         marks: Option<Box<[Range<usize>]>>,
     ) -> TypeValue {
-        // A registered function reads value types, not the evaluator's
-        // intermediates: this is the boundary where a closure in a record is
-        // interned into the table it was put in.
-        let args: Box<[TypeValue]> = args.iter().map(|a| tv!(self.to_type(a))).collect();
+        // A builtin receives the type-context values as they are. A type
+        // function is a value and its body belongs in the context; collapsing
+        // here would replace it with a bare function type before the builtin
+        // could use it (for example a `__mul` stored in a metatable).
+        let args: Box<[TypeValue]> = args;
         let answer = {
             let mut env = crate::analyzer::builtin::TypeEvalContext::new(
                 &self.contributed,
@@ -2821,36 +2791,8 @@ impl<'a> EvalCtx<'a> {
                         .iter()
                         .find(|(k, _)| *k == key)
                         .and_then(|(_, m)| self.closure_of_value(m)),
-                    Ty::Ext(crate::analyzer::tyval::TypeLeaf::Final(Type::TypeTable(
-                        fields,
-                        _,
-                    ))) => fields
-                        .iter()
-                        .find(|(k, _)| *k == key)
-                        .and_then(|(_, m)| match &**m {
-                            Type::TypeFn { id, .. } => {
-                                let value = self.closure_of(*id)?;
-                                self.closure_of_value(&value)
-                            }
-                            _ => None,
-                        }),
                     _ => None,
                 },
-                Ty::Ext(crate::analyzer::tyval::TypeLeaf::Final(Type::TypeTable(_, Some(mt)))) => {
-                    match mt.as_ref() {
-                        Type::TypeTable(fields, _) => fields
-                            .iter()
-                            .find(|(k, _)| *k == key)
-                            .and_then(|(_, m)| match &**m {
-                                Type::TypeFn { id, .. } => {
-                                    let value = self.closure_of(*id)?;
-                                    self.closure_of_value(&value)
-                                }
-                                _ => None,
-                            }),
-                        _ => None,
-                    }
-                }
                 _ => None,
             };
             let Some(c) = method else {
@@ -2863,14 +2805,8 @@ impl<'a> EvalCtx<'a> {
     }
 
     fn closure_of_value(&self, value: &TypeValue) -> Option<Box<TypeClosure>> {
-        match value {
+        match value.untag() {
             Ty::Ext(crate::analyzer::tyval::TypeLeaf::Closure(c)) => Some(c.clone()),
-            Ty::Ext(crate::analyzer::tyval::TypeLeaf::Final(Type::TypeFn { id, .. })) => {
-                match self.closure_of(*id) {
-                    Some(Ty::Ext(crate::analyzer::tyval::TypeLeaf::Closure(c))) => Some(c),
-                    _ => None,
-                }
-            }
             _ => None,
         }
     }

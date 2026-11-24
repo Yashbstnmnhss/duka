@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use duka_lib::duka_frontend::{
     analyzer::{Visit, Visitor},
-    parser::ast::{DukaChunk, Expr, Field, NodeKind, Path, PathSuffix},
+    parser::ast::{DukaChunk, Expr, Field, NodeKind, Path, PathSuffix, WhereClause},
 };
 use duka_lib::duka_shared::{constants::MetaMethod, errors::Span};
 
@@ -10,6 +10,26 @@ use duka_lib::duka_shared::{constants::MetaMethod, errors::Span};
 pub enum Role {
     MethodCall,
     FieldAccess,
+    /// The name of a concept applied in a `where` clause.
+    Concept,
+}
+
+/// The span of the name a concept expression applies, if it is a plain call.
+fn concept_name_span(expr: &Expr) -> Option<duka_lib::duka_shared::errors::Span> {
+    fn from_path(path: &Path) -> Option<duka_lib::duka_shared::errors::Span> {
+        match path {
+            Path::Base((_, span)) => Some(*span),
+            _ => None,
+        }
+    }
+    match &expr.0 {
+        NodeKind::Call(callee, _) => match &callee.0 {
+            NodeKind::Access(path) => from_path(path),
+            _ => None,
+        },
+        NodeKind::Access(path) => from_path(path),
+        _ => None,
+    }
 }
 
 struct RoleCollector {
@@ -25,6 +45,16 @@ pub fn collect(chunk: &DukaChunk) -> HashMap<Span, Role> {
 }
 
 impl RoleCollector {
+    fn mark_concepts(&mut self, body: &duka_lib::duka_frontend::parser::ast::FuncBody) {
+        for clause in body.3.iter() {
+            if let WhereClause::Concept(expr, _) = clause
+                && let Some(span) = concept_name_span(expr)
+            {
+                self.roles.insert(span, Role::Concept);
+            }
+        }
+    }
+
     fn mark_chain(&mut self, path: &Path, role: Role) {
         if let Path::Chain(rest, suffix) = path {
             if let PathSuffix::Dot((_, span)) | PathSuffix::Colon((_, span)) = suffix {
@@ -53,6 +83,12 @@ impl Visitor for RoleCollector {
                         self.roles.entry(*span).or_insert(Role::FieldAccess);
                     }
                 }
+            }
+            NodeKind::Function(body, _) => {
+                Self::mark_concepts(self, body);
+            }
+            NodeKind::FunctionDecl(_, _, body, _) => {
+                Self::mark_concepts(self, body);
             }
             _ => {}
         }

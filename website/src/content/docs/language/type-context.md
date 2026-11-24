@@ -23,6 +23,32 @@ type ValueWithNil = Nullable(Value) -- int|nil
 
 A type function is like TypeScript's util type, one argument, returns a type.
 
+## Brackets in a type position
+
+Each bracket means one thing, everywhere a type is written:
+
+- `<>` applies a generic: `array<int>`, `table<string, int>`, `MyGeneric<T>`.
+  `<>` is not limited to built-in containers. A `<` is read as generic
+  application when a matching `>` closes it; otherwise it stays a comparison,
+  as in `if pat < #values then`.
+- `()` calls a type function and computes a type: `Nullable(int)`,
+  `Keys(Point)`. A parenthesized expression can be used wherever a type
+  expression is expected.
+- `[]` is a tuple/list of types: `[int, string]`. A `...X` inside it expands a
+  tuple's members into slots, an array's element type into a tail, and any
+  other type into zero or more of that type (`[int, ...int]`). A bare `...`
+  leaves the tail unchecked.
+- `{}` is a record (a type table): `{ x: int, y: string }`. Fields keep their
+  names and can be read back with `Keys(T)`.
+- `&` attaches a pattern to a type: `type Port = int & (> 0 and <= 65535)`.
+  The left side is the base type, the right side is a predicate over values of
+  that type; `and`, `or`, `not`, ranges and the named pattern constructors are
+  available there.
+
+`...X` follows the same rules in a tuple, a parameter list and a return list:
+X is a type expression, and a builtin type name such as `...int` means zero or
+more of that type.
+
 ## Parameter kinds
 
 A parameter of a type function is a type, and it may say which **kinds** it takes. Written with no kind, it takes any type.

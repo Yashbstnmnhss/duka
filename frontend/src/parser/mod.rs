@@ -243,6 +243,9 @@ pub struct Parser<T> {
     typing_context: bool,
     kinding_context: bool,
     in_type_args: bool,
+    /// While reading a type alias's base type, `&` introduces the pattern
+    /// suffix instead of an intersection type.
+    pattern_type: bool,
 
     // --! chunk-level attributes
     chunk_attrs: Attrs,
@@ -261,6 +264,7 @@ struct ParserCheckpoint {
     typing_context: bool,
     in_type_args: bool,
     kind_position: bool,
+    pattern_type: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -408,6 +412,7 @@ impl Parser<Token> {
             typing_context: false,
             in_type_args: false,
             kinding_context: false,
+            pattern_type: false,
             chunk_attrs: [].into(),
             chunk_head_end: None,
             depth: 0,
@@ -767,6 +772,7 @@ impl Parser<Token> {
             typing_context: self.typing_context,
             in_type_args: self.in_type_args,
             kind_position: self.kinding_context,
+            pattern_type: self.pattern_type,
         }
     }
 
@@ -1121,6 +1127,13 @@ impl Parser<Token> {
                 start + self.current_span,
             ));
         }
+        // A parenthesized predicate groups `and`/`or` the way the reader expects,
+        // which is what `int & (> 0 and <= 65535)` writes.
+        if self.then(TokenKind::LParen)? {
+            let inner = self.where_pattern(base)?;
+            self.must_token(TokenKind::RParen)?;
+            return Ok(inner);
+        }
 
         let cmp = match &self.peek_token(0)?.0 {
             TokenKind::Greater => Some(CmpOp::Gt),
@@ -1208,8 +1221,16 @@ impl Parser<Token> {
         if self.then(TokenKind::RangeInclusive)? {
             let right = must!(self.expr_limit(11, false))?;
             let span = span + right.1;
-            let lo = Self::pattern_call("GePat", vec![base.clone(), TypeDesc::Expr(Box::new(left))], span);
-            let hi = Self::pattern_call("LePat", vec![base.clone(), TypeDesc::Expr(Box::new(right))], span);
+            let lo = Self::pattern_call(
+                "GePat",
+                vec![base.clone(), TypeDesc::Expr(Box::new(left))],
+                span,
+            );
+            let hi = Self::pattern_call(
+                "LePat",
+                vec![base.clone(), TypeDesc::Expr(Box::new(right))],
+                span,
+            );
             return Ok(Self::pattern_call("AndPat", vec![lo, hi], span));
         }
         if self.then(TokenKind::Concat)? {
@@ -1231,8 +1252,11 @@ impl Parser<Token> {
         }))
     }
 
-    fn opt_type_where(&mut self, base: &TypeDesc) -> Result<Option<TypeDesc>, DukaSpannedError> {
-        if !self.then(TokenKind::Where)? {
+    /// `& <pattern>` after a type alias's base type. `&` is a pattern suffix
+    /// here, not an intersection: the caller holds `pattern_type` while reading
+    /// the base so `parse_annotated` stops before it.
+    fn opt_type_pattern(&mut self, base: &TypeDesc) -> Result<Option<TypeDesc>, DukaSpannedError> {
+        if !self.then(TokenKind::BitAnd)? {
             return Ok(None);
         }
         let mut pred = self.where_pattern(base)?;
@@ -1281,8 +1305,10 @@ impl Parser<Token> {
             self.must_token(TokenKind::Assign)?;
             let saved = self.config.default_nonnilable;
             self.config.default_nonnilable = true;
+            self.pattern_type = true;
             let ty = self.parse_type_annotation()?;
-            let ty = self.opt_type_where(&ty)?.unwrap_or(ty);
+            self.pattern_type = false;
+            let ty = self.opt_type_pattern(&ty)?.unwrap_or(ty);
             self.config.default_nonnilable = saved;
             NodeKind::TypeAlias(
                 (((name, name_span), attrs.unwrap_or_default()), name_span),
@@ -1573,7 +1599,7 @@ impl Parser<Token> {
         let generics = self.opt_ty_par_def_list()?;
 
         let mut properties = between!(self:
-            try[vec![]] opt(self.par_list(false))[vec![]]
+            try[vec![]] opt(self.par_list(false, true))[vec![]]
             in LParen, RParen
         )
         .into_iter()
@@ -2724,7 +2750,7 @@ impl Parser<Token> {
     fn fn_body(&mut self) -> Result<FuncBody, DukaSpannedError> {
         let generics = self.opt_ty_par_def_list()?;
         let params = between!(self:
-            must opt(self.par_list(true))[vec![]]
+            must opt(self.par_list(true, false))[vec![]]
             in LParen, RParen
         );
 
@@ -2865,7 +2891,7 @@ impl Parser<Token> {
         let generics = self.opt_ty_par_def_list()?;
 
         let params = between!(self:
-            must opt(self.par_list(true))[vec![]]
+            must opt(self.par_list(true, false))[vec![]]
             in LParen, RParen
         );
         self.function_body_tail(generics, params, declared, false)
@@ -3476,9 +3502,11 @@ impl Parser<Token> {
         let mut atom = must!(self.try_type_atom())?;
         Ok(many! {
             loop:
+            let pattern_type = self.pattern_type;
             let (tk, _) = self.peek_token(0)?;
+            let pattern_delim = pattern_type && matches!(tk, TokenKind::BitAnd);
 
-            if !tk.is_typeop() {
+            if !tk.is_typeop() || pattern_delim {
                 break atom
             }
 
@@ -3501,6 +3529,37 @@ impl Parser<Token> {
                 )
             }
         })
+    }
+
+    /// `<` names a generic application only when a matching `>` closes it
+    /// before an expression terminator. Otherwise a comparison such as
+    /// `pat < #vals then` would be read as a type argument list.
+    fn generic_application_follows(&mut self) -> Result<bool, DukaSpannedError> {
+        let mut depth = 0usize;
+        let mut i = 1;
+        while i < 128 {
+            let (tk, _) = self.peek_token(i)?;
+            match tk {
+                TokenKind::Less => depth += 1,
+                TokenKind::Greater if depth == 1 => {
+                    return Ok(true);
+                }
+                TokenKind::Greater if depth > 1 => depth -= 1,
+                TokenKind::ShiftR if depth <= 2 => return Ok(true),
+                TokenKind::ShiftR => depth -= 2,
+                TokenKind::GreaterEqual | TokenKind::LessEqual => return Ok(false),
+                TokenKind::Then
+                | TokenKind::Do
+                | TokenKind::End
+                | TokenKind::And
+                | TokenKind::Or
+                | TokenKind::SemiColon
+                | TokenKind::Assign => return Ok(false),
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(false)
     }
 
     /// without '<', nonempty, '>' is consumed
@@ -3626,11 +3685,7 @@ impl Parser<Token> {
         if self.config.type_annotations
             && keywordish.is_some()
             && matches!(&self.peek_token(1)?.0, TokenKind::Less)
-            && (!self.typing_context
-                || matches!(
-                    keywordish.as_deref(),
-                    Some(ctype::LIST | ctype::ARR | ctype::TAB)
-                ))
+            && self.generic_application_follows()?
         {
             let (name, name_span) = match self.peek_token(0)? {
                 (TokenKind::Ident(name), span) => (name.clone(), *span),
@@ -4078,7 +4133,11 @@ impl Parser<Token> {
     }
 
     // without `<` `>`
-    fn par_list(&mut self, has_var: bool) -> Result<Vec<Param>, DukaSpannedError> {
+    fn par_list(
+        &mut self,
+        has_var: bool,
+        after_defaults: bool,
+    ) -> Result<Vec<Param>, DukaSpannedError> {
         let parse_param = |me: &mut Self| {
             let name = me.must_ident()?;
             let ty = if me.config.type_annotations && me.then(TokenKind::Colon)? {
@@ -4123,7 +4182,10 @@ impl Parser<Token> {
                     break;
                 }
                 let param = parse_param(self)?;
-                if res.iter().any(|p| p.default().is_some()) && param.default().is_none() {
+                if !after_defaults
+                    && res.iter().any(|p| p.default().is_some())
+                    && param.default().is_none()
+                {
                     let span = param.name().map(|n| n.1).unwrap_or(self.current_span);
                     return Err(DukaSpannedError::new(
                         DukaParserError::RequiredAfterDefault.into(),
@@ -4894,6 +4956,7 @@ impl Parser<Token> {
                 };
                 parser.typing_context = checkpoint.typing_context;
                 parser.in_type_args = checkpoint.in_type_args;
+                parser.pattern_type = checkpoint.pattern_type;
                 parser.kinding_context = checkpoint.kind_position;
                 prefix.extend(previous.nodes.into_iter().take(index));
                 (parser, true, collect)

@@ -394,7 +394,6 @@ fn resolve_named_type(analysis: &ScopeAnalysis, name: &str, args: &[Type]) -> Op
         aliases: &analysis.aliases,
         type_values: &analysis.type_values,
         results: analysis.call_cache.clone(),
-        closures: analysis.closures.clone(),
         modules: Some(&analysis.modules),
         provider: None,
         report_errors: false,

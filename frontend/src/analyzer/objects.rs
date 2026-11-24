@@ -1,5 +1,5 @@
 use duka_shared::{
-    dtype::{FunctionType, ObjectId, Type},
+    dtype::{FnDecl, FnWhere, FunctionType, ObjectId, Type},
     errors::Span,
     value::ConstValue,
 };
@@ -62,9 +62,6 @@ fn is_transitively(target: ObjectId, from: Option<ObjectId>, objects: &[ObjectTy
     false
 }
 
-use crate::analyzer::{TypeSig, tcx};
-use crate::parser::ast::WhereClause;
-
 /// `Type::accepts`, with the class table in hand for the one case it cannot
 /// settle on its own: two classes standing in for each other.
 ///
@@ -72,30 +69,22 @@ use crate::parser::ast::WhereClause;
 /// members are checked by a recursive `accepts` call that has no table to walk:
 /// an annotation on a parameter is nilable by default, so `x: A` reaches this
 /// as `A | nil` and the class is one member of it.
-pub fn accepts(
-    expected: &Type,
-    actual: &Type,
-    objects: &[ObjectType],
-    sigs: &[TypeSig],
-    fn_types: bool,
-) -> bool {
+pub fn accepts(expected: &Type, actual: &Type, objects: &[ObjectType], fn_types: bool) -> bool {
     match (expected, actual) {
         // two unions are compared member to member: distributing only the
         // expected side asks whether one member accepts the whole other union,
         // which is how `int?` came out not accepting `int?`
         (Type::Union(us), Type::Union(ws)) => ws
             .iter()
-            .all(|w| us.iter().any(|u| accepts(u, w, objects, sigs, fn_types))),
-        (Type::Union(us), _) => us
-            .iter()
-            .any(|u| accepts(u, actual, objects, sigs, fn_types)),
+            .all(|w| us.iter().any(|u| accepts(u, w, objects, fn_types))),
+        (Type::Union(us), _) => us.iter().any(|u| accepts(u, actual, objects, fn_types)),
         (Type::Function(Some(want)), Type::Function(Some(have))) => {
             let fits = if fn_types {
                 want.accepts_strict(have)
             } else {
                 want.accepts(have)
             };
-            fits && where_entails(sigs, have.sig, want.sig)
+            fits && where_entails(have.decl.as_deref(), want.decl.as_deref())
         }
         _ => object_of(expected).zip(object_of(actual)).map_or_else(
             || expected.accepts(actual),
@@ -116,32 +105,38 @@ pub fn accepts(
 ///
 /// Fewer requirements is a subtype: a function that needs nothing can stand
 /// where one needing a `where` is wanted, and the reverse cannot.
-fn where_entails(sigs: &[TypeSig], have: Option<usize>, want: Option<usize>) -> bool {
-    let Some(want) = want.and_then(|id| sigs.get(id)) else {
+fn where_entails(have: Option<&FnDecl>, want: Option<&FnDecl>) -> bool {
+    let Some(want) = want else {
         return true;
     };
-    if want.constraints.is_empty() {
+    let want_bounds: Vec<_> = want
+        .params
+        .iter()
+        .filter(|p| p.bound.is_some() || p.pack)
+        .collect();
+    if want.wheres.is_empty() && want_bounds.is_empty() {
         return true;
     }
-    let Some(have) = have.and_then(|id| sigs.get(id)) else {
+    let Some(have) = have else {
         return false;
     };
-    want.constraints.iter().all(|want| {
-        have.constraints
+    let want_wheres = want
+        .wheres
+        .iter()
+        .all(|w| have.wheres.iter().any(|h| clause_entails(h, w)));
+    let want_bounds_ok = want_bounds.iter().all(|wp| {
+        have.params
             .iter()
-            .any(|have| clause_entails(have, want))
-    })
+            .any(|hp| hp.name.0 == wp.name.0 && hp.bound == wp.bound && hp.pack == wp.pack)
+    });
+    want_wheres && want_bounds_ok
 }
 
-fn clause_entails(have: &WhereClause, want: &WhereClause) -> bool {
+fn clause_entails(have: &FnWhere, want: &FnWhere) -> bool {
     match (have, want) {
-        (WhereClause::Bound((hn, _), hb, _), WhereClause::Bound((wn, _), wb, _)) => {
-            hn == wn && wb.as_type().accepts(&hb.as_type())
-        }
-        (WhereClause::Concept(he, _), WhereClause::Concept(we, _)) => {
-            tcx::render(he) == tcx::render(we)
-        }
-        _ => have.to_string() == want.to_string(),
+        (FnWhere::Bound(hn, hb), FnWhere::Bound(wn, wb)) => hn == wn && wb == hb,
+        (FnWhere::Concept(he), FnWhere::Concept(we)) => he == we,
+        _ => have == want,
     }
 }
 
@@ -167,27 +162,26 @@ pub fn accepts_value(
     actual: &Type,
     cv: Option<&ConstValue>,
     objects: &[ObjectType],
-    sigs: &[TypeSig],
     fn_types: bool,
 ) -> bool {
     match (expected, actual) {
         (Type::Union(us), Type::Union(ws)) => ws.iter().any(|w| {
             us.iter()
-                .any(|u| accepts_value(u, w, cv, objects, sigs, fn_types))
+                .any(|u| accepts_value(u, w, cv, objects, fn_types))
         }),
         (Type::Union(us), _) => us
             .iter()
-            .any(|u| accepts_value(u, actual, cv, objects, sigs, fn_types)),
+            .any(|u| accepts_value(u, actual, cv, objects, fn_types)),
         (Type::Function(Some(want)), Type::Function(Some(have))) => {
             let fits = if fn_types {
                 want.accepts_strict(have)
             } else {
                 want.accepts(have)
             };
-            fits && where_entails(sigs, have.sig, want.sig)
+            fits && where_entails(have.decl.as_deref(), want.decl.as_deref())
         }
         _ if object_of(expected).is_some() && object_of(actual).is_some() => {
-            accepts(expected, actual, objects, sigs, fn_types)
+            accepts(expected, actual, objects, fn_types)
         }
         _ => expected.accepts_value(actual, cv),
     }

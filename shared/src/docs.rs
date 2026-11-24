@@ -58,6 +58,7 @@ doc! {
     for go: "go", "## Coroutine\n\n Run a coroutine";
     for spawn: "spawn", "## Coroutine\n\n Create a coroutine with a function";
 
+    for where: "where", "## Type Context\n\n- `where` clauses for generics in functions";
     for const: "const", "## Type Context\n\n- Used with generic\n\n- Used in kinds";
     for provide: "provide(...)", "## Type Context\n\n Provide constraints for **parameters** in current type function";
     for ensure: "ensure", "## Type Context\n\n Mark a function with type guard\n```lua\nfunction not_nil<T>(t: T): ensure NonNil(T)\n```";
@@ -275,7 +276,7 @@ impl MetaInfo {
                         .map(|i| i.into_type_with(resolve))
                         .collect(),
                     type_vars: Self::type_vars_of(type_params, resolve),
-                    sig: None,
+                    decl: None,
                     effects: attributes::get_effects(self.flags),
                 }))
             }
@@ -625,7 +626,7 @@ impl DocType {
                             pack: v.pack,
                         })
                         .collect(),
-                    sig: None,
+                    decl: None,
                     effects: None,
                 }))
             }

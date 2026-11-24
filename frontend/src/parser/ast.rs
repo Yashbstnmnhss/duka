@@ -1121,7 +1121,8 @@ impl TypeField {
 
 /// The derived visitor walks a type the way it walks anything else, which is what
 /// makes `F(a)` and `F<b>` reachable by the same code.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SpanMut)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SpanMut, Info)]
+#[shy]
 pub enum TypeDesc {
     Pure(Type),
     Named(Box<str>, Span),
@@ -1146,6 +1147,7 @@ pub enum TypeDesc {
     /// that needed no evaluation into one, which made the same annotation
     /// appear as two different shapes depending on its members.
     Function(Option<FunctionSig>),
+    #[tag(typefn)]
     FnLit(Box<[TypeFnParam]>, Box<FuncBody>),
     /// A general type-level expression. A type position is not a closed
     /// grammar: it is the language the type functions are written in, so an
@@ -1163,8 +1165,12 @@ pub enum TypeDesc {
     /// name lookup, which is what lets a function in a table refer to the table
     /// without the alias naming itself.
     SelfType(Span),
+
+    #[tag(kind)]
     AnyType(Span),
+    #[tag(kind)]
     ShapeType(KindShape, Box<[TypeDesc]>, Span),
+    #[tag(kind)]
     ConstLit(Option<Box<TypeDesc>>, Span),
 }
 

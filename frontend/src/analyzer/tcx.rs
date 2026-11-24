@@ -1,15 +1,391 @@
 //! The type level: what may be written where a type is expected.
 //!
 
-use duka_shared::{errors::Span, types::UnOp};
+use duka_shared::{
+    dtype::{
+        FnDecl, FnReturn, FnTypeParam, FnWhere, Type, TypeDestructTerm, TypeDestructuring,
+        TypeExpr, TypeExprKind, TypePath, TypePathSuffix,
+    },
+    errors::{DukaSemanticError, Span},
+    types::{Spanned, UnOp},
+};
 
 use crate::{
     analyzer::{Visit, Visitor},
     parser::ast::{
-        AttrTypedName, Block, Expr, Field, If, Match, NodeKind, Path, PathSuffix, Pattern,
-        PatternTerm, Stmt,
+        AttrTypedName, Block, Expr, Field, If, Match, Node, NodeKind, Path, PathSuffix, Pattern,
+        PatternTerm, Stmt, TypeDesc, TypeField,
     },
 };
+
+pub type DukaTypeParseError = Spanned<DukaSemanticError>;
+
+pub fn type_expr_to_expr(te: &TypeExpr) -> Expr {
+    let span = te.1;
+    let kind = match &te.0 {
+        TypeExprKind::Ref(name) => NodeKind::TypeLit(TypeDesc::Named(name.clone(), span)),
+        TypeExprKind::Type(ty) => NodeKind::TypeLit(TypeDesc::Pure((**ty).clone())),
+        TypeExprKind::Access(p) => NodeKind::Access(Box::new(type_path_to_ast(p))),
+        TypeExprKind::ConstType(cv) => NodeKind::Literal(cv.clone()),
+        TypeExprKind::Call(callee, args) => NodeKind::Call(
+            Box::new(type_expr_to_expr(callee)),
+            args.iter().map(type_expr_to_expr).collect(),
+        ),
+        TypeExprKind::Union(items) => NodeKind::TypeLit(TypeDesc::Union(
+            items.iter().map(type_expr_to_type_desc).collect(),
+        )),
+        TypeExprKind::Array(inner) => NodeKind::TypeLit(TypeDesc::Array(
+            inner.as_ref().map(|t| Box::new(type_expr_to_type_desc(t))),
+        )),
+        TypeExprKind::Table(k, v) => NodeKind::TypeLit(TypeDesc::Table(
+            k.as_ref().map(|t| Box::new(type_expr_to_type_desc(t))),
+            v.as_ref().map(|t| Box::new(type_expr_to_type_desc(t))),
+        )),
+        TypeExprKind::Tuple(items, rest) => NodeKind::Array(
+            items
+                .iter()
+                .map(type_expr_to_expr)
+                .chain(rest.iter().map(|r| {
+                    let mut e = type_expr_to_expr(r);
+                    e.0 = NodeKind::Expr(Box::new(e.clone()));
+                    e
+                }))
+                .collect(),
+        ),
+        TypeExprKind::Record(fields) => NodeKind::Table(
+            fields
+                .iter()
+                .map(|(n, v)| Field::NameValue((n.to_string(), span), type_expr_to_expr(v), None))
+                .collect(),
+        ),
+        TypeExprKind::Splice(inner) => return type_expr_to_expr(inner),
+        TypeExprKind::Unary(inner, op) => {
+            NodeKind::Unary(Box::new(type_expr_to_expr(inner)), op.clone())
+        }
+        TypeExprKind::Binary(l, r, op) => NodeKind::Binary(
+            Box::new(type_expr_to_expr(l)),
+            Box::new(type_expr_to_expr(r)),
+            op.clone(),
+        ),
+        TypeExprKind::VarArg => NodeKind::VarArg,
+        TypeExprKind::Rec(inner) => {
+            NodeKind::TypeLit(TypeDesc::Rec(Box::new(type_expr_to_type_desc(inner))))
+        }
+        TypeExprKind::SelfRef => NodeKind::TypeLit(TypeDesc::SelfType(span)),
+        TypeExprKind::Nilable(inner) => {
+            NodeKind::TypeLit(TypeDesc::Nilable(Box::new(type_expr_to_type_desc(inner))))
+        }
+        TypeExprKind::NonNil(inner) => {
+            NodeKind::TypeLit(TypeDesc::NonNil(Box::new(type_expr_to_type_desc(inner))))
+        }
+    };
+    Node(kind, span)
+}
+
+pub fn type_expr_to_type_desc(te: &TypeExpr) -> TypeDesc {
+    match &te.0 {
+        TypeExprKind::Ref(name) => TypeDesc::Named(name.clone(), te.1),
+        TypeExprKind::Type(ty) => TypeDesc::Pure((**ty).clone()),
+        _ => {
+            let e = type_expr_to_expr(te);
+            TypeDesc::Expr(Box::new(e))
+        }
+    }
+}
+
+fn type_path_span(p: &TypePath) -> Span {
+    match p {
+        TypePath::Base((_, s)) => *s,
+        TypePath::Expr(e) => e.1,
+        TypePath::Chain(base, _) => type_path_span(base),
+    }
+}
+
+fn type_path_to_ast(p: &TypePath) -> Path {
+    match p {
+        TypePath::Base(n) => Path::Base((n.0.to_string(), n.1)),
+        TypePath::Expr(e) => Path::Expr(Box::new(type_expr_to_expr(e))),
+        TypePath::Chain(base, suffix) => {
+            let s = match suffix {
+                TypePathSuffix::NilCheck => PathSuffix::NilCheck(type_path_span(base)),
+                TypePathSuffix::Dot(n) => PathSuffix::Dot((n.0.to_string(), n.1)),
+                TypePathSuffix::Index(e) => PathSuffix::Index(Box::new(type_expr_to_expr(e))),
+            };
+            Path::Chain(Box::new(type_path_to_ast(base)), s)
+        }
+    }
+}
+
+#[inline(always)]
+fn at(expr: &Expr, node: TypeExprKind) -> TypeExpr {
+    TypeExpr(node, expr.1)
+}
+
+pub fn expr_to_type_expr(expr: &Expr) -> Result<TypeExpr, DukaTypeParseError> {
+    match &expr.0 {
+        NodeKind::TypeLit(td) => type_desc_to_type_expr(td),
+        NodeKind::Access(path) => Ok(at(expr, TypeExprKind::Access(type_path(path)?))),
+        NodeKind::Literal(cv) => Ok(at(expr, TypeExprKind::ConstType(cv.clone()))),
+        NodeKind::VarArg => Ok(at(expr, TypeExprKind::VarArg)),
+        NodeKind::Call(callee, args) => Ok(at(
+            expr,
+            TypeExprKind::Call(
+                Box::new(expr_to_type_expr(callee)?),
+                args.iter()
+                    .map(expr_to_type_expr)
+                    .collect::<Result<Box<[_]>, _>>()?,
+            ),
+        )),
+        NodeKind::Array(items) => {
+            let mut fixed = vec![];
+            let mut tail = None;
+            for item in items.iter() {
+                let te = expr_to_type_expr(item)?;
+                if let TypeExprKind::Splice(inner) = &te.0 {
+                    tail = Some(inner.clone());
+                } else {
+                    fixed.push(te);
+                }
+            }
+            Ok(at(
+                expr,
+                TypeExprKind::Tuple(fixed.into_boxed_slice(), tail),
+            ))
+        }
+        NodeKind::Table(fields) => {
+            let mut items = vec![];
+            for f in fields.iter() {
+                match f {
+                    Field::NameValue((name, _), v, _) => {
+                        items.push((name.clone().into_boxed_str(), expr_to_type_expr(v)?))
+                    }
+                    Field::KeyValue(_, _, _) | Field::Value(_) => {
+                        return Err((DukaSemanticError::TypePositionUnsupported, expr.1));
+                    }
+                }
+            }
+            Ok(at(expr, TypeExprKind::Record(items.into_boxed_slice())))
+        }
+        NodeKind::Unary(inner, op) => Ok(at(
+            expr,
+            TypeExprKind::Unary(Box::new(expr_to_type_expr(inner)?), op.clone()),
+        )),
+        NodeKind::Binary(l, r, op) => Ok(at(
+            expr,
+            TypeExprKind::Binary(
+                Box::new(expr_to_type_expr(l)?),
+                Box::new(expr_to_type_expr(r)?),
+                op.clone(),
+            ),
+        )),
+        NodeKind::Expr(inner) => expr_to_type_expr(inner),
+        _ => Err((DukaSemanticError::TypePositionUnsupported, expr.1)),
+    }
+}
+
+pub fn type_desc_to_type_expr(td: &TypeDesc) -> Result<TypeExpr, DukaTypeParseError> {
+    let span = td.span().unwrap_or_default();
+    let node = match td {
+        TypeDesc::Function(..) => return Err((DukaSemanticError::TypePositionUnsupported, span)),
+        TypeDesc::Pure(t) => TypeExprKind::Type(Box::new(t.clone())),
+        TypeDesc::Named(name, _) => TypeExprKind::Ref(name.clone()),
+        TypeDesc::Generic(name, args, _) => TypeExprKind::Call(
+            Box::new(TypeExpr(TypeExprKind::Ref(name.clone()), span)),
+            args.iter()
+                .map(type_desc_to_type_expr)
+                .collect::<Result<Box<[_]>, _>>()?,
+        ),
+        TypeDesc::Array(inner) => TypeExprKind::Array(
+            inner
+                .as_ref()
+                .map(|i| type_desc_to_type_expr(i).map(Box::new))
+                .transpose()?,
+        ),
+        TypeDesc::Table(k, v) => TypeExprKind::Table(
+            k.as_ref()
+                .map(|i| type_desc_to_type_expr(i).map(Box::new))
+                .transpose()?,
+            v.as_ref()
+                .map(|i| type_desc_to_type_expr(i).map(Box::new))
+                .transpose()?,
+        ),
+        TypeDesc::Union(items) => TypeExprKind::Union(
+            items
+                .iter()
+                .map(type_desc_to_type_expr)
+                .collect::<Result<_, _>>()?,
+        ),
+        TypeDesc::TypeTuple(items, rest) => {
+            let mut fixed = vec![];
+            let mut tail = None;
+            for item in items.iter() {
+                let te = type_desc_to_type_expr(item)?;
+                if let TypeExprKind::Splice(inner) = &te.0 {
+                    tail = Some(inner.clone());
+                } else {
+                    fixed.push(te);
+                }
+            }
+            if *rest && tail.is_none() {
+                tail = Some(Box::new(TypeExpr(
+                    TypeExprKind::Type(Box::new(Type::Any)),
+                    span,
+                )));
+            }
+            TypeExprKind::Tuple(fixed.into_boxed_slice(), tail)
+        }
+        TypeDesc::Splice(inner, _) => {
+            TypeExprKind::Splice(Box::new(type_desc_to_type_expr(inner)?))
+        }
+        TypeDesc::TypeTable(fields) => TypeExprKind::Record(
+            fields
+                .iter()
+                .map(|f: &TypeField| Ok((f.key.clone(), type_desc_to_type_expr(&f.ty)?)))
+                .collect::<Result<Box<[_]>, DukaTypeParseError>>()?,
+        ),
+        TypeDesc::Expr(e) => return expr_to_type_expr(e),
+        TypeDesc::NonNil(inner) => TypeExprKind::NonNil(Box::new(type_desc_to_type_expr(inner)?)),
+        TypeDesc::Nilable(inner) => TypeExprKind::Nilable(Box::new(type_desc_to_type_expr(inner)?)),
+
+        TypeDesc::Rec(inner) => TypeExprKind::Rec(Box::new(type_desc_to_type_expr(inner)?)),
+        TypeDesc::SelfType(_) => TypeExprKind::SelfRef,
+
+        td if td.is_kind() => {
+            return Err((DukaSemanticError::TypePositionUnsupported, span));
+        }
+        TypeDesc::TypeOf(..) => return Err((DukaSemanticError::TypePositionUnsupported, span)),
+
+        _ => unreachable!(),
+    };
+    Ok(TypeExpr(node, span))
+}
+
+fn type_path(path: &Path) -> Result<TypePath, DukaTypeParseError> {
+    match path {
+        Path::Base((name, span)) => Ok(TypePath::Base((name.clone().into_boxed_str(), *span))),
+        Path::Chain(base, suffix) => {
+            let base = Box::new(type_path(base)?);
+            let s = match suffix {
+                PathSuffix::NilCheck(_) => TypePathSuffix::NilCheck,
+                PathSuffix::Dot((name, span)) => {
+                    TypePathSuffix::Dot((name.clone().into_boxed_str(), *span))
+                }
+                PathSuffix::Index(e) => TypePathSuffix::Index(Box::new(expr_to_type_expr(e)?)),
+                _ => return Err((DukaSemanticError::TypePositionUnsupported, path.get_span())),
+            };
+            Ok(TypePath::Chain(base, s))
+        }
+        Path::Expr(_) => Err((DukaSemanticError::TypePositionUnsupported, path.get_span())),
+    }
+}
+
+pub fn make_fn_decl(body: &crate::parser::ast::FuncBody) -> Option<Box<FnDecl>> {
+    use crate::parser::ast::{ParamMode, TypeParam};
+    let params = body
+        .1
+        .iter()
+        .map(|TypeParam((name, span), bound, default, mode, literal)| {
+            Some(FnTypeParam {
+                name: (name.clone().into_boxed_str(), *span),
+                bound: bound
+                    .as_ref()
+                    .map(|b| type_desc_to_type_expr(b))
+                    .transpose()
+                    .ok()?,
+                default: default
+                    .as_ref()
+                    .map(|d| type_desc_to_type_expr(d))
+                    .transpose()
+                    .ok()?,
+                pack: *mode == ParamMode::Pack,
+                literal: *literal,
+            })
+        })
+        .collect::<Option<Box<[_]>>>()?;
+    let wheres = where_to_fn_where(&body.3).ok()?;
+    let ensure = body
+        .2
+        .as_ref()
+        .and_then(|r| r.ensure.as_ref())
+        .and_then(|(e, _)| expr_to_type_expr(e).ok());
+    let returns = match body.2.as_ref() {
+        Some(r) => Some(FnReturn {
+            tys: r
+                .tys
+                .iter()
+                .map(type_desc_to_type_expr)
+                .collect::<Result<Box<[_]>, _>>()
+                .ok()?,
+            var_arg: r.var_arg,
+            var_arg_bind: r
+                .var_arg_bind
+                .as_ref()
+                .map(|(n, _)| n.clone().into_boxed_str()),
+            ensure: r
+                .ensure
+                .as_ref()
+                .and_then(|(e, _)| expr_to_type_expr(e).ok()),
+        }),
+        None => None,
+    };
+    Some(Box::new(FnDecl {
+        params,
+        wheres,
+        ensure,
+        returns,
+    }))
+}
+
+pub fn where_to_fn_where(
+    clauses: &[crate::parser::ast::WhereClause],
+) -> Result<Box<[FnWhere]>, DukaTypeParseError> {
+    use crate::parser::ast::WhereClause;
+    clauses
+        .iter()
+        .map(|c| match c {
+            WhereClause::Bound((name, _), ty, _) => Ok(FnWhere::Bound(
+                name.clone().into_boxed_str(),
+                type_desc_to_type_expr(ty)?,
+            )),
+            WhereClause::Bind(names, ty, _) => Ok(FnWhere::Bind(
+                destructuring_to_type(names),
+                type_desc_to_type_expr(ty)?,
+            )),
+            WhereClause::Concept(expr, _) => Ok(FnWhere::Concept(expr_to_type_expr(expr)?)),
+        })
+        .collect()
+}
+
+fn destructuring_to_type(d: &crate::parser::ast::Destructuring) -> TypeDestructuring {
+    use crate::parser::ast::{DestructingTableTerm, Destructuring};
+    match d {
+        Destructuring::Name(n) => TypeDestructuring::Name((n.0.clone().into_boxed_str(), n.1)),
+        Destructuring::Table(terms) => TypeDestructuring::Table(
+            terms
+                .iter()
+                .map(|DestructingTableTerm(k, v)| {
+                    ((k.0.clone().into_boxed_str(), k.1), term_to_type(v))
+                })
+                .collect(),
+        ),
+        Destructuring::Array(terms) => {
+            TypeDestructuring::Array(terms.iter().map(term_to_type).collect())
+        }
+    }
+}
+
+fn term_to_type(t: &crate::parser::ast::DestructingTerm) -> TypeDestructTerm {
+    use crate::parser::ast::DestructingTerm;
+    match t {
+        DestructingTerm::Bind(n) => TypeDestructTerm::Bind((n.0.clone().into_boxed_str(), n.1)),
+        DestructingTerm::Ignored(_) => TypeDestructTerm::Ignored,
+        DestructingTerm::Rest(n, _) => TypeDestructTerm::Rest(
+            n.as_ref()
+                .map(|name| (name.0.clone().into_boxed_str(), name.1)),
+        ),
+        DestructingTerm::Term(d) => TypeDestructTerm::Term(destructuring_to_type(d)),
+    }
+}
 
 /// Walks one expression and remembers the first node that is not part of the
 /// type-level subset. The traversal comes from the derived visitor, so a node

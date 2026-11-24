@@ -129,8 +129,8 @@ local i: int | string = value
 }
 
 #[test]
-fn a_splice_of_a_non_tuple_is_refused() {
-    let err = simple_run(
+fn a_splice_of_a_type_repeats_it_as_the_open_tail() {
+    simple_run(
         r#"
 function b(): ...int
     return 1
@@ -139,8 +139,17 @@ local a = b()
 return a
 "#,
     )
+    .unwrap();
+
+    let err = simple_run(
+        r#"
+function b(): ...int
+    return "s"
+end
+"#,
+    )
     .unwrap_err();
-    assert!(err.to_string().contains("Unknown type"), "{err}");
+    assert!(err.to_string().contains("int"), "{err}");
 }
 
 /// A literal index counts from the tail in a type position, the way the

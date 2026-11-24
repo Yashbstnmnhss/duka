@@ -36,72 +36,100 @@ impl Default for Pipeline {
 
 #[derive(Debug, PartialEq, Eq, Info, Clone, Serialize, Deserialize)]
 pub enum UnOp {
+    #[name("#")]
     Length,
+    #[name("not")]
     Not,
+    #[name("~")]
     BitNot,
+    #[name("-")]
     Minus,
 }
 #[derive(Debug, PartialEq, Eq, Info, Clone, Serialize, Deserialize)]
 pub enum BinOp {
     #[tag(ari)]
+    #[name("+")]
     Add,
     #[tag(ari)]
+    #[name("-")]
     Sub,
     #[tag(ari)]
+    #[name("*")]
     Multiply,
     #[tag(ari)]
+    #[name("/")]
     Divide,
     #[tag(ari)]
+    #[name("//")]
     IDivide,
     #[tag(ari)]
+    #[name("%")]
     Mod,
     #[tag(ari)]
+    #[name("^")]
     Pow,
 
     #[tag(logic)]
     #[tag(short)]
+    #[name("and")]
     And,
     #[tag(logic)]
     #[tag(short)]
+    #[name("or")]
     Or,
     #[tag(logic)]
+    #[name("xor")]
     Xor,
 
     #[tag(compare)]
     #[tag(single)]
+    #[name("==")]
     Equal,
     #[tag(compare)]
     #[tag(single)]
+    #[name("~=")]
     NotEqual,
     #[tag(compare)]
     #[tag(single)]
+    #[name(">")]
     Greater,
     #[tag(compare)]
     #[tag(single)]
+    #[name("<")]
     Less,
     #[tag(compare)]
     #[tag(single)]
+    #[name(">=")]
     GreaterEqual,
     #[tag(compare)]
     #[tag(single)]
+    #[name("<=")]
     LessEqual,
 
     #[tag(bits)]
+    #[name("&")]
     BitAnd,
     #[tag(bits)]
+    #[name("|")]
     BitOr,
     #[tag(bits)]
+    #[name("~")]
     BitXor,
     #[tag(bits)]
+    #[name(">>")]
     ShiftL,
     #[tag(bits)]
+    #[name("<<")]
     ShiftR,
 
     #[tag(concat)]
+    #[name("..")]
     Concat,
     #[tag(sugar)]
+    #[name("|>")]
     Pipeline(Pipeline),
     #[tag(sugar)]
+    #[name("<|")]
     PipelineL,
 }
 
