@@ -1123,7 +1123,7 @@ duka_builtin_type_def! {
         },
 
         #[duka_builtin(doc = "Parse unit text into its normalized exponent table", count = 1)]
-        fn ParseUnit(v: Box<[TypeValue]>) -> TypeResult {
+        fn Unit(v: Box<[TypeValue]>) -> TypeResult {
             let text = string_arg(&v[0])?;
             let units = Units::parse(&text)?;
             plain(unit_value(units))

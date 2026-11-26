@@ -6,11 +6,14 @@ use std::{
 use duka_macros::{Info, SpanMut, Visitor, VisitorMut, binops};
 use serde::{Deserialize, Serialize};
 
-use crate::analyzer::{Visit, VisitMut, Visitor, VisitorMut};
 use crate::lexer::token::{Token, TokenKind};
+use crate::{
+    analyzer::{Visit, VisitMut, Visitor, VisitorMut},
+    lexer::span_mut::SpanMut,
+};
 use duka_shared::{
     constants::{catt, ccallish, cpar},
-    dtype::{FunctionType, Kind, KindShape, NoExt, Type, self_marker},
+    dtype::{CmpOp, FunctionType, Kind, KindShape, NoExt, Type, self_marker},
     effects::EffectSet,
     errors::Span,
     types::{BinOp, LogicDatabase, LogicOp, Pipeline, SourceInfo, Spanned, SysCall, UnOp},
@@ -470,6 +473,69 @@ impl Display for DestructingTerm {
             DestructingTerm::Rest(Some((who, _)), _) => write!(f, "...{who}"),
             DestructingTerm::Rest(None, _) => write!(f, "..."),
             DestructingTerm::Term(de) => write!(f, "{de}"),
+        }
+    }
+}
+
+/// The predicate inside a type-context `where(...)`. Kept as syntax so it can
+/// stand alone as a pattern value before `&` attaches it to a base type.
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
+pub enum PatternDesc {
+    /// `> 5`, `<= 5`, `~= 3`
+    Compare(CmpOp, Box<Expr>, Span),
+    /// `len > 5`, `len <= 3`: string length comparison
+    LenCompare(CmpOp, Box<Expr>, Span),
+    /// `regex("..")`, `len_ge(3)`, `range(1, 5)`
+    Call(Box<str>, Box<[Expr]>, Span),
+    /// `a and b`
+    And(Box<PatternDesc>, Box<PatternDesc>, Span),
+    /// `a or b`
+    Or(Box<PatternDesc>, Box<PatternDesc>, Span),
+    /// `not a`
+    Not(Box<PatternDesc>, Span),
+    /// `1..3` / `1..=3`
+    Range(Box<Expr>, Box<Expr>, bool, Span),
+}
+
+impl SpanMut for PatternDesc {
+    fn span_mut(&mut self, f: &mut dyn FnMut(&mut Span)) {
+        match self {
+            PatternDesc::Compare(_, e, s) | PatternDesc::LenCompare(_, e, s) => {
+                e.span_mut(f);
+                f(s);
+            }
+            PatternDesc::Call(_, args, s) => {
+                args.span_mut(f);
+                f(s);
+            }
+            PatternDesc::And(a, b, s) | PatternDesc::Or(a, b, s) => {
+                a.span_mut(f);
+                b.span_mut(f);
+                f(s);
+            }
+            PatternDesc::Not(a, s) => {
+                a.span_mut(f);
+                f(s);
+            }
+            PatternDesc::Range(a, b, _, s) => {
+                a.span_mut(f);
+                b.span_mut(f);
+                f(s);
+            }
+        }
+    }
+}
+
+impl PatternDesc {
+    pub fn span(&self) -> Span {
+        match self {
+            PatternDesc::Compare(_, _, s)
+            | PatternDesc::LenCompare(_, _, s)
+            | PatternDesc::Call(_, _, s)
+            | PatternDesc::And(_, _, s)
+            | PatternDesc::Or(_, _, s)
+            | PatternDesc::Not(_, s)
+            | PatternDesc::Range(_, _, _, s) => *s,
         }
     }
 }
@@ -1124,6 +1190,7 @@ impl TypeField {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SpanMut, Info)]
 #[shy]
 pub enum TypeDesc {
+    #[tag(pure)]
     Pure(Type),
     Named(Box<str>, Span),
     Generic(Box<str>, Box<[TypeDesc]>, Span),
@@ -1132,46 +1199,29 @@ pub enum TypeDesc {
     Table(Option<Box<TypeDesc>>, Option<Box<TypeDesc>>),
     Union(Box<[TypeDesc]>),
     TypeTuple(Box<[TypeDesc]>, bool),
-    /// `...Ts` in a type context list: the pack `Ts` collects expands written
-    /// style back into the list where it appeared. What follows the dots is a
-    /// type, so `...int` is the type every tail value has.
     Splice(Box<TypeDesc>, Span),
-    /// A record. The key keeps its span so that declaring the record can turn
-    /// each field into a symbol of the alias rather than leaving a language
-    /// server to guess where a field was written.
     TypeTable(Box<[TypeField]>),
-    /// A function signature, `fn(A, B) -> C`, with its members still as
-    /// written. This is the one shape a function type takes here: the final
-    /// form, `Type::Function`, is what the evaluator turns it into, and a
-    /// `Pure` never holds a function -- the parser used to fold the members
-    /// that needed no evaluation into one, which made the same annotation
-    /// appear as two different shapes depending on its members.
     Function(Option<FunctionSig>),
+
     #[tag(typefn)]
     FnLit(Box<[TypeFnParam]>, Box<FuncBody>),
-    /// A general type-level expression. A type position is not a closed
-    /// grammar: it is the language the type functions are written in, so an
-    /// annotation may compute, branch and call rather than only name a type.
-    /// The shapes above stay the written form of a plain type, and this is the
-    /// single place the rest lands. It is evaluated by `EvalCtx`, the same
-    /// evaluator that runs a `type function` body.
     Expr(Box<Expr>),
+
     NonNil(Box<TypeDesc>),
     Nilable(Box<TypeDesc>),
     Rec(Box<TypeDesc>),
-    /// `Self` inside an object or table type: the type that encloses it.
-    ///
-    /// It is resolved against the innermost enclosing object/table, never by a
-    /// name lookup, which is what lets a function in a table refer to the table
-    /// without the alias naming itself.
     SelfType(Span),
+    /// A standalone pattern value, written `where(<predicate>)`. It is a
+    /// type-context userdata: on its own it constrains nothing until `&`
+    /// attaches it to a base type.
+    Pattern(Box<PatternDesc>, Span),
 
     #[tag(kind)]
-    AnyType(Span),
+    AnyTypeKind(Span),
     #[tag(kind)]
-    ShapeType(KindShape, Box<[TypeDesc]>, Span),
+    ShapeTypeKind(KindShape, Box<[TypeDesc]>, Span),
     #[tag(kind)]
-    ConstLit(Option<Box<TypeDesc>>, Span),
+    ConstLitKind(Option<Box<TypeDesc>>, Span),
 }
 
 impl Default for TypeDesc {
@@ -1187,10 +1237,11 @@ impl TypeDesc {
             | TypeDesc::Generic(_, _, span)
             | TypeDesc::TypeOf(_, span)
             | TypeDesc::Splice(_, span)
-            | TypeDesc::AnyType(span)
-            | TypeDesc::ShapeType(.., span)
-            | TypeDesc::ConstLit(.., span)
-            | TypeDesc::SelfType(span) => Some(*span),
+            | TypeDesc::AnyTypeKind(span)
+            | TypeDesc::ShapeTypeKind(.., span)
+            | TypeDesc::ConstLitKind(.., span)
+            | TypeDesc::SelfType(span)
+            | TypeDesc::Pattern(_, span) => Some(*span),
             TypeDesc::NonNil(inner) | TypeDesc::Nilable(inner) | TypeDesc::Rec(inner) => {
                 inner.span()
             }
@@ -1208,13 +1259,13 @@ impl TypeDesc {
 
     pub fn kind_of(&self) -> Option<Kind<NoExt>> {
         match self {
-            Self::AnyType(_) => Some(Kind::AnyType),
-            Self::ConstLit(Some(cl), _) => match &**cl {
+            Self::AnyTypeKind(_) => Some(Kind::AnyType),
+            Self::ConstLitKind(Some(cl), _) => match &**cl {
                 Self::Pure(ty) => Some(Kind::LiteralType(ty.clone())),
                 _ => None,
             },
             Self::FnLit(..) => Some(Kind::TypeFn(None)),
-            Self::ShapeType(ks, inner, _) => Some(Kind::Shape(
+            Self::ShapeTypeKind(ks, inner, _) => Some(Kind::Shape(
                 *ks,
                 inner
                     .iter()
@@ -1305,9 +1356,6 @@ impl Display for FunctionSig {
 }
 
 impl TypeDesc {
-    pub fn is_pure(&self) -> bool {
-        matches!(self, TypeDesc::Pure(_))
-    }
     pub fn expect_pure(self) -> Option<Type> {
         match self {
             TypeDesc::Pure(t) => Some(t),
@@ -1324,7 +1372,18 @@ impl TypeDesc {
     pub fn intersect(self, rhs: TypeDesc) -> TypeDesc {
         match (self, rhs) {
             (TypeDesc::Pure(a), TypeDesc::Pure(b)) => TypeDesc::Pure(a & b),
-            _ => TypeDesc::Pure(Type::Never),
+            // Anything with a name or a pattern on either side is kept as a
+            // binary expression: the evaluator resolves the names and attaches
+            // the pattern userdata to the base type it constrains.
+            (a, b) => {
+                let span = a.span().unwrap_or_default() + b.span().unwrap_or_default();
+                let left = Node(NodeKind::TypeLit(a), span);
+                let right = Node(NodeKind::TypeLit(b), span);
+                TypeDesc::Expr(Box::new(Node(
+                    NodeKind::Binary(Box::new(left), Box::new(right), BinOp::BitAnd),
+                    span,
+                )))
+            }
         }
     }
     pub fn nilable(self) -> TypeDesc {
@@ -1443,9 +1502,10 @@ impl TypeDesc {
             | TypeDesc::TypeOf(..)
             | TypeDesc::Expr(_)
             | TypeDesc::FnLit(..)
-            | TypeDesc::AnyType(_)
-            | TypeDesc::ShapeType(..)
-            | TypeDesc::ConstLit(..)
+            | TypeDesc::AnyTypeKind(_)
+            | TypeDesc::ShapeTypeKind(..)
+            | TypeDesc::ConstLitKind(..)
+            | TypeDesc::Pattern(..)
             | TypeDesc::Splice(..) => Type::Any,
         }
     }
@@ -1475,13 +1535,14 @@ impl TypeDesc {
                 .chain(ft.returns.iter())
                 .any(TypeDesc::contains_self_type),
             TypeDesc::Generic(_, args, _) => args.iter().any(TypeDesc::contains_self_type),
-            TypeDesc::ShapeType(_, args, _) => args.iter().any(TypeDesc::contains_self_type),
-            TypeDesc::ConstLit(inner, _) => {
+            TypeDesc::ShapeTypeKind(_, args, _) => args.iter().any(TypeDesc::contains_self_type),
+            TypeDesc::ConstLitKind(inner, _) => {
                 inner.as_deref().is_some_and(TypeDesc::contains_self_type)
             }
             TypeDesc::NonNil(inner) | TypeDesc::Nilable(inner) => inner.contains_self_type(),
             TypeDesc::FnLit(..) | TypeDesc::TypeOf(..) | TypeDesc::Expr(_) => false,
-            TypeDesc::AnyType(_) => false,
+            TypeDesc::Pattern(_, _) => false,
+            TypeDesc::AnyTypeKind(_) => false,
         }
     }
 
@@ -1568,11 +1629,11 @@ impl Display for TypeDesc {
                 None => write!(f, "function"),
             },
             TypeDesc::FnLit(..) => write!(f, "type fn"),
-            TypeDesc::AnyType(_) => write!(f, "type"),
-            TypeDesc::ShapeType(shape, args, _) if args.is_empty() => {
+            TypeDesc::AnyTypeKind(_) => write!(f, "type"),
+            TypeDesc::ShapeTypeKind(shape, args, _) if args.is_empty() => {
                 write!(f, "type {}", shape.name())
             }
-            TypeDesc::ShapeType(shape, args, _) => write!(
+            TypeDesc::ShapeTypeKind(shape, args, _) => write!(
                 f,
                 "type {}<{}>",
                 shape.name(),
@@ -1581,12 +1642,13 @@ impl Display for TypeDesc {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            TypeDesc::ConstLit(None, _) => write!(f, "const"),
-            TypeDesc::ConstLit(Some(inner), _) => write!(f, "const {inner}"),
+            TypeDesc::ConstLitKind(None, _) => write!(f, "const"),
+            TypeDesc::ConstLitKind(Some(inner), _) => write!(f, "const {inner}"),
             TypeDesc::NonNil(inner) => write!(f, "{inner}!"),
             TypeDesc::Nilable(inner) => write!(f, "{inner}?"),
             TypeDesc::Rec(inner) => write!(f, "rec {inner}"),
             TypeDesc::SelfType(_) => write!(f, "Self"),
+            TypeDesc::Pattern(p, _) => write!(f, "where({p:?})"),
         }
     }
 }
@@ -1638,8 +1700,8 @@ impl Visit for TypeDesc {
                 }
                 body.visit(visitor);
             }
-            TypeDesc::ShapeType(_, args, _) => args.visit(visitor),
-            TypeDesc::ConstLit(Some(inner), _) => inner.visit(visitor),
+            TypeDesc::ShapeTypeKind(_, args, _) => args.visit(visitor),
+            TypeDesc::ConstLitKind(Some(inner), _) => inner.visit(visitor),
             TypeDesc::Expr(expr) => expr.visit(visitor),
             TypeDesc::NonNil(inner) | TypeDesc::Nilable(inner) | TypeDesc::Rec(inner) => {
                 inner.visit(visitor)
@@ -1649,8 +1711,9 @@ impl Visit for TypeDesc {
             TypeDesc::Pure(_)
             | TypeDesc::Array(None)
             | TypeDesc::SelfType(_)
-            | TypeDesc::AnyType(_)
-            | TypeDesc::ConstLit(None, _) => {}
+            | TypeDesc::Pattern(..)
+            | TypeDesc::AnyTypeKind(_)
+            | TypeDesc::ConstLitKind(None, _) => {}
         }
     }
 }
@@ -1690,8 +1753,8 @@ impl VisitMut for TypeDesc {
                 }
                 body.visit_mut(visitor);
             }
-            TypeDesc::ShapeType(_, args, _) => args.visit_mut(visitor),
-            TypeDesc::ConstLit(Some(inner), _) => inner.visit_mut(visitor),
+            TypeDesc::ShapeTypeKind(_, args, _) => args.visit_mut(visitor),
+            TypeDesc::ConstLitKind(Some(inner), _) => inner.visit_mut(visitor),
             TypeDesc::Expr(expr) => expr.visit_mut(visitor),
             TypeDesc::NonNil(inner) | TypeDesc::Nilable(inner) | TypeDesc::Rec(inner) => {
                 inner.visit_mut(visitor)
@@ -1699,8 +1762,9 @@ impl VisitMut for TypeDesc {
             TypeDesc::Pure(_)
             | TypeDesc::Array(None)
             | TypeDesc::SelfType(_)
-            | TypeDesc::AnyType(_)
-            | TypeDesc::ConstLit(None, _) => {}
+            | TypeDesc::Pattern(..)
+            | TypeDesc::AnyTypeKind(_)
+            | TypeDesc::ConstLitKind(None, _) => {}
         }
     }
 }

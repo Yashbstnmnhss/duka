@@ -200,7 +200,3 @@ end
 export type function IsSubOf(A, B) = IsSubType(A, B)
 
 export type Unsigned = Patterns.GePat(int, 0)
-
-export type function Unit(text)
-    return ParseUnit(text)
-end

@@ -11,8 +11,8 @@ use duka_shared::{
     config::StrictConfig,
     constants::csugar,
     dtype::{
-        Brand, Constraint, FunctionType, Label, ObjectId, Pattern, Pred, Subject, Type, TypeVar,
-        self_marker, substitute_self, to_vars,
+        Brand, CmpOp, Constraint, FunctionType, Label, NumPred, ObjectId, Pattern, Pred, Subject,
+        Type, TypeVar, self_marker, substitute_self, to_vars,
     },
     effects::{EFFECT_ATOMS, Effect, EffectSet},
     errors::{DukaErrorKind, DukaErrorLevel, DukaSemanticError, DukaSpannedError, Span},
@@ -731,6 +731,9 @@ struct TypeCheckerCtx<'a> {
     tables: CtxTables,
     out: CtxOut,
     mode: CtxMode,
+    /// When a concept is re-evaluated at a call site, failures inside its
+    /// expression point back at the call that bound the offending arguments.
+    report_span: Option<Span>,
 }
 
 /// Finds the type names hiding in a type-level expression, so they get the same
@@ -923,6 +926,7 @@ impl<'a> TypeCheckerCtx<'a> {
             tables: CtxTables::default(),
             out: CtxOut::default(),
             mode: CtxMode::default(),
+            report_span: None,
         }
     }
 
@@ -1466,6 +1470,7 @@ impl<'a> TypeCheckerCtx<'a> {
                         module: self.env.module.clone(),
                     };
                     let self_ty = self.current_self().map(tv);
+                    let report_span = self.report_span;
                     let mut hook = |t: &TypeDesc| match t {
                         TypeDesc::TypeOf(expr, _) => Some(tv!(self.infer_expr(expr))),
                         TypeDesc::Named(name, _) => self.lookup_type(name).map(tv),
@@ -1474,6 +1479,9 @@ impl<'a> TypeCheckerCtx<'a> {
                     let mut ev = EvalCtx::new(init)
                         .with_hook(Some(&mut hook))
                         .with_self_ty(self_ty);
+                    if let Some(span) = report_span {
+                        ev = ev.with_report_span(span);
+                    }
                     let value = ev.eval_type(other);
                     let provided = std::mem::take(&mut ev.provided);
                     ev.contributed.borrow_mut().extend(provided);
@@ -1548,7 +1556,7 @@ impl<'a> TypeCheckerCtx<'a> {
             // `Self` is resolved against the enclosing object or table, which
             // is not a name this pass could look up. The evaluator says so when
             // there is no enclosing type.
-            TypeDesc::SelfType(_) => {}
+            TypeDesc::SelfType(_) | TypeDesc::Pattern(_, _) => {}
             TypeDesc::Named(name, span) => {
                 self.check_type_name(name, *span, bound);
             }
@@ -1596,13 +1604,13 @@ impl<'a> TypeCheckerCtx<'a> {
                 }
             }
             TypeDesc::Function(None) => {}
-            TypeDesc::AnyType(_) | TypeDesc::ConstLit(None, _) => {}
-            TypeDesc::ShapeType(_, args, _) => {
+            TypeDesc::AnyTypeKind(_) | TypeDesc::ConstLitKind(None, _) => {}
+            TypeDesc::ShapeTypeKind(_, args, _) => {
                 for arg in args.iter() {
                     self.check_type_names_with(arg, bound);
                 }
             }
-            TypeDesc::ConstLit(Some(inner), _) => self.check_type_names_with(inner, bound),
+            TypeDesc::ConstLitKind(Some(inner), _) => self.check_type_names_with(inner, bound),
             TypeDesc::FnLit(params, body) => {
                 let outer = bound.len();
                 for param in params.iter() {
@@ -2230,9 +2238,11 @@ impl TypeCheckerCtx<'_> {
 /// parameter into `Any` instead of failing to compile
 pub fn normalize_generic_names(tv: &TypeDesc, names: &[&str]) -> TypeDesc {
     match tv {
-        TypeDesc::Pure(_) | TypeDesc::TypeOf(..) | TypeDesc::Splice(..) | TypeDesc::SelfType(_) => {
-            tv.clone()
-        }
+        TypeDesc::Pure(_)
+        | TypeDesc::TypeOf(..)
+        | TypeDesc::Splice(..)
+        | TypeDesc::SelfType(_)
+        | TypeDesc::Pattern(..) => tv.clone(),
         // a name in a type-level expression is a parameter too, and leaving it
         // alone would resolve it to `any` at every use
         TypeDesc::Expr(expr) => {
@@ -2303,15 +2313,15 @@ pub fn normalize_generic_names(tv: &TypeDesc, names: &[&str]) -> TypeDesc {
                 effects: ft.effects,
             }
         })),
-        TypeDesc::AnyType(_) => tv.clone(),
-        TypeDesc::ShapeType(shape, args, span) => TypeDesc::ShapeType(
+        TypeDesc::AnyTypeKind(_) => tv.clone(),
+        TypeDesc::ShapeTypeKind(shape, args, span) => TypeDesc::ShapeTypeKind(
             *shape,
             args.iter()
                 .map(|t| normalize_generic_names(t, names))
                 .collect(),
             *span,
         ),
-        TypeDesc::ConstLit(bound, span) => TypeDesc::ConstLit(
+        TypeDesc::ConstLitKind(bound, span) => TypeDesc::ConstLitKind(
             bound
                 .as_deref()
                 .map(|b| Box::new(normalize_generic_names(b, names))),
@@ -5102,8 +5112,11 @@ impl TypeCheckerCtx<'_> {
                             .expect("a scope was just pushed")
                             .insert(name.clone(), ty.clone());
                     }
+                    let saved_report_span = self.report_span;
+                    self.report_span = Some(call_span);
                     let (ty, guarantees) =
                         self.resolve_type_and_constraints(&TypeDesc::Expr(cond.clone()));
+                    self.report_span = saved_report_span;
                     self.scopes.types.pop();
                     if mentions_param(&ty) {
                         continue;
@@ -5540,6 +5553,17 @@ impl TypeCheckerCtx<'_> {
                         .filter(|f| self.accepts(&declared, f))
                         .unwrap_or(declared);
                     let narrowed = narrow_by_typeof(&current, kind.as_ref(), is_equal);
+                    if narrowed != Type::Never && narrowed != current {
+                        facts.push(Constraint::Is(Subject::Local(name), narrowed));
+                    }
+                }
+                Truth::Compare(name, cmp, value) => {
+                    let declared = self.declared_type(&name).unwrap_or(Type::Any);
+                    let current = self
+                        .fact(&name)
+                        .filter(|f| self.accepts(&declared, f))
+                        .unwrap_or(declared);
+                    let narrowed = narrow_by_cmp(&current, cmp, &value);
                     if narrowed != Type::Never && narrowed != current {
                         facts.push(Constraint::Is(Subject::Local(name), narrowed));
                     }
@@ -6949,6 +6973,8 @@ enum Truth {
     /// `typeof(x) == "string"`: the name, the kind it is compared with, and
     /// whether equality is claimed.
     Typeof(Box<str>, Box<str>, bool),
+    /// `x > 2` / `x <= 5`: the name, the operator, and the literal.
+    Compare(Box<str>, CmpOp, ConstValue),
 }
 
 /// The items an expression's truth stands on, and whether that truth settles
@@ -6999,6 +7025,33 @@ fn truth_items(expr: &Expr, holds: bool, out: &mut Vec<Truth>) {
                     out.push(Truth::Const(root.clone(), ConstValue::Nil, false));
                 }
                 out.push(Truth::Element(root, steps, value.clone(), is_equal));
+            }
+        }
+        NodeKind::Binary(a, b, op @ (BinOp::Greater | BinOp::GreaterEqual | BinOp::Less | BinOp::LessEqual)) => {
+            // `x > n` holds as itself; when the condition fails the opposite
+            // comparison holds. A literal written on the left flips the operator.
+            let mut cmp = match op {
+                BinOp::Greater => CmpOp::Gt,
+                BinOp::GreaterEqual => CmpOp::Ge,
+                BinOp::Less => CmpOp::Lt,
+                _ => CmpOp::Le,
+            };
+            if !holds {
+                cmp = cmp.not();
+            }
+            let (path, value) = match (&a.0, &b.0) {
+                (NodeKind::Access(p), NodeKind::Literal(v)) => (p, v),
+                (NodeKind::Literal(v), NodeKind::Access(p)) => {
+                    cmp = cmp.flip();
+                    (p, v)
+                }
+                _ => return,
+            };
+            let Some((root, steps, _)) = member_steps(path) else {
+                return;
+            };
+            if steps.is_empty() {
+                out.push(Truth::Compare(root, cmp, value.clone()));
             }
         }
         _ => {}
@@ -7359,6 +7412,7 @@ fn cannot_mask_equality(t: &Type) -> bool {
         // recursive alias answers as whatever it wraps
         Type::Function(..) | Type::Coroutine => true,
         Type::Rec(inner) => cannot_mask_equality(inner),
+        Type::Pattern(p) => cannot_mask_equality(&p.base),
         Type::Union(us) => us.iter().all(cannot_mask_equality),
         _ => false,
     }
@@ -7385,6 +7439,13 @@ fn without_into(declared: &Type, removed: &Type, kept: &mut Vec<Type>) {
             for member in us {
                 without_into(member, removed, kept);
             }
+        }
+        Type::Pattern(p) => {
+            let narrowed = match removed {
+                &Type::Literal(ref value) => p.excluding(value).map(|p| Type::Pattern(Box::new(p))),
+                _ => None,
+            };
+            kept.push(narrowed.unwrap_or_else(|| declared.clone()));
         }
         Type::Bool => {
             let only = match removed {
@@ -7514,6 +7575,80 @@ fn element_can_equal(elem: &Type, value: &ConstValue) -> bool {
         Type::Bool => matches!(value, ConstValue::Bool(_)),
         Type::Nil => matches!(value, ConstValue::Nil),
         _ => true,
+    }
+}
+
+/// Whether a literal definitely satisfies a comparison against `value`.
+/// Returns `None` when the two are not comparable (then the type cannot be
+/// ruled out by this comparison).
+fn literal_cmp_satisfies(lit: &ConstValue, op: CmpOp, value: &ConstValue) -> Option<bool> {
+    use std::cmp::Ordering;
+    let ord = match (lit, value) {
+        (ConstValue::Int(a), ConstValue::Int(b)) => a.cmp(b),
+        (ConstValue::Int(a), ConstValue::Float(b)) => (*a as f64).partial_cmp(b)?,
+        (ConstValue::Float(a), ConstValue::Int(b)) => a.partial_cmp(&(*b as f64))?,
+        (ConstValue::Float(a), ConstValue::Float(b)) => a.partial_cmp(b)?,
+        (ConstValue::String(a), ConstValue::String(b)) => a.cmp(b),
+        _ => return None,
+    };
+    Some(match op {
+        CmpOp::Gt => ord == Ordering::Greater,
+        CmpOp::Ge => ord != Ordering::Less,
+        CmpOp::Lt => ord == Ordering::Less,
+        CmpOp::Le => ord != Ordering::Greater,
+        CmpOp::Eq => ord == Ordering::Equal,
+        CmpOp::Ne => ord != Ordering::Equal,
+    })
+}
+
+/// Narrows a type by a comparison `x op value`. Unions drop literal members
+/// that cannot satisfy it; patterns intersect their predicate with the claim;
+/// a bare scalar type is left as it is.
+fn narrow_by_cmp(t: &Type, op: CmpOp, value: &ConstValue) -> Type {
+    match t {
+        Type::Union(us) => {
+            let kept: Vec<Type> = us
+                .iter()
+                .filter(|m| match m {
+                    Type::Literal(lit) => literal_cmp_satisfies(lit, op, value).unwrap_or(true),
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+            Type::from_union_kept(kept)
+        }
+        Type::Pattern(p) => {
+            let claim = match value {
+                ConstValue::Int(i) => Pred::Int(NumPred::cmp(op, *i)),
+                ConstValue::Float(f) => Pred::Num(NumPred::cmp(op, (*f).into())),
+                _ => return t.clone(),
+            };
+            let pred = match &p.pred {
+                Pred::Int(existing) => match claim {
+                    Pred::Int(c) => Pred::Int(existing.clone().and(c)),
+                    _ => return t.clone(),
+                },
+                Pred::Num(existing) => match claim {
+                    Pred::Num(c) => Pred::Num(existing.clone().and(c)),
+                    Pred::Int(c) => Pred::Num(existing.clone().and(c.map(|i| (i as f64).into()))),
+                    _ => return t.clone(),
+                },
+                _ => return t.clone(),
+            };
+            Type::Pattern(Box::new(Pattern { base: p.base.clone(), pred }))
+        }
+        Type::Brand(b) => match narrow_by_cmp(&b.base, op, value) {
+            Type::Never => Type::Never,
+            base => Type::Brand(Box::new(Brand { base, label: b.label.clone() })),
+        },
+        Type::Literal(lit) => {
+            if literal_cmp_satisfies(lit, op, value).unwrap_or(true) {
+                t.clone()
+            } else {
+                Type::Never
+            }
+        }
+        _ => t.clone(),
     }
 }
 

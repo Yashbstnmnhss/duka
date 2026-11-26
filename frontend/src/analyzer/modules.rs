@@ -716,7 +716,7 @@ fn walk_type_value(tv: &TypeDesc, out: &mut Vec<(String, Span)>) {
         // with operators was already reached. Same walk, one shape.
         TypeDesc::TypeOf(expr, _) => walk_expr(expr, out),
         TypeDesc::Splice(inner, _) => walk_type_value(inner, out),
-        TypeDesc::SelfType(_) => {}
+        TypeDesc::SelfType(_) | TypeDesc::Pattern(_, _) => {}
         // a `require` can be written inside a type-level expression too
         TypeDesc::Expr(expr) => walk_expr(expr, out),
         TypeDesc::Generic(_, args, _) => {
@@ -768,13 +768,13 @@ fn walk_type_value(tv: &TypeDesc, out: &mut Vec<(String, Span)>) {
         | TypeDesc::Nilable(_)
         | TypeDesc::Named(..)
         | TypeDesc::Rec(_) => {}
-        TypeDesc::AnyType(_) => {}
-        TypeDesc::ShapeType(_, args, _) => {
+        TypeDesc::AnyTypeKind(_) => {}
+        TypeDesc::ShapeTypeKind(_, args, _) => {
             for a in args.iter() {
                 walk_type_value(a, out);
             }
         }
-        TypeDesc::ConstLit(inner, _) => {
+        TypeDesc::ConstLitKind(inner, _) => {
             if let Some(inner) = inner {
                 walk_type_value(inner, out);
             }

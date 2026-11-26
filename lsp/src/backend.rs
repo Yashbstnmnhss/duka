@@ -208,6 +208,7 @@ impl Backend {
         }
         let pending = lock(&self.workspace).pending_disk(path)?;
         let text = Arc::clone(&pending.text);
+        let revision = pending.revision;
         let analysis = match tokio::task::spawn_blocking(move || pending.run()).await {
             Ok(analysis) => analysis,
             Err(err) => {
@@ -221,7 +222,7 @@ impl Backend {
                 return None;
             }
         };
-        lock(&self.workspace).commit_disk(path.to_path_buf(), text, analysis);
+        lock(&self.workspace).commit_disk(path.to_path_buf(), text, analysis, revision);
         lock(&self.workspace).disk_snapshot(path)
     }
 
@@ -862,6 +863,11 @@ impl LanguageServer for Backend {
             .contained(async {
                 let doc = params.text_document;
                 lock(&self.workspace).open(doc.uri.clone(), doc.text, doc.version);
+                // The buffer can differ from the copy on disk that dependents
+                // were analysed against, so they have to be re-read too.
+                if let Ok(path) = doc.uri.to_file_path() {
+                    lock(&self.workspace).invalidate_dependents(&path);
+                }
                 self.schedule_publish(&doc.uri);
             })
             .await;
@@ -882,8 +888,11 @@ impl LanguageServer for Backend {
                     if let Ok(path) = uri.to_file_path() {
                         lock(&self.workspace).invalidate_dependents(&path);
                     }
-                    self.schedule_publish(&uri);
                 }
+                // Even a replay that was dropped gets a publish: the diagnostics
+                // on screen are recomputed from the text as the server knows it,
+                // so a stale one cannot linger until the file is closed.
+                self.schedule_publish(&uri);
             })
             .await;
     }
@@ -903,6 +912,11 @@ impl LanguageServer for Backend {
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
         self.contained(async {
+            // A formatter can rewrite the file on save, so the disk copy and
+            // every dependent analysis have to be considered stale.
+            if let Ok(path) = params.text_document.uri.to_file_path() {
+                lock(&self.workspace).invalidate_dependents(&path);
+            }
             self.schedule_publish(&params.text_document.uri);
         })
         .await;
@@ -3378,7 +3392,11 @@ fn is_ident_char(c: char) -> bool {
 /// Groups the errors of a document by the file they belong to, so an error
 /// inside a required module is reported on that module. The locks are released
 /// before awaiting, the guards must not cross an await point.
-fn diagnostics_of(snapshot: &Snapshot, uri: &Url) -> HashMap<Url, Vec<Diagnostic>> {
+fn diagnostics_of(
+    snapshot: &Snapshot,
+    uri: &Url,
+    workspace: &Workspace,
+) -> HashMap<Url, Vec<Diagnostic>> {
     let mut groups: HashMap<Url, Vec<Diagnostic>> = HashMap::new();
     // A generated declaration file is not the reader's code. They opened it
     // because they jumped to a builtin, and an error in it is either a bug in
@@ -3393,7 +3411,17 @@ fn diagnostics_of(snapshot: &Snapshot, uri: &Url) -> HashMap<Url, Vec<Diagnostic
     for err in &snapshot.analysis.errors {
         let text = convert::error_text(err);
         let span = err.span();
+        // A required module's uri is built with Url::from_file_path, whose
+        // spelling can differ from the one the client registered (notably
+        // drive-letter casing on Windows). Normalize to the registered uri so
+        // both the publish target and the related locations land on the open
+        // document the reader actually has.
         let target = convert::error_uri(err, uri);
+        let target = target
+            .to_file_path()
+            .ok()
+            .and_then(|path| workspace.open_uri_for_path(&path))
+            .unwrap_or(target);
         let key = (
             target.to_string(),
             span.start.line,
@@ -3406,9 +3434,9 @@ fn diagnostics_of(snapshot: &Snapshot, uri: &Url) -> HashMap<Url, Vec<Diagnostic
             continue;
         }
         groups
-            .entry(target)
+            .entry(target.clone())
             .or_default()
-            .push(convert::to_diagnostic(&text, uri, err));
+            .push(convert::to_diagnostic(&text, &target, err));
     }
     groups
 }
@@ -3510,13 +3538,30 @@ async fn publish_round(
     published: &Mutex<HashSet<Url>>,
     order: &[Url],
 ) {
+    let publications = plan_publications(client, workspace, published, order).await;
+    for (uri, diagnostics) in publications {
+        let _ = client.publish_diagnostics(uri, diagnostics, None).await;
+    }
+}
+
+/// Computes exactly what the next publish round would send, without sending.
+async fn plan_publications(
+    client: &Client,
+    workspace: &SharedWorkspace,
+    published: &Mutex<HashSet<Url>>,
+    order: &[Url],
+) -> Vec<(Url, Vec<Diagnostic>)> {
     let mut groups: HashMap<Url, Vec<Diagnostic>> = HashMap::new();
     let mut seen: HashSet<(String, u32, u32, u32, u32, String)> = HashSet::new();
     for uri in order {
         let Some(snapshot) = snapshot_of(client, workspace, uri).await else {
             continue;
         };
-        for (target, diagnostics) in diagnostics_of(&snapshot, uri) {
+        let doc_groups = {
+            let ws = lock(workspace);
+            diagnostics_of(&snapshot, uri, &ws)
+        };
+        for (target, diagnostics) in doc_groups {
             let fresh: Vec<_> = diagnostics
                 .into_iter()
                 .filter(|diagnostic| seen.insert(diagnostic_key(&target, diagnostic)))
@@ -3525,27 +3570,35 @@ async fn publish_round(
         }
     }
     let previously = published.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    // a file that no longer has errors still needs an empty list, otherwise
-    // the client keeps showing the previous run
-    for stale in previously.iter() {
-        if !groups.contains_key(stale) {
-            let _ = client
-                .publish_diagnostics(stale.clone(), vec![], None)
-                .await;
-        }
+    let mut out: Vec<(Url, Vec<Diagnostic>)> = vec![];
+    // Publish every file this round touched, including an empty list when it
+    // has no errors. The old code only cleared files that disappeared from
+    // `groups`, so a stale snapshot that kept a file in the group left its old
+    // diagnostics on screen -- the reader had to close and reopen to clear them.
+    for uri in order {
+        let diagnostics = groups.remove(uri).unwrap_or_default();
+        out.push((uri.clone(), diagnostics));
     }
-    for (target, diagnostics) in &groups {
-        let mut diagnostics = diagnostics.clone();
+    // Diagnostics that belong to a required module still go to that module's
+    // own file, which may not be in `order`.
+    for (target, mut diagnostics) in groups {
         if diagnostics.len() > MAX_PUBLISHED {
             let total = diagnostics.len();
             diagnostics.truncate(MAX_PUBLISHED);
             diagnostics.push(convert::truncated(MAX_PUBLISHED, total));
         }
-        let _ = client
-            .publish_diagnostics(target.clone(), diagnostics, None)
-            .await;
+        out.push((target, diagnostics));
     }
-    *published.lock().unwrap_or_else(|e| e.into_inner()) = groups.into_keys().collect();
+    // A file that was published before but is no longer open gets cleared.
+    for stale in previously.iter() {
+        if !order.contains(stale) {
+            out.push((stale.clone(), vec![]));
+        }
+    }
+    let mut next: HashSet<Url> = order.iter().cloned().collect();
+    next.extend(out.iter().map(|(u, _)| u.clone()));
+    *published.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    out
 }
 
 /// The one task that publishes diagnostics. It waits for a kick, waits out the
@@ -4097,6 +4150,7 @@ fn type_fn_signature(
     }
     fn has_splice(ty: &TypeDesc) -> bool {
         match ty {
+            TypeDesc::Pattern(_, _) => false,
             TypeDesc::Splice(..) => true,
             TypeDesc::Generic(_, args, _) => args.iter().any(has_splice),
             TypeDesc::Array(Some(inner)) => has_splice(inner),
@@ -4119,12 +4173,12 @@ fn type_fn_signature(
             | TypeDesc::Expr(_)
             | TypeDesc::SelfType(_)
             | TypeDesc::Array(None)
-            | TypeDesc::AnyType(_) => false,
+            | TypeDesc::AnyTypeKind(_) => false,
             TypeDesc::FnLit(fparams, _) => fparams
                 .iter()
                 .any(|p| matches!(p, TypeFnParam::Typed(_, t, _) if has_splice(t))),
-            TypeDesc::ShapeType(_, args, _) => args.iter().any(has_splice),
-            TypeDesc::ConstLit(bound, _) => bound.as_deref().is_some_and(has_splice),
+            TypeDesc::ShapeTypeKind(_, args, _) => args.iter().any(has_splice),
+            TypeDesc::ConstLitKind(bound, _) => bound.as_deref().is_some_and(has_splice),
         }
     }
     fn params(list: &[TypeFnParam], names: &[Box<str>]) -> String {

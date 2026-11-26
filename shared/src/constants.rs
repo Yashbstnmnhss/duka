@@ -85,6 +85,27 @@ pub mod cpar {
         // SUPER = "super"
     );
 
+    const_str!(PAT_LEN_ID = "len");
+    const_str!(
+        [TYPE_PATS; 16]
+        PAT_REGEX = "regex",
+        PAT_HAS = "has",
+        PAT_STARTS = "starts",
+        PAT_ENDS = "ends",
+        PAT_LEN_LE = "len_le",
+        PAT_LEN_GE = "len_ge",
+        PAT_LEN_GT = "len_gt",
+        PAT_LEN_LT = "len_lt",
+        PAT_LEN_EQ = "len_eq",
+        PAT_GT = "gt",
+        PAT_GE = "ge",
+        PAT_LT = "lt",
+        PAT_LE = "le",
+        PAT_EQ = "eq",
+        PAT_NE = "ne",
+        PAT_RANGE = "range"
+    );
+
     // What a value's metatable is
     const_str!(SET_METATABLE = "set_metatable");
     const_str!(GET_METATABLE = "get_metatable");

@@ -5,7 +5,7 @@
 //! would freeze the placeholders the signature was written with and lose what
 //! `const` captured.
 
-use duka_lib::harness::simple_run;
+use duka_lib::harness::{DukaError, simple_run};
 
 /// A return annotation that calls a type function sees the solved variables,
 /// so `const T` makes the literal part of the question.
@@ -150,6 +150,36 @@ end
     )
     .unwrap_err();
     assert!(err.to_string().contains("int"), "{err}");
+}
+
+/// When a where-concept cannot be evaluated because of a value the caller
+/// supplied, the error points at the call and carries the expression as related.
+#[test]
+fn a_concept_failure_points_at_the_call_that_caused_it() {
+    let err = simple_run(
+        r#"
+function test_func<T>(a: int, b: int, c: T): C
+    where Integral(#T), type C = T
+    return nil |> as.<T>
+end
+
+local test_curry = curry(test_func, 1)
+
+test_curry(1, 123)
+"#,
+    )
+    .unwrap_err();
+    let DukaError::Analysis(diags) = err else {
+        panic!("expected an analysis error: {err:?}");
+    };
+    let diag = diags
+        .iter()
+        .find(|d| !d.related().is_empty())
+        .expect("the failure carries a related span");
+    // `test_curry(1, 123)` is on line 9 (1-based)
+    assert_eq!(diag.span().start.line, 9, "{diag:?}");
+    // `#T` in the where clause is on line 3
+    assert_eq!(diag.related()[0].1.start.line, 3, "{diag:?}");
 }
 
 /// A literal index counts from the tail in a type position, the way the

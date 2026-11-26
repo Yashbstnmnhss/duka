@@ -5,8 +5,8 @@ use duka_syntax::{KIND_STMT, KIND_TOKEN_BASE, Kind, SyntaxTree, TextRange};
 use ast::{
     AttrTypedName, Attrs, BangCollected, Block, DukaChunk, Expr, Field, FuncBody, FunctionSig, If,
     IfClause, Linq, LinqClause, Match, MatchClause, Name, Node, NodeKind, ObjectDef,
-    ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm, PatternFieldTerm, PatternTerm,
-    ReturnAnnotation, Stmt, TypeDesc, TypeFnParam, get_binop_info, get_logicop_info,
+    ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm, PatternDesc, PatternFieldTerm,
+    PatternTerm, ReturnAnnotation, Stmt, TypeDesc, TypeFnParam, get_binop_info, get_logicop_info,
     get_patop_info, has_attr,
 };
 use duka_shared::{
@@ -243,9 +243,6 @@ pub struct Parser<T> {
     typing_context: bool,
     kinding_context: bool,
     in_type_args: bool,
-    /// While reading a type alias's base type, `&` introduces the pattern
-    /// suffix instead of an intersection type.
-    pattern_type: bool,
 
     // --! chunk-level attributes
     chunk_attrs: Attrs,
@@ -264,7 +261,6 @@ struct ParserCheckpoint {
     typing_context: bool,
     in_type_args: bool,
     kind_position: bool,
-    pattern_type: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -412,7 +408,6 @@ impl Parser<Token> {
             typing_context: false,
             in_type_args: false,
             kinding_context: false,
-            pattern_type: false,
             chunk_attrs: [].into(),
             chunk_head_end: None,
             depth: 0,
@@ -772,7 +767,6 @@ impl Parser<Token> {
             typing_context: self.typing_context,
             in_type_args: self.in_type_args,
             kind_position: self.kinding_context,
-            pattern_type: self.pattern_type,
         }
     }
 
@@ -1083,56 +1077,67 @@ impl Parser<Token> {
         Ok(body)
     }
 
-    /// A `Patterns.<name>(base, ...)` call; `where` desugars to these.
-    fn pattern_call(name: &str, args: Vec<TypeDesc>, span: Span) -> TypeDesc {
-        let path = Path::Chain(
-            Box::new(Path::Base(("Patterns".to_owned(), span))),
-            PathSuffix::Dot((name.to_owned(), span)),
-        );
-        let callee = Node(NodeKind::Access(Box::new(path)), span);
-        let args = args
-            .into_iter()
-            .map(|ty| Node(NodeKind::TypeLit(ty), span))
-            .collect();
-        TypeDesc::Expr(Box::new(Node(NodeKind::Call(Box::new(callee), args), span)))
-    }
-
-    fn where_pattern(&mut self, base: &TypeDesc) -> Result<TypeDesc, DukaSpannedError> {
-        let mut left = self.where_and(base)?;
+    fn where_pat(&mut self) -> Result<PatternDesc, DukaSpannedError> {
+        let mut left = self.where_pat_and()?;
         while self.then(TokenKind::Or)? {
-            let right = self.where_and(base)?;
-            let span = left.span().unwrap_or_default() + right.span().unwrap_or_default();
-            left = Self::pattern_call("OrPat", vec![left, right], span);
+            let right = self.where_pat_and()?;
+            let span = left.span() + right.span();
+            left = PatternDesc::Or(Box::new(left), Box::new(right), span);
         }
         Ok(left)
     }
 
-    fn where_and(&mut self, base: &TypeDesc) -> Result<TypeDesc, DukaSpannedError> {
-        let mut left = self.where_atom(base)?;
+    fn where_pat_and(&mut self) -> Result<PatternDesc, DukaSpannedError> {
+        let mut left = self.where_pat_atom()?;
         while self.then(TokenKind::And)? {
-            let right = self.where_atom(base)?;
-            let span = left.span().unwrap_or_default() + right.span().unwrap_or_default();
-            left = Self::pattern_call("AndPat", vec![left, right], span);
+            let right = self.where_pat_atom()?;
+            let span = left.span() + right.span();
+            left = PatternDesc::And(Box::new(left), Box::new(right), span);
         }
         Ok(left)
     }
 
-    fn where_atom(&mut self, base: &TypeDesc) -> Result<TypeDesc, DukaSpannedError> {
+    fn where_pat_atom(&mut self) -> Result<PatternDesc, DukaSpannedError> {
         let start = self.current_span;
         if self.then(TokenKind::Not)? {
-            let inner = self.where_atom(base)?;
-            return Ok(Self::pattern_call(
-                "NotPat",
-                vec![inner],
-                start + self.current_span,
-            ));
+            let inner = self.where_pat_atom()?;
+            return Ok(PatternDesc::Not(Box::new(inner), start + self.current_span));
         }
-        // A parenthesized predicate groups `and`/`or` the way the reader expects,
-        // which is what `int & (> 0 and <= 65535)` writes.
+        // A parenthesized predicate groups `and`/`or` the way the reader expects.
         if self.then(TokenKind::LParen)? {
-            let inner = self.where_pattern(base)?;
+            let inner = self.where_pat()?;
             self.must_token(TokenKind::RParen)?;
             return Ok(inner);
+        }
+
+        if match &self.peek_token(0)?.0 {
+            TokenKind::Ident(n) if n == cpar::PAT_LEN_ID => true,
+            TokenKind::Length => true,
+            _ => false,
+        } && matches!(
+            &self.peek_token(1)?.0,
+            TokenKind::Greater
+                | TokenKind::GreaterEqual
+                | TokenKind::Less
+                | TokenKind::LessEqual
+                | TokenKind::Equal
+                | TokenKind::NotEqual
+        ) {
+            self.next_token()?; // len or #
+            let op = match self.next_token()?.0 {
+                TokenKind::Greater => CmpOp::Gt,
+                TokenKind::GreaterEqual => CmpOp::Ge,
+                TokenKind::Less => CmpOp::Lt,
+                TokenKind::LessEqual => CmpOp::Le,
+                TokenKind::Equal => CmpOp::Eq,
+                _ => CmpOp::Ne,
+            };
+            let arg = must!(self.expr_limit(2, false))?;
+            return Ok(PatternDesc::LenCompare(
+                op,
+                Box::new(arg),
+                start + self.current_span,
+            ));
         }
 
         let cmp = match &self.peek_token(0)?.0 {
@@ -1147,17 +1152,9 @@ impl Parser<Token> {
         if let Some(op) = cmp {
             self.next_token()?;
             let arg = must!(self.expr_limit(2, false))?;
-            let name = match op {
-                CmpOp::Gt => "GtPat",
-                CmpOp::Ge => "GePat",
-                CmpOp::Lt => "LtPat",
-                CmpOp::Le => "LePat",
-                CmpOp::Eq => "EqPat",
-                CmpOp::Ne => "NePat",
-            };
-            return Ok(Self::pattern_call(
-                name,
-                vec![base.clone(), TypeDesc::Expr(Box::new(arg))],
+            return Ok(PatternDesc::Compare(
+                op,
+                Box::new(arg),
                 start + self.current_span,
             ));
         }
@@ -1169,103 +1166,56 @@ impl Parser<Token> {
         if let Some(name) = ident
             && matches!(&self.peek_token(1)?.0, TokenKind::LParen)
         {
-            let ctor = match name.as_str() {
-                "regex" => "RegexPat",
-                "has" => "HasPat",
-                "starts" => "StartsPat",
-                "ends" => "EndsPat",
-                "len_ge" => "LenGePat",
-                "len_le" => "LenLePat",
-                "len_gt" => "LenGtPat",
-                "len_lt" => "LenLtPat",
-                "len_eq" => "LenEqPat",
-                "gt" => "GtPat",
-                "ge" => "GePat",
-                "lt" => "LtPat",
-                "le" => "LePat",
-                "eq" => "EqPat",
-                "ne" => "NePat",
-                _ => {
-                    return Err(self.err(DukaParserError::UnexpectedToken {
-                        got: name.into(),
-                        expected: "a pattern predicate name".into(),
-                    }));
-                }
-            };
+            let known = cpar::TYPE_PATS.contains(&name.as_str());
+            if !known {
+                return Err(self.err(DukaParserError::UnexpectedToken {
+                    got: name.into(),
+                    expected: "a pattern predicate name".into(),
+                }));
+            }
             self.next_token()?;
             self.next_token()?;
-            let mut args = vec![base.clone()];
-            loop {
-                let arg = must!(self.expr_limit(2, false))?;
-                args.push(TypeDesc::Expr(Box::new(arg)));
-                if !self.then(TokenKind::Comma)? {
-                    break;
+            let mut args = vec![];
+            if !self.lookahead_token(TokenKind::RParen, 0)? {
+                loop {
+                    let arg = must!(self.expr_limit(2, false))?;
+                    args.push(arg);
+                    if !self.then(TokenKind::Comma)? {
+                        break;
+                    }
                 }
             }
             self.must_token(TokenKind::RParen)?;
-            return Ok(Self::pattern_call(&ctor, args, start + self.current_span));
+            return Ok(PatternDesc::Call(
+                name.into_boxed_str(),
+                args.into_boxed_slice(),
+                start + self.current_span,
+            ));
         }
 
         let left = must!(self.expr_limit(11, false))?;
         let span = left.1;
-        if !matches!(
-            &self.peek_token(0)?.0,
-            TokenKind::Concat | TokenKind::RangeInclusive
-        ) {
-            return Ok(Self::pattern_call(
-                "EqPat",
-                vec![base.clone(), TypeDesc::Expr(Box::new(left))],
-                span,
-            ));
-        }
         if self.then(TokenKind::RangeInclusive)? {
             let right = must!(self.expr_limit(11, false))?;
             let span = span + right.1;
-            let lo = Self::pattern_call(
-                "GePat",
-                vec![base.clone(), TypeDesc::Expr(Box::new(left))],
+            return Ok(PatternDesc::Range(
+                Box::new(left),
+                Box::new(right),
+                true,
                 span,
-            );
-            let hi = Self::pattern_call(
-                "LePat",
-                vec![base.clone(), TypeDesc::Expr(Box::new(right))],
-                span,
-            );
-            return Ok(Self::pattern_call("AndPat", vec![lo, hi], span));
+            ));
         }
         if self.then(TokenKind::Concat)? {
             let right = must!(self.expr_limit(11, false))?;
             let span = span + right.1;
-            return Ok(Self::pattern_call(
-                "RangePat",
-                vec![
-                    base.clone(),
-                    TypeDesc::Expr(Box::new(left)),
-                    TypeDesc::Expr(Box::new(right)),
-                ],
+            return Ok(PatternDesc::Range(
+                Box::new(left),
+                Box::new(right),
+                false,
                 span,
             ));
         }
-        Err(self.err(DukaParserError::UnexpectedToken {
-            got: "".into(),
-            expected: "a pattern predicate".into(),
-        }))
-    }
-
-    /// `& <pattern>` after a type alias's base type. `&` is a pattern suffix
-    /// here, not an intersection: the caller holds `pattern_type` while reading
-    /// the base so `parse_annotated` stops before it.
-    fn opt_type_pattern(&mut self, base: &TypeDesc) -> Result<Option<TypeDesc>, DukaSpannedError> {
-        if !self.then(TokenKind::BitAnd)? {
-            return Ok(None);
-        }
-        let mut pred = self.where_pattern(base)?;
-        while self.then(TokenKind::Comma)? {
-            let next = self.where_pattern(base)?;
-            let span = pred.span().unwrap_or_default() + next.span().unwrap_or_default();
-            pred = Self::pattern_call("AndPat", vec![pred, next], span);
-        }
-        Ok(Some(pred))
+        Ok(PatternDesc::Call(cpar::PAT_EQ.into(), [left].into(), span))
     }
 
     fn ty_def(&mut self, attrs: Option<Attrs>) -> Result<NodeKind, DukaSpannedError> {
@@ -1305,10 +1255,7 @@ impl Parser<Token> {
             self.must_token(TokenKind::Assign)?;
             let saved = self.config.default_nonnilable;
             self.config.default_nonnilable = true;
-            self.pattern_type = true;
             let ty = self.parse_type_annotation()?;
-            self.pattern_type = false;
-            let ty = self.opt_type_pattern(&ty)?.unwrap_or(ty);
             self.config.default_nonnilable = saved;
             NodeKind::TypeAlias(
                 (((name, name_span), attrs.unwrap_or_default()), name_span),
@@ -3502,11 +3449,9 @@ impl Parser<Token> {
         let mut atom = must!(self.try_type_atom())?;
         Ok(many! {
             loop:
-            let pattern_type = self.pattern_type;
             let (tk, _) = self.peek_token(0)?;
-            let pattern_delim = pattern_type && matches!(tk, TokenKind::BitAnd);
 
-            if !tk.is_typeop() || pattern_delim {
+            if !tk.is_typeop() {
                 break atom
             }
 
@@ -3621,6 +3566,16 @@ impl Parser<Token> {
     }
 
     fn try_type_atom(&mut self) -> Result<Option<TypeDesc>, DukaSpannedError> {
+        // `where(...)` is a standalone pattern value. It is an atom like `int`;
+        // `&` later attaches it to a base type.
+        if self.then(TokenKind::Where)? {
+            let start = self.current_span;
+            self.must_token(TokenKind::LParen)?;
+            let pred = self.where_pat()?;
+            self.must_token(TokenKind::RParen)?;
+            let span = start + self.current_span;
+            return self.finish_member(TypeDesc::Pattern(Box::new(pred), span));
+        }
         if self.then(TokenKind::Type)? {
             let ty_span = self.current_span;
             if self.then(TokenKind::LParen)? {
@@ -3642,13 +3597,13 @@ impl Parser<Token> {
                     } else {
                         vec![]
                     };
-                    return self.finish_member(TypeDesc::ShapeType(
+                    return self.finish_member(TypeDesc::ShapeTypeKind(
                         shape,
                         args.into_boxed_slice(),
                         span,
                     ));
                 }
-                return self.finish_member(TypeDesc::AnyType(ty_span));
+                return self.finish_member(TypeDesc::AnyTypeKind(ty_span));
             } else {
                 let got = self.peek_token(0)?.0.name().into();
                 return Err(self.err(DukaParserError::UnexpectedToken {
@@ -3679,7 +3634,7 @@ impl Parser<Token> {
             } else {
                 None
             };
-            return self.finish_member(TypeDesc::ConstLit(bound, span));
+            return self.finish_member(TypeDesc::ConstLitKind(bound, span));
         }
 
         if self.config.type_annotations
@@ -4885,6 +4840,12 @@ impl Parser<Token> {
                 cache.safe
                     && cache.checkpoints.len() == cache.nodes.len() + 1
                     && cache.config == config
+                    // A cache recorded while the text had errors may hold a
+                    // broken tree and checkpoints. Resuming from it carries the
+                    // old mistakes into later edits (ghost diagnostics). Only
+                    // a clean parse is a safe base to resume from; an errored
+                    // one re-parses from scratch and heals itself.
+                    && cache.errors.is_empty()
                     // a checkpoint past the head counts tokens the edit may have shifted
                     && edit_at_char
                         .is_none_or(|at| at > cache.chunk_head_end.map_or(0, |s| s.end.at_char))
@@ -4928,6 +4889,10 @@ impl Parser<Token> {
                     let from = error.span.start.at_char as usize;
                     let to = error.span.end.at_char as usize;
                     let old_text = String::from_utf8_lossy(&error.source_info.source);
+                    // An error at or after the edit belongs to a statement that
+                    // is re-parsed from the checkpoint. Its span offsets shift
+                    // with the edit, so a text-only comparison can hold by
+                    // coincidence and leak the old error into the new run.
                     let still_valid = from <= to
                         && to <= source.len()
                         && to <= old_text.len()
@@ -4956,7 +4921,6 @@ impl Parser<Token> {
                 };
                 parser.typing_context = checkpoint.typing_context;
                 parser.in_type_args = checkpoint.in_type_args;
-                parser.pattern_type = checkpoint.pattern_type;
                 parser.kinding_context = checkpoint.kind_position;
                 prefix.extend(previous.nodes.into_iter().take(index));
                 (parser, true, collect)

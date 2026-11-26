@@ -486,7 +486,20 @@ impl Workspace {
         })
     }
 
-    pub fn commit_disk(&mut self, path: PathBuf, text: Arc<String>, analysis: DocAnalysis) {
+    /// Commits a disk analysis captured at `revision`. A run that started
+    /// before an invalidation must never be stamped as current: two requests
+    /// can analyse the same path concurrently, and the later one to finish may
+    /// be the one holding stale text.
+    pub fn commit_disk(
+        &mut self,
+        path: PathBuf,
+        text: Arc<String>,
+        analysis: DocAnalysis,
+        revision: u64,
+    ) {
+        if revision != self.revision {
+            return;
+        }
         let line_index = Arc::new(LineIndex::new(&text));
         let dependencies = dependencies_of(&analysis);
         let untracked = analysis.modules.is_none();
@@ -494,7 +507,7 @@ impl Workspace {
             path,
             DiskAnalysis {
                 text,
-                revision: self.revision,
+                revision,
                 invalidated_at: self.revision,
                 dependencies,
                 untracked,
@@ -974,8 +987,9 @@ mod tests {
         let mut workspace = Workspace::default();
         let pending = workspace.pending_disk(&path).expect("a pending run");
         let text = Arc::clone(&pending.text);
+        let revision = pending.revision;
         let analysis = pending.run();
-        workspace.commit_disk(path.clone(), text, analysis);
+        workspace.commit_disk(path.clone(), text, analysis, revision);
         assert!(workspace.disk_snapshot(&path).is_some());
         assert!(workspace.open_uri_for_path(&path).is_none());
 
@@ -986,5 +1000,29 @@ mod tests {
         );
         workspace.invalidate_dependents(&path);
         assert!(workspace.disk_snapshot(&path).is_none());
+    }
+
+    #[test]
+    fn a_disk_analysis_captured_before_an_invalidation_is_discarded() {
+        let dir = std::env::temp_dir().join("duka-lsp-stale-disk");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stale.duka");
+        std::fs::write(&path, "local x: int = 1\nreturn x\n").unwrap();
+
+        let mut workspace = Workspace::default();
+        let pending = workspace.pending_disk(&path).expect("a pending run");
+        let text = Arc::clone(&pending.text);
+        let revision = pending.revision;
+        let analysis = pending.run();
+
+        // A change lands while the analysis is running: the captured revision
+        // is now old, so committing must not publish it as current.
+        workspace.invalidate_dependents(&path);
+        workspace.commit_disk(path.clone(), text, analysis, revision);
+        assert!(
+            workspace.disk_snapshot(&path).is_none(),
+            "a stale run must not survive an intervening edit"
+        );
     }
 }

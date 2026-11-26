@@ -371,6 +371,35 @@ pub enum Pred {
 }
 
 impl Pred {
+    /// Conjunction of two predicates over the same base.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => Self::Num(a.and(b)),
+            (Self::Int(a), Self::Int(b)) => Self::Int(a.and(b)),
+            (Self::Text(a), Self::Text(b)) => Self::Text(TextPred::And(vec![a, b].into())),
+            (a, _) => a,
+        }
+    }
+
+    /// Disjunction of two predicates over the same base.
+    pub fn or(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => Self::Num(a.or(b)),
+            (Self::Int(a), Self::Int(b)) => Self::Int(a.or(b)),
+            (Self::Text(a), Self::Text(b)) => Self::Text(TextPred::Or(vec![a, b].into())),
+            (a, _) => a,
+        }
+    }
+
+    /// Negation of a predicate.
+    pub fn not(self) -> Self {
+        match self {
+            Self::Num(p) => Self::Num(p.not()),
+            Self::Int(p) => Self::Int(p.not()),
+            Self::Text(p) => Self::Text(TextPred::Not(Box::new(p))),
+        }
+    }
+
     pub fn accepts(&self, other: &Pred) -> bool {
         match (self, other) {
             (Self::Num(p), Self::Num(p2)) => p.accepts(p2),
@@ -404,6 +433,30 @@ pub enum CmpOp {
     Eq,
     Ne,
 }
+impl CmpOp {
+    /// The comparison that holds when this one fails.
+    pub fn not(self) -> Self {
+        match self {
+            CmpOp::Gt => CmpOp::Le,
+            CmpOp::Ge => CmpOp::Lt,
+            CmpOp::Lt => CmpOp::Ge,
+            CmpOp::Le => CmpOp::Gt,
+            CmpOp::Eq => CmpOp::Ne,
+            CmpOp::Ne => CmpOp::Eq,
+        }
+    }
+    /// The comparison with the two operands swapped: `1 < x` is `x > 1`.
+    pub fn flip(self) -> Self {
+        match self {
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Eq | CmpOp::Ne => self,
+        }
+    }
+}
+
 impl Display for CmpOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -1107,6 +1160,35 @@ impl TextPred {
 }
 
 impl Pattern {
+    /// The same pattern with `value` taken out of its predicate. Numeric
+    /// predicates can exclude a literal; other shapes are left as they are.
+    pub fn excluding(&self, value: &ConstValue) -> Option<Self> {
+        let mut pred = self.pred.clone();
+        let excluded = match (&mut pred, value) {
+            (Pred::Int(p), ConstValue::Int(i)) => {
+                p.exclude_single(*i);
+                true
+            }
+            (Pred::Int(p), ConstValue::Float(f)) => {
+                p.exclude_single(*f as DukaInt);
+                true
+            }
+            (Pred::Num(p), ConstValue::Float(f)) => {
+                p.exclude_single((*f).into());
+                true
+            }
+            (Pred::Num(p), ConstValue::Int(i)) => {
+                p.exclude_single((*i as DukaFloat).into());
+                true
+            }
+            _ => false,
+        };
+        excluded.then(|| Self {
+            base: self.base.clone(),
+            pred,
+        })
+    }
+
     pub fn check(&self, value: &ConstValue) -> bool {
         match (&self.pred, value) {
             (Pred::Int(pred), ConstValue::Int(i)) => pred.contains(i),

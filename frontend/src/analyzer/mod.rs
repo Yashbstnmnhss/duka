@@ -497,6 +497,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
             /// shape of the tokens around it.
             fn declare_record_fields(&mut self, ty: &TypeDesc, owner: usize) {
                 match ty {
+                    TypeDesc::Pattern(_, _) => {}
                     TypeDesc::Splice(inner, _) => self.declare_record_fields(inner, owner),
                     TypeDesc::TypeTable(fields) => {
                         for field in fields.iter() {
@@ -561,13 +562,13 @@ impl DukaAnalyzer for ScopeAnalyzer {
                     }
                     TypeDesc::Pure(_) | TypeDesc::Named(..) | TypeDesc::TypeOf(..) => (),
                     TypeDesc::SelfType(_) => (),
-                    TypeDesc::AnyType(_) => (),
-                    TypeDesc::ShapeType(_, args, _) => {
+                    TypeDesc::AnyTypeKind(_) => (),
+                    TypeDesc::ShapeTypeKind(_, args, _) => {
                         for inner in args.iter() {
                             self.declare_record_fields(inner, owner);
                         }
                     }
-                    TypeDesc::ConstLit(bound, _) => {
+                    TypeDesc::ConstLitKind(bound, _) => {
                         if let Some(bound) = bound.as_deref() {
                             self.declare_record_fields(bound, owner);
                         }

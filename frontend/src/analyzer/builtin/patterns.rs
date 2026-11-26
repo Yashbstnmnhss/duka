@@ -5,12 +5,11 @@ use duka_shared::value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt};
 use super::{TypeResult, plain, string_arg};
 use crate::analyzer::tyval::{TypeValue, TypeValueExt, pattern_value};
 
+#[inline(always)]
 fn pat_of(base: Type, pred: Pred) -> TypeResult {
     plain(pattern_value(Pattern { base, pred }))
 }
 
-/// 数值谓词的界跟着底座走:整型底座取精确 `i64`(浮点字面量须是整值),
-/// 浮点底座把整数字面量加宽成 `f64`。
 enum Bound {
     Int(DukaInt),
     Float(DukaFloat),

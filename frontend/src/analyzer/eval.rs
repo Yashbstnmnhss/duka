@@ -6,12 +6,12 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::{collections::HashMap, ops::Add};
 
-use duka_shared::constants::{ccallish, ctype};
+use duka_shared::constants::{ccallish, cpar, ctype};
 use duka_shared::types::UnOp;
 use duka_shared::{
     dtype::{
-        Constraint, FunctionType, Kind, NoExt, REC_PARAM_PREFIX, SELF_MARKER, Subject, Ty, Type,
-        rec_marker, self_marker, substitute_self,
+        CmpOp, Constraint, FunctionType, Kind, NoExt, NumPred, Pattern, Pred, REC_PARAM_PREFIX,
+        SELF_MARKER, Subject, TextPred, Ty, Type, rec_marker, self_marker, substitute_self,
     },
     errors::{DukaSemanticError, DukaSpannedError, Span},
     types::{BinOp, DukaAnalyzer, SourceInfo},
@@ -28,9 +28,9 @@ use crate::analyzer::modules::{
 use crate::analyzer::tcx::TypeLevelGate;
 use crate::analyzer::typechecker::{substitute_back_edges, substitute_params};
 use crate::analyzer::tyval::{
-    TypeClosure, TypeValue, TypeValueExt, kind_accepts, lift, tagged, tv,
+    TypeClosure, TypeValue, TypeValueExt, as_pattern, kind_accepts, lift, pattern_value, tagged, tv,
 };
-use crate::parser::ast::{Field, PatternArrayTerm, PatternOp};
+use crate::parser::ast::{Field, PatternArrayTerm, PatternDesc, PatternOp};
 use crate::{
     analyzer::{AnalyzerData, InlineTypeFn, ObjectType, TypeFn, Visit, Visitor},
     parser::ast::{
@@ -41,7 +41,7 @@ use crate::{
 
 fn kind_spelling(desc: &TypeDesc) -> bool {
     match desc {
-        TypeDesc::AnyType(_) | TypeDesc::ShapeType(..) | TypeDesc::ConstLit(..) => true,
+        TypeDesc::AnyTypeKind(_) | TypeDesc::ShapeTypeKind(..) | TypeDesc::ConstLitKind(..) => true,
         TypeDesc::FnLit(..) => true,
         TypeDesc::Union(items) => items.iter().any(kind_spelling),
         TypeDesc::Function(Some(sig)) => sig
@@ -186,6 +186,9 @@ pub(crate) struct EvalCtx<'a> {
     hook: Option<&'a mut dyn FnMut(&TypeDesc) -> Option<TypeValue>>,
     pub(crate) errors: Vec<DukaSpannedError>,
     call_span_stack: Vec<Span>,
+    /// Where an error from this evaluation should point when the failure is
+    /// caused by a caller rather than by the expression being read here.
+    report_span: Option<Span>,
     fuel: usize,
     evaluating_inline: HashSet<Box<str>>,
     recursive_inline: Option<Box<str>>,
@@ -239,6 +242,52 @@ impl From<ExprReturn<TypeValue>> for TypeValue {
 /// `string` (and `"a" | "b"`), while `1` does not overlap `string`. `any` and
 /// `unknown` overlap everything, so a pattern against them is reachable.
 #[inline]
+/// Numeric predicate from a comparison against a literal type.
+fn num_pred(op: CmpOp, t: &Type) -> Pred {
+    match t {
+        Type::Literal(ConstValue::Int(i)) => Pred::Int(NumPred::cmp(op, *i)),
+        Type::Literal(ConstValue::Float(f)) => Pred::Num(NumPred::cmp(op, (*f).into())),
+        _ => Pred::Int(NumPred::default()),
+    }
+}
+
+fn range_pred(lo: Option<&Type>, hi: Option<&Type>, inclusive: bool) -> Pred {
+    let bound = |t: Option<&Type>| match t {
+        Some(Type::Literal(ConstValue::Int(i))) => Some((*i, true)),
+        Some(Type::Literal(ConstValue::Float(_))) => None,
+        _ => None,
+    };
+    match (bound(lo), bound(hi)) {
+        (Some((a, ai)), Some((b, bi))) => {
+            let p = if inclusive && ai && bi {
+                let mut n = NumPred::default();
+                n.include_closed(a, b);
+                n
+            } else {
+                NumPred::half_open(a, b)
+            };
+            Pred::Int(p)
+        }
+        _ => Pred::Int(NumPred::default()),
+    }
+}
+
+fn string_of(t: Option<&Type>) -> Box<str> {
+    match t {
+        Some(Type::Literal(ConstValue::String(s))) => {
+            String::from_utf8_lossy(s).into_owned().into()
+        }
+        _ => Box::from(""),
+    }
+}
+
+fn int_of(t: Option<&Type>) -> DukaInt {
+    match t {
+        Some(Type::Literal(ConstValue::Int(i))) => *i,
+        _ => 0,
+    }
+}
+
 fn overlaps(a: &Type, b: &Type) -> bool {
     a.accepts(b) || b.accepts(a)
 }
@@ -271,6 +320,7 @@ impl<'a> EvalCtx<'a> {
             hook: None,
             errors: vec![],
             call_span_stack: vec![],
+            report_span: None,
             fuel: MAX_FUEL,
             provided: vec![],
             evaluating_inline: HashSet::new(),
@@ -323,7 +373,12 @@ impl<'a> EvalCtx<'a> {
 
     fn err(&mut self, name: &str, msg: impl Into<Box<str>>, span: Span) {
         let msg: Box<str> = msg.into();
-        let report_span = self.call_span_stack.first().copied().unwrap_or(span);
+        let report_span = self
+            .call_span_stack
+            .first()
+            .copied()
+            .or(self.report_span)
+            .unwrap_or(span);
         let related: Box<[(Box<str>, Span)]> = if report_span != span {
             [(msg.clone(), span)].into()
         } else {
@@ -350,6 +405,11 @@ impl<'a> EvalCtx<'a> {
             related: [].into(),
             source_info: self.source.clone(),
         });
+    }
+
+    pub(crate) fn with_report_span(mut self, span: Span) -> Self {
+        self.report_span = Some(span);
+        self
     }
 
     /// [`TypeValue::to_type_in`] through this context's intern table, which is
@@ -863,6 +923,89 @@ impl<'a> EvalCtx<'a> {
         }
     }
 
+    /// Builds a pattern predicate from its syntax. The integer/float choice
+    /// follows the literal's own base, the same way a numeric bound in a
+    /// type annotation does.
+    fn build_pred(&mut self, p: &PatternDesc) -> Pred {
+        let span = p.span();
+        let mut eval_arg = |e: &Expr| -> Type {
+            let v: TypeValue = self.eval_expr_to_type("annotation", e, e.1).into();
+            v.to_type()
+        };
+        match p {
+            PatternDesc::Compare(op, arg, _) => {
+                let t = eval_arg(arg);
+                num_pred(*op, &t)
+            }
+            PatternDesc::LenCompare(op, arg, _) => {
+                let t = eval_arg(arg);
+                Pred::Text(TextPred::Len(NumPred::cmp(*op, int_of(Some(&t)))))
+            }
+            PatternDesc::Call(name, args, _) => {
+                let mut parts = Vec::with_capacity(args.len());
+                for e in args.iter() {
+                    parts.push(eval_arg(e));
+                }
+                match name.as_ref() {
+                    cpar::PAT_REGEX => Pred::Text(TextPred::Regex(string_of(parts.first()))),
+                    cpar::PAT_HAS => Pred::Text(TextPred::Has(string_of(parts.first()))),
+                    cpar::PAT_STARTS => Pred::Text(TextPred::Starts(string_of(parts.first()))),
+                    cpar::PAT_ENDS => Pred::Text(TextPred::Ends(string_of(parts.first()))),
+                    cpar::PAT_LEN_GE => Pred::Text(TextPred::Len(NumPred::cmp(
+                        CmpOp::Ge,
+                        int_of(parts.first()),
+                    ))),
+                    cpar::PAT_LEN_LE => Pred::Text(TextPred::Len(NumPred::cmp(
+                        CmpOp::Le,
+                        int_of(parts.first()),
+                    ))),
+                    cpar::PAT_LEN_GT => Pred::Text(TextPred::Len(NumPred::cmp(
+                        CmpOp::Gt,
+                        int_of(parts.first()),
+                    ))),
+                    cpar::PAT_LEN_LT => Pred::Text(TextPred::Len(NumPred::cmp(
+                        CmpOp::Lt,
+                        int_of(parts.first()),
+                    ))),
+                    cpar::PAT_LEN_EQ => Pred::Text(TextPred::Len(NumPred::cmp(
+                        CmpOp::Eq,
+                        int_of(parts.first()),
+                    ))),
+                    cpar::PAT_GT => num_pred(CmpOp::Gt, parts.first().unwrap_or(&Type::Any)),
+                    cpar::PAT_GE => num_pred(CmpOp::Ge, parts.first().unwrap_or(&Type::Any)),
+                    cpar::PAT_LT => num_pred(CmpOp::Lt, parts.first().unwrap_or(&Type::Any)),
+                    cpar::PAT_LE => num_pred(CmpOp::Le, parts.first().unwrap_or(&Type::Any)),
+                    cpar::PAT_EQ => num_pred(CmpOp::Eq, parts.first().unwrap_or(&Type::Any)),
+                    cpar::PAT_NE => num_pred(CmpOp::Ne, parts.first().unwrap_or(&Type::Any)),
+                    cpar::PAT_RANGE => range_pred(parts.first(), parts.get(1), false),
+                    _ => {
+                        self.err(
+                            "annotation",
+                            format!(
+                                "unknown pattern predicate {name}, expected {}",
+                                cpar::TYPE_PATS
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            span,
+                        );
+                        Pred::Int(NumPred::default())
+                    }
+                }
+            }
+            PatternDesc::And(a, b, _) => Pred::and(self.build_pred(a), self.build_pred(b)),
+            PatternDesc::Or(a, b, _) => Pred::or(self.build_pred(a), self.build_pred(b)),
+            PatternDesc::Not(inner, _) => Pred::not(self.build_pred(inner)),
+            PatternDesc::Range(lo, hi, inclusive, _) => {
+                let a = eval_arg(lo);
+                let b = eval_arg(hi);
+                range_pred(Some(&a), Some(&b), *inclusive)
+            }
+        }
+    }
+
     pub(crate) fn eval_type(&mut self, ty: &TypeDesc) -> TypeValue {
         if let TypeDesc::Named(name, _) = ty
             && let Some(t) = self.lookup_frame(name)
@@ -902,6 +1045,15 @@ impl<'a> EvalCtx<'a> {
                 }
                 self.eval_expr_to_type("annotation", expr, expr.1).into()
             }
+            // A standalone pattern is a type-context userdata value. `&` later
+            // attaches it to a base type; on its own the base is `any`.
+            TypeDesc::Pattern(pred, _) => {
+                let pred = self.build_pred(pred);
+                pattern_value(Pattern {
+                    base: Type::Any,
+                    pred,
+                })
+            }
             // `...Ts` read on its own is the pack that was collected into it
             TypeDesc::Splice(inner, _) => self.eval_type(inner),
             // `Self` was answered above, before the hook: reaching here means
@@ -915,14 +1067,14 @@ impl<'a> EvalCtx<'a> {
             // refusing a form the language does support, in the one position
             // where answering it is not yet defined rather than wrong.
             TypeDesc::TypeOf(..) => tv!(Type::Any),
-            TypeDesc::AnyType(_) => tv!(Type::Any),
-            TypeDesc::ShapeType(_, args, _) => {
+            TypeDesc::AnyTypeKind(_) => tv!(Type::Any),
+            TypeDesc::ShapeTypeKind(_, args, _) => {
                 for arg in args.iter() {
                     let _ = self.eval_type(arg);
                 }
                 tv!(Type::Any)
             }
-            TypeDesc::ConstLit(bound, _) => {
+            TypeDesc::ConstLitKind(bound, _) => {
                 if let Some(bound) = bound {
                     let _ = self.eval_type(bound);
                 }
@@ -1734,13 +1886,13 @@ impl<'a> EvalCtx<'a> {
     /// # In Kind Context!
     fn eval_kind_kctx(&mut self, desc: &TypeDesc) -> Kind<NoExt> {
         match desc {
-            TypeDesc::AnyType(_) => Kind::AnyType,
-            TypeDesc::ShapeType(shape, args, _) => {
+            TypeDesc::AnyTypeKind(_) => Kind::AnyType,
+            TypeDesc::ShapeTypeKind(shape, args, _) => {
                 let args: Box<[Kind<NoExt>]> =
                     args.iter().map(|a| self.eval_kind_kctx(a)).collect();
                 Kind::Shape(*shape, args)
             }
-            TypeDesc::ConstLit(bound, _) => Kind::LiteralType(match bound {
+            TypeDesc::ConstLitKind(bound, _) => Kind::LiteralType(match bound {
                 Some(b) => self.eval_type(b).to_type(),
                 None => Type::Any,
             }),
@@ -2771,6 +2923,18 @@ impl<'a> EvalCtx<'a> {
         op: &BinOp,
         span: Span,
     ) -> Option<TypeValue> {
+        // `base & where(...)` attaches the pattern userdata to the base type.
+        if matches!(op, BinOp::BitAnd) {
+            for (base, pat) in [(left, right), (right, left)] {
+                if let Some(p) = as_pattern(pat) {
+                    let base_ty = base.to_type();
+                    return Some(pattern_value(Pattern {
+                        base: base_ty,
+                        pred: p.pred.clone(),
+                    }));
+                }
+            }
+        }
         if let Ty::Ext(crate::analyzer::tyval::TypeLeaf::UserData(d)) = left.untag()
             && let Some(value) = d.payload.binary(op.clone(), right)
         {

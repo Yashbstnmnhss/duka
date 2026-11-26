@@ -3,11 +3,118 @@
 use duka_lib::harness::simple_run;
 
 #[test]
+fn a_standalone_pattern_attaches_with_and() {
+    // `where(...)` is a pattern value on its own; `&` attaches it to a base.
+    simple_run(
+        r#"
+type Small = where(< 5)
+type Port = int & Small
+local a: Port = 3
+"#,
+    )
+    .unwrap();
+    assert!(
+        simple_run(
+            r#"
+type Small = where(< 5)
+type Port = int & Small
+local a: Port = 9
+"#,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_pattern_narrows_on_inequality() {
+    simple_run(
+        r#"
+type A = int & where(>= 1 and < 65536 and ~= 3 and ~= 4)
+type B = int & where(> 1 and < 65536)
+local asds: A = 100
+if asds ~= 1 then
+    local testtest: B = asds
+end
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn comparisons_narrow_unions_and_patterns() {
+    // A union keeps only members that could satisfy the comparison.
+    simple_run(
+        r#"
+local x: 1 | 2 | 3 | string = 3
+if x > 2 then
+    local y: 3 | string = x
+end
+"#,
+    )
+    .unwrap();
+    assert!(
+        simple_run(
+            r#"
+local x: 1 | 2 | 3 | string = 3
+if x > 2 then
+    local y: 1 | 2 = x
+end
+"#,
+        )
+        .is_err()
+    );
+    // A pattern intersects its predicate with the loop condition.
+    simple_run(
+        r#"
+type P = int & where(>= 1 and < 10)
+local asds: P = 2
+while asds > 2 do
+    local bbb: int & where(> 2 and < 10) = asds
+end
+"#,
+    )
+    .unwrap();
+    // A condition the pattern rules out leaves nothing for the body.
+    assert!(
+        simple_run(
+            r#"
+type P = int & where(>= 1)
+local asds: P = 2
+while asds < 1 do
+    local bbb: string = asds
+end
+"#,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_length_pattern_takes_comparison_operators() {
+    simple_run(
+        r#"
+type Short = string & where(len > 2 and len <= 5)
+local s: Short = "abc"
+"#,
+    )
+    .unwrap();
+    assert!(
+        simple_run(
+            r#"
+type Short = string & where(len > 2 and len <= 5)
+local s: Short = "a"
+"#,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn a_where_pattern_rejects_a_value_it_cannot_hold() {
     assert!(
         simple_run(
             r#"
-type Port = int & > 0 and <= 65535
+type Port = int & where(> 0 and <= 65535)
 function open(p: Port): int
     return 1
 end
@@ -22,7 +129,7 @@ open(70000)
 fn a_parenthesized_pattern_groups_and_or() {
     simple_run(
         r#"
-type UnsignedFloat = int & (> 0 and <= 65535)
+type UnsignedFloat = int & where(> 0 and <= 65535)
 function open(p: UnsignedFloat): int
     return 1
 end
@@ -32,7 +139,7 @@ return open(80)
     .unwrap();
     let err = simple_run(
         r#"
-type UnsignedFloat = int & (> 0 and <= 65535)
+type UnsignedFloat = int & where(> 0 and <= 65535)
 function open(p: UnsignedFloat): int
     return 1
 end
@@ -47,7 +154,7 @@ open(65536 + 2)
 fn a_where_pattern_takes_a_value_it_can_hold() {
     simple_run(
         r#"
-type Port = int & > 0 and <= 65535
+type Port = int & where(> 0 and <= 65535)
 function open(p: Port): int
     return 1
 end
@@ -61,7 +168,7 @@ return open(80)
 fn a_where_range_pattern_takes_a_value_in_range() {
     simple_run(
         r#"
-type Port = int & 1..65536
+type Port = int & where(1..65536)
 function open(p: Port): int
     return 1
 end
@@ -72,7 +179,7 @@ return open(80)
     assert!(
         simple_run(
             r#"
-type Port = int & 1..65536
+type Port = int & where(1..65536)
 function open(p: Port): int
     return 1
 end
@@ -87,7 +194,7 @@ open(70000)
 fn a_where_inclusive_range_accepts_both_bounds() {
     let src = |v: i32| format!(
         r#"
-type Port = int & 1..=3
+type Port = int & where(1..=3)
 function open(p: Port): int
     return 1
 end
@@ -103,7 +210,7 @@ return open({v})
 fn a_where_or_pattern_accepts_either_branch() {
     let src = |v: i32| format!(
         r#"
-type Port = int & < 0 or > 100
+type Port = int & where(< 0 or > 100)
 function open(p: Port): int
     return 1
 end
@@ -119,7 +226,7 @@ return open({v})
 fn a_where_not_pattern_inverts_a_predicate() {
     let src = |v: i32| format!(
         r#"
-type Port = int & not 0
+type Port = int & where(not 0)
 function open(p: Port): int
     return 1
 end
@@ -134,7 +241,7 @@ return open({v})
 fn a_where_named_pattern_matches_the_whole_value() {
     simple_run(
         r#"
-type Word = string & regex("[a-z]+")
+type Word = string & where(regex("[a-z]+"))
 function say(w: Word): int
     return 1
 end
@@ -145,7 +252,7 @@ return say("abc")
     assert!(
         simple_run(
             r#"
-type Word = string & regex("[a-z]+")
+type Word = string & where(regex("[a-z]+"))
 function say(w: Word): int
     return 1
 end
