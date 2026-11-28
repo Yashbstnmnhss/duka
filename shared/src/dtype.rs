@@ -10,7 +10,7 @@ use duka_macros::Info;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    constants::{ckind, ctype},
+    constants::{ckind, cpar, ctype},
     effects::EffectSet,
     errors::Span,
     types::{BinOp, Spanned, UnOp},
@@ -56,6 +56,13 @@ pub enum Ty<L> {
         module: Option<Box<str>>,
         /// metatable attached to the class table itself, not to instances
         mt: Option<Box<Ty<L>>>,
+    },
+    #[tag(table_like)]
+    Enum {
+        id: EnumId,
+        name: Box<str>,
+        args: Box<[Ty<L>]>,
+        module: Option<Box<str>>,
     },
     // A pure function with pure types, see TypeDesc::Function for not pure types
     Function(Option<FunctionType>),
@@ -128,14 +135,24 @@ pub enum Kind<L> {
     OfType(Ty<L>),
     LiteralType(Ty<L>),
     Shape(KindShape, Box<[Kind<L>]>),
-    TypeFn(Option<Box<Ty<L>>>),
+    /// A type family. Its signature is written in kinds, so a family can take
+    /// and return other families -- `(kind, ...) -> kind` rather than a plain
+    /// `FunctionType` whose slots are concrete types.
+    TypeFn(Option<Box<FunctionKind<L>>>),
     Either(Box<[Kind<L>]>),
     #[default]
     AnyType,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct FunctionKind<L> {
+    pub params: Box<[Kind<L>]>,
+    pub returns: Box<[Kind<L>]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KindShape {
+    Enum,
     Object,
     Array,
     Table,
@@ -148,6 +165,7 @@ pub enum KindShape {
 impl KindShape {
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
+            ctype::ENUM => KindShape::Enum,
             ctype::OBJ => KindShape::Object,
             ctype::ARR | ctype::LIST => KindShape::Array,
             ctype::TAB => KindShape::Table,
@@ -161,6 +179,7 @@ impl KindShape {
 
     pub fn name(self) -> &'static str {
         match self {
+            KindShape::Enum => ctype::ENUM,
             KindShape::Object => ctype::OBJ,
             KindShape::Array => ctype::ARR,
             KindShape::Table => ctype::TAB,
@@ -244,11 +263,6 @@ pub fn to_vars(t: &Type, names: &[&str]) -> Type {
     })
 }
 
-/// Rewrites every leaf a type contains, keeping the shape of its containers.
-///
-/// The answer for a node replaces it wholesale and stops the walk, so a node
-/// that must not be reached into -- a `Rec` body, an already-decided result --
-/// survives by answering `Some` for itself.
 pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
     if let Some(replaced) = f(t) {
         return replaced;
@@ -321,10 +335,22 @@ pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
             module: module.clone(),
             mt: mt.as_deref().map(|x| Box::new(map_type(x, f))),
         },
+        Type::Enum {
+            id,
+            name,
+            args,
+            module,
+        } => Type::Enum {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(|x| map_type(x, f)).collect(),
+            module: module.clone(),
+        },
         other => other.clone(),
     }
 }
 pub type ObjectId = usize;
+pub type EnumId = usize;
 
 /// A label a type carries. `base` is what the label sits on, so unwrapping one
 /// leaves the type that was written underneath it.
@@ -348,6 +374,16 @@ pub enum Label {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct Units(pub Box<[(Box<str>, i32)]>);
 
+impl<L> Ty<L> {
+    pub const fn is_enum(&self) -> bool {
+        matches!(self, Self::Enum { .. })
+    }
+}
+
+fn as_float(p: NumPred<DukaInt>) -> NumPred<DukaFloatWrapper> {
+    p.map(|i| DukaFloatWrapper(i as DukaFloat))
+}
+
 /// A value constraint carried by a type. `base` is what it constrains, so the
 /// two are always the same scalar.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -363,11 +399,22 @@ impl Pattern {
     }
 }
 
+/// How a predicate applies to a container's elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Quant {
+    /// Every element satisfies the inner predicate.
+    ForAll,
+    /// At least one element satisfies the inner predicate.
+    Exists,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Pred {
     Num(NumPred<DukaFloatWrapper>),
     Int(NumPred<DukaInt>),
     Text(TextPred),
+    /// A predicate over the elements of the base container.
+    Quant(Quant, Box<Pred>),
 }
 
 impl Pred {
@@ -376,7 +423,12 @@ impl Pred {
         match (self, other) {
             (Self::Num(a), Self::Num(b)) => Self::Num(a.and(b)),
             (Self::Int(a), Self::Int(b)) => Self::Int(a.and(b)),
+            (Self::Int(a), Self::Num(b)) => Self::Num(as_float(a).and(b)),
+            (Self::Num(a), Self::Int(b)) => Self::Num(a.and(as_float(b))),
             (Self::Text(a), Self::Text(b)) => Self::Text(TextPred::And(vec![a, b].into())),
+            (Self::Quant(q, a), Self::Quant(q2, b)) if q == q2 => {
+                Self::Quant(q, Box::new((*a).and(*b)))
+            }
             (a, _) => a,
         }
     }
@@ -386,7 +438,12 @@ impl Pred {
         match (self, other) {
             (Self::Num(a), Self::Num(b)) => Self::Num(a.or(b)),
             (Self::Int(a), Self::Int(b)) => Self::Int(a.or(b)),
+            (Self::Int(a), Self::Num(b)) => Self::Num(as_float(a).or(b)),
+            (Self::Num(a), Self::Int(b)) => Self::Num(a.or(as_float(b))),
             (Self::Text(a), Self::Text(b)) => Self::Text(TextPred::Or(vec![a, b].into())),
+            (Self::Quant(q, a), Self::Quant(q2, b)) if q == q2 => {
+                Self::Quant(q, Box::new((*a).or(*b)))
+            }
             (a, _) => a,
         }
     }
@@ -397,6 +454,14 @@ impl Pred {
             Self::Num(p) => Self::Num(p.not()),
             Self::Int(p) => Self::Int(p.not()),
             Self::Text(p) => Self::Text(TextPred::Not(Box::new(p))),
+            // `not forall P` = `exists not P`, and the other way round.
+            Self::Quant(q, p) => Self::Quant(
+                match q {
+                    Quant::ForAll => Quant::Exists,
+                    Quant::Exists => Quant::ForAll,
+                },
+                Box::new(p.not()),
+            ),
         }
     }
 
@@ -409,6 +474,25 @@ impl Pred {
             }
             (Self::Int(_), Self::Num(_)) => false,
             (Self::Text(p), Self::Text(p2)) => p.accepts(p2),
+            (Self::Quant(q, p), Self::Quant(q2, p2)) => q == q2 && p.accepts(p2),
+            _ => false,
+        }
+    }
+
+    /// Whether a single constant value satisfies this predicate. A quantified
+    /// predicate says nothing about one value; it is checked against a
+    /// container by `accepts_value` instead.
+    pub fn holds(&self, value: &ConstValue) -> bool {
+        match (self, value) {
+            (Self::Int(pred), ConstValue::Int(i)) => pred.contains(i),
+            (Self::Int(pred), ConstValue::Float(f)) => pred.contains(&DukaFloatWrapper::from(*f)),
+            (Self::Num(pred), ConstValue::Float(f)) => {
+                pred.contains::<DukaFloatWrapper>(&(*f).into())
+            }
+            (Self::Num(pred), ConstValue::Int(i)) => {
+                pred.contains::<DukaFloatWrapper>(&(*i as DukaFloat).into())
+            }
+            (Self::Text(pred), ConstValue::String(text)) => pred.check(text),
             _ => false,
         }
     }
@@ -420,6 +504,10 @@ impl Display for Pred {
             Pred::Int(int_pred) => write!(f, "{int_pred}"),
             Pred::Num(num_pred) => write!(f, "{num_pred}"),
             Pred::Text(text_pred) => write!(f, "{text_pred}"),
+            Pred::Quant(q, p) => match q {
+                Quant::ForAll => write!(f, "forall({p})"),
+                Quant::Exists => write!(f, "exists({p})"),
+            },
         }
     }
 }
@@ -1084,11 +1172,11 @@ impl Display for TextPred {
                     .join(", ")
             ),
             TextPred::Not(ps) => write!(f, "not({ps})"),
-            TextPred::Has(s) => write!(f, "has(\"{s}\")"),
-            TextPred::Starts(s) => write!(f, "starts(\"{s}\")"),
-            TextPred::Ends(s) => write!(f, "ends(\"{s}\")"),
-            TextPred::Len(np) => write!(f, "length({np})"),
-            TextPred::Regex(reg) => write!(f, "regex(\"{reg}\")"),
+            TextPred::Has(s) => write!(f, "{}(\"{s}\")", cpar::PAT_HAS),
+            TextPred::Starts(s) => write!(f, "{}(\"{s}\")", cpar::PAT_STARTS),
+            TextPred::Ends(s) => write!(f, "{}(\"{s}\")", cpar::PAT_ENDS),
+            TextPred::Len(np) => write!(f, "{}({np})", cpar::PAT_LEN_ID),
+            TextPred::Regex(reg) => write!(f, "{}(\"{reg}\")", cpar::PAT_REGEX),
         }
     }
 }
@@ -1190,18 +1278,7 @@ impl Pattern {
     }
 
     pub fn check(&self, value: &ConstValue) -> bool {
-        match (&self.pred, value) {
-            (Pred::Int(pred), ConstValue::Int(i)) => pred.contains(i),
-            (Pred::Int(pred), ConstValue::Float(f)) => pred.contains(&DukaFloatWrapper::from(*f)),
-            (Pred::Num(pred), ConstValue::Float(f)) => {
-                pred.contains::<DukaFloatWrapper>(&(*f).into())
-            }
-            (Pred::Num(pred), ConstValue::Int(i)) => {
-                pred.contains::<DukaFloatWrapper>(&(*i as DukaFloat).into())
-            }
-            (Pred::Text(pred), ConstValue::String(text)) => pred.check(text),
-            _ => false,
-        }
+        self.pred.holds(value)
     }
 }
 
@@ -2025,7 +2102,7 @@ impl<L: Display + PartialEq> Display for Ty<L> {
                         name.to_string()
                     } else {
                         format!(
-                            "{}<{}>",
+                            "object {}<{}>",
                             name,
                             args.iter()
                                 .map(|a| a.to_string())
@@ -2035,6 +2112,20 @@ impl<L: Display + PartialEq> Display for Ty<L> {
                     },
                     mt,
                 ),
+                Ty::Enum { name, args, .. } => {
+                    if args.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!(
+                            "enum {}<{}>",
+                            name,
+                            args.iter()
+                                .map(|a| a.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
+                }
                 Ty::Param(name) => rec_name(name).to_string(),
                 Ty::Var(index) => format!("?{index}"),
                 Ty::Literal(v) => match v {
@@ -2055,9 +2146,9 @@ impl<L: Display + PartialEq> Display for Ty<L> {
                 Ty::Coroutine => ctype::COR.to_owned(),
                 Ty::UserData { name, .. } => {
                     if name.is_empty() {
-                        "userdata".to_owned()
+                        ctype::USERDATA.to_owned()
                     } else {
-                        name.to_string()
+                        format!("{} {name}", ctype::USERDATA)
                     }
                 }
                 Ty::Union(items) => {
@@ -2086,6 +2177,30 @@ impl<L: Display + PartialEq> Display for Ty<L> {
         )
     }
 }
+
+/// Check a quantified predicate against a container written as a literal. A
+/// non-literal container carries no element values to inspect, so it is
+/// trusted the way a scalar pattern trusts a non-literal value.
+fn quant_holds(q: Quant, inner: &Pred, actual: &Type) -> bool {
+    let Type::TypeTuple(items, _) = actual else {
+        return true;
+    };
+    let mut unknown = false;
+    let mut any_satisfies = false;
+    for item in items {
+        match item {
+            Type::Literal(cv) if inner.holds(cv) => any_satisfies = true,
+            Type::Literal(_) if q == Quant::ForAll => return false,
+            Type::Literal(_) => {}
+            _ => unknown = true,
+        }
+    }
+    match q {
+        Quant::ForAll => true,
+        Quant::Exists => any_satisfies || unknown,
+    }
+}
+
 impl Type {
     #[inline]
     pub fn base(&self) -> &Type {
@@ -2174,9 +2289,7 @@ impl Type {
             ctype::UNK => Type::Unknown,
             ctype::NEV => Type::Never,
             ctype::COR => Type::Coroutine,
-            // a userdata of any kind: the name of one is declared by the
-            // runtime, and a program that does not know it says "userdata"
-            "userdata" => Type::UserData {
+            ctype::USERDATA => Type::UserData {
                 name: "".into(),
                 mt: None,
             },
@@ -2355,7 +2468,9 @@ impl Type {
                     ..
                 } => {
                     if module == amodule && id == aid {
-                        args.iter().zip(aargs.iter()).all(|(a, b)| a.accepts(b))
+                        args.iter()
+                            .zip(aargs.iter())
+                            .all(|(a, b)| a.is_top() || b.is_top() || a.accepts(b))
                     } else if module == amodule {
                         // A base is acceptable where a derived class is wanted,
                         // but only within one table: the chain is a walk through
@@ -2366,6 +2481,25 @@ impl Type {
                     } else {
                         false
                     }
+                }
+                _ => false,
+            },
+            Type::Enum {
+                id, args, module, ..
+            } => match actual {
+                Type::Any => true,
+                Type::Enum {
+                    id: aid,
+                    args: aargs,
+                    module: amodule,
+                    ..
+                } => {
+                    module == amodule
+                        && id == aid
+                        && args
+                            .iter()
+                            .zip(aargs.iter())
+                            .all(|(a, b)| a.is_top() || b.is_top() || a.accepts(b))
                 }
                 _ => false,
             },
@@ -2436,6 +2570,9 @@ impl Type {
     pub fn accepts_value(&self, actual: &Type, cv: Option<&ConstValue>) -> bool {
         match self {
             Type::Pattern(p) => {
+                if let Pred::Quant(q, inner) = &p.pred {
+                    return quant_holds(*q, inner, actual);
+                }
                 return match cv {
                     Some(value) => p.check(value),
                     None => match actual {

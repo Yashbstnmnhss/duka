@@ -6,7 +6,7 @@ use crate::parser::ast::{
     TypeFnParam,
 };
 use duka_shared::constants::cpar;
-use duka_shared::types::{BinOp, DukaGenerator, UnOp};
+use duka_shared::types::DukaGenerator;
 use duka_shared::value::ConstValue;
 
 pub mod doc;
@@ -266,43 +266,13 @@ impl DebugTranspiler {
                 self.gen_func_body(func_body, false)?;
             }
             NodeKind::Unary(expr, un_op) => {
-                self.emit(match un_op {
-                    UnOp::Length => "#",
-                    UnOp::Not => "not ",
-                    UnOp::BitNot => "~",
-                    UnOp::Minus => "-",
-                });
+                self.emit(un_op.name());
                 self.gen_expr(*expr)?;
             }
             NodeKind::Binary(a, b, bin_op) => {
                 self.gen_expr(*a)?;
                 self.emit(" ");
-                self.emit(match bin_op {
-                    BinOp::Add => "+",
-                    BinOp::Sub => "-",
-                    BinOp::Multiply => "*",
-                    BinOp::Divide => "/",
-                    BinOp::IDivide => "//",
-                    BinOp::Mod => "%",
-                    BinOp::Pow => "^",
-                    BinOp::And => "and",
-                    BinOp::Or => "or",
-                    BinOp::Xor => "xor",
-                    BinOp::Equal => "==",
-                    BinOp::NotEqual => "!=",
-                    BinOp::Greater => ">",
-                    BinOp::Less => "<",
-                    BinOp::GreaterEqual => ">=",
-                    BinOp::LessEqual => "<=",
-                    BinOp::BitAnd => "&",
-                    BinOp::BitOr => "|",
-                    BinOp::BitXor => "^",
-                    BinOp::ShiftL => "<<",
-                    BinOp::ShiftR => ">>",
-                    BinOp::Concat => "..",
-                    BinOp::Pipeline(_) => "|>",
-                    BinOp::PipelineL => "<|",
-                });
+                self.emit(bin_op.name());
                 self.emit(" ");
                 self.gen_expr(*b)?;
             }
@@ -515,7 +485,7 @@ impl DebugTranspiler {
                     |st, p| {
                         match p {
                             TypeFnParam::Name(n, _)
-                            | TypeFnParam::Kinded(n, _, _)
+                            | TypeFnParam::Kinded(n, _, _, _)
                             | TypeFnParam::Typed(n, _, _) => st.emit(&n.0),
                             TypeFnParam::Var(_, Some(n)) => st.emit(&format!("...{}", n.0)),
                             TypeFnParam::Var(_, None) => st.emit("..."),
@@ -537,7 +507,7 @@ impl DebugTranspiler {
                     |st, p| {
                         match p {
                             TypeFnParam::Name(n, _)
-                            | TypeFnParam::Kinded(n, _, _)
+                            | TypeFnParam::Kinded(n, _, _, _)
                             | TypeFnParam::Typed(n, _, _) => st.emit(&n.0),
                             TypeFnParam::Var(_, Some(n)) => st.emit(&format!("...{}", n.0)),
                             TypeFnParam::Var(_, None) => st.emit("..."),

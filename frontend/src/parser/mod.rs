@@ -3,19 +3,19 @@ use std::sync::Arc;
 use duka_syntax::{KIND_STMT, KIND_TOKEN_BASE, Kind, SyntaxTree, TextRange};
 
 use ast::{
-    AttrTypedName, Attrs, BangCollected, Block, DukaChunk, Expr, Field, FuncBody, FunctionSig, If,
-    IfClause, Linq, LinqClause, Match, MatchClause, Name, Node, NodeKind, ObjectDef,
-    ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm, PatternDesc, PatternFieldTerm,
-    PatternTerm, ReturnAnnotation, Stmt, TypeDesc, TypeFnParam, get_binop_info, get_logicop_info,
-    get_patop_info, has_attr,
+    AttrTypedName, Attrs, BangCollected, Block, DukaChunk, EnumDef, EnumVariant, Expr, Field,
+    FuncBody, FunctionSig, If, IfClause, Linq, LinqClause, Match, MatchClause, Name, Node,
+    NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm, PatternDesc,
+    PatternFieldTerm, PatternTerm, ReturnAnnotation, Stmt, TypeDesc, TypeFnParam, get_binop_info,
+    get_logicop_info, get_patop_info, has_attr,
 };
 use duka_shared::{
     config::DukaParserConfig,
     constants::{catt, clex, cpar, ctype},
-    dtype::{CmpOp, KindShape, Type},
+    dtype::{CmpOp, KindShape, Quant, Type},
     errors::{DukaLexerError, DukaParserError, DukaSpannedError, Span},
     types::{
-        DukaParser, Fact, Goal, LogicDatabase, LogicOp, Query, QueryCount, Rule, SourceInfo,
+        BinOp, DukaParser, Fact, Goal, LogicDatabase, LogicOp, Query, QueryCount, Rule, SourceInfo,
         Spanned, SysCall, Term, TokenStream, UnOp,
     },
     utils::{MultiPeekable, MultiPeekableExtension, OrError, TryDo},
@@ -277,6 +277,7 @@ pub struct IncrementalParseCache {
     tree: Option<SyntaxTree>,
 }
 
+#[inline]
 pub(crate) fn token_kind_code(kind: &TokenKind) -> Kind {
     KIND_TOKEN_BASE + kind.disc()
 }
@@ -971,7 +972,7 @@ impl Parser<Token> {
                 TokenKind::Local | TokenKind::Global => {
                     self.def([].into())?
                 }
-                TokenKind::Function | TokenKind::Object => {
+                tk if tk.is_define() => {
                     self.def([].into())?
                 }
                 TokenKind::If => {
@@ -1099,6 +1100,21 @@ impl Parser<Token> {
 
     fn where_pat_atom(&mut self) -> Result<PatternDesc, DukaSpannedError> {
         let start = self.current_span;
+        // `forall <pred>` / `exists <pred>` quantify over the base's elements.
+        let quant = match &self.peek_token(0)?.0 {
+            TokenKind::Ident(n) if n == "forall" => Some(Quant::ForAll),
+            TokenKind::Ident(n) if n == "exists" => Some(Quant::Exists),
+            _ => None,
+        };
+        if let Some(q) = quant {
+            self.next_token()?;
+            let inner = self.where_pat_atom()?;
+            return Ok(PatternDesc::Quant(
+                q,
+                Box::new(inner),
+                start + self.current_span,
+            ));
+        }
         if self.then(TokenKind::Not)? {
             let inner = self.where_pat_atom()?;
             return Ok(PatternDesc::Not(Box::new(inner), start + self.current_span));
@@ -1271,8 +1287,9 @@ impl Parser<Token> {
         } else if self.then(TokenKind::Global)? {
             true
         } else {
-            // an object declaration is always global, whatever prefix is written in front of it
-            matches!(self.peek_token(0)?.0, TokenKind::Object) || !self.config.var_default_local
+            // an object / enum declaration is always global, whatever prefix is written in front of it
+            matches!(self.peek_token(0)?.0, TokenKind::Object | TokenKind::Enum)
+                || !self.config.var_default_local
         }];
         self.pure_def(global, attrs)
     }
@@ -1281,6 +1298,8 @@ impl Parser<Token> {
     fn pure_def(&mut self, global: bool, attrs: Attrs) -> Result<NodeKind, DukaSpannedError> {
         Ok(oneof! {if self.then(TokenKind::Object)? {
             NodeKind::Object(Box::new(self.object(global, attrs)?))
+        } else if self.then(TokenKind::Enum)? {
+            NodeKind::Enum(Box::new(self.enum_(global, attrs)?))
         } else if self.then(TokenKind::Function)? {
             self.function(global, attrs)?
         } else if matches!(self.peek_token(0)?.0, TokenKind::LBrace | TokenKind::LBracket) {
@@ -1538,6 +1557,105 @@ impl Parser<Token> {
         } else {
             PatternFieldTerm::Array(self.match_array_pattern()?)
         }))
+    }
+
+    fn enum_(&mut self, global: bool, attrs: Attrs) -> Result<EnumDef, DukaSpannedError> {
+        let name = self.must_ident()?;
+
+        let type_params = self.opt_ty_par_def_list()?;
+
+        let mut variants = between!(self:
+            try[vec![]] opt(self.enum_variant_list())[vec![]]
+            in LParen, RParen
+        );
+
+        loop {
+            match self.peek_token(0)?.0 {
+                TokenKind::End => break,
+                TokenKind::Comma | TokenKind::SemiColon => {
+                    self.next_token()?;
+                }
+                _ => variants.push(self.enum_variant()?),
+            }
+        }
+        self.must_token(TokenKind::End)?;
+
+        Ok(EnumDef {
+            global,
+            attrs,
+            name,
+            type_params: type_params.into(),
+            variants: variants.into(),
+        })
+    }
+
+    fn enum_variant_list(&mut self) -> Result<Vec<EnumVariant>, DukaSpannedError> {
+        let mut res = vec![self.enum_variant()?];
+        while self.then(TokenKind::Comma)? {
+            res.push(self.enum_variant()?);
+        }
+        Ok(res)
+    }
+
+    fn enum_payload_types(&mut self) -> Result<Vec<Param>, DukaSpannedError> {
+        let mut res = vec![];
+        let saved = self.in_type_args;
+        self.in_type_args = true;
+        let result = (|| {
+            loop {
+                let ty = self.parse_annotated(0)?;
+                let n = format!("_v{}", res.len());
+                res.push(Param::Named((n, self.current_span), Some(ty), None));
+                if self.then(TokenKind::Comma)? {
+                    continue;
+                }
+                break;
+            }
+            Ok(res)
+        })();
+        self.in_type_args = saved;
+        result
+    }
+
+    fn enum_payload_fields(&mut self) -> Result<Vec<Param>, DukaSpannedError> {
+        let mut res = vec![];
+        loop {
+            let name = self.must_ident()?;
+            self.must_token(TokenKind::Colon)?;
+            let ty = self.parse_annotated(0)?;
+            res.push(Param::Named(name, Some(ty), None));
+            if self.then(TokenKind::Comma)? {
+                continue;
+            }
+            break;
+        }
+        Ok(res)
+    }
+
+    fn enum_variant(&mut self) -> Result<EnumVariant, DukaSpannedError> {
+        let name = self.must_ident()?;
+        let (params, named) = match self.peek_token(0)?.0 {
+            TokenKind::LParen => (
+                between!(self:
+                    try[vec![]] opt(self.enum_payload_types())[vec![]]
+                    in LParen, RParen
+                ),
+                false,
+            ),
+            TokenKind::LBrace => (
+                between!(self:
+                    try[vec![]] opt(self.enum_payload_fields())[vec![]]
+                    in LBrace, RBrace
+                ),
+                true,
+            ),
+            _ => {
+                let value =
+                    opt![self then Assign: { Some(Box::new(must!(self.expr())?)) } else: None];
+                return Ok(EnumVariant::Field(name, value));
+            }
+        };
+        Ok(EnumVariant::Function(name, params.into(), named))
     }
 
     fn object(&mut self, global: bool, attrs: Attrs) -> Result<ObjectDef, DukaSpannedError> {
@@ -2245,15 +2363,12 @@ impl Parser<Token> {
     /// Whether the token after an attribute run starts a declaration that can
     /// carry it.
     fn attr_run_feeds_decl(&mut self) -> Result<bool, DukaSpannedError> {
-        Ok(matches!(
-            self.peek_token(0)?.0,
-            TokenKind::Export
-                | TokenKind::Local
-                | TokenKind::Global
-                | TokenKind::Function
-                | TokenKind::Object
-                | TokenKind::Type
-        ))
+        let tk = &self.peek_token(0)?.0;
+        Ok(tk.is_define()
+            || matches!(
+                tk,
+                TokenKind::Export | TokenKind::Local | TokenKind::Global | TokenKind::Type
+            ))
     }
 
     #[inline(always)]
@@ -3532,11 +3647,12 @@ impl Parser<Token> {
     }
 
     fn try_kind_shape(&mut self) -> Result<Option<(KindShape, Span)>, DukaSpannedError> {
-        let shape = match &self.peek_token(0)?.0 {
+        let shape = oneof! { match &self.peek_token(0)?.0 {
             TokenKind::Object => Some(KindShape::Object),
+            TokenKind::Enum => Some(KindShape::Enum),
             TokenKind::Ident(name) => KindShape::from_name(name),
             _ => None,
-        };
+        }};
         let Some(shape) = shape else {
             return Ok(None);
         };
@@ -3568,13 +3684,47 @@ impl Parser<Token> {
     fn try_type_atom(&mut self) -> Result<Option<TypeDesc>, DukaSpannedError> {
         // `where(...)` is a standalone pattern value. It is an atom like `int`;
         // `&` later attaches it to a base type.
+        // `not where(...)` negates a standalone pattern, the same unary algebra
+        // unit has. Only a `where(...)` operand is accepted here so a value-level
+        // `not` elsewhere keeps its own meaning.
+        if self.then(TokenKind::Not)? && matches!(&self.peek_token(0)?.0, TokenKind::Where) {
+            let start = self.current_span;
+            let operand = must!(self.try_type_atom())?;
+            let span = start + self.current_span;
+            let node = Node(
+                NodeKind::Unary(Box::new(Node(NodeKind::TypeLit(operand), span)), UnOp::Not),
+                span,
+            );
+            return self.finish_member(TypeDesc::Expr(Box::new(node)));
+        }
         if self.then(TokenKind::Where)? {
             let start = self.current_span;
             self.must_token(TokenKind::LParen)?;
             let pred = self.where_pat()?;
             self.must_token(TokenKind::RParen)?;
             let span = start + self.current_span;
-            return self.finish_member(TypeDesc::Pattern(Box::new(pred), span));
+            let mut atom = TypeDesc::Pattern(Box::new(pred), span);
+            // A chain of `and`/`or` over standalone patterns composes them the
+            // same way it composes values. Only `where(...)` starts this: other
+            // type atoms keep their usual operators.
+            while matches!(&self.peek_token(0)?.0, TokenKind::And | TokenKind::Or) {
+                let op = if self.then(TokenKind::And)? {
+                    BinOp::And
+                } else {
+                    self.next_token()?;
+                    BinOp::Or
+                };
+                let rhs = must!(self.try_type_atom())?;
+                let rhs_span = rhs.span().unwrap_or_default();
+                let full = span + rhs_span;
+                let left = Node(NodeKind::TypeLit(atom), full);
+                let right = Node(NodeKind::TypeLit(rhs), full);
+                atom = TypeDesc::Expr(Box::new(Node(
+                    NodeKind::Binary(Box::new(left), Box::new(right), op),
+                    full,
+                )));
+            }
+            return self.finish_member(atom);
         }
         if self.then(TokenKind::Type)? {
             let ty_span = self.current_span;
@@ -3585,18 +3735,18 @@ impl Parser<Token> {
                 self.must_token(TokenKind::RParen)?;
                 return self.finish_member(TypeDesc::TypeOf(Box::new(expr), start_span + end));
             }
-            let (params, body) = if self.then(TokenKind::Fn)? {
+            let (params, body) = oneof! { if self.then(TokenKind::Fn)? {
                 self.type_fn()?
             } else if self.then(TokenKind::Function)? {
                 self.type_function()?
             } else if self.kinding_context {
                 if let Some((shape, span)) = self.try_kind_shape()? {
-                    let args = if matches!(self.peek_token(0)?.0, TokenKind::Less) {
+                    let args = opt![if matches!(self.peek_token(0)?.0, TokenKind::Less) {
                         self.next_token()?;
                         self.ty_par_list()?
                     } else {
                         vec![]
-                    };
+                    }];
                     return self.finish_member(TypeDesc::ShapeTypeKind(
                         shape,
                         args.into_boxed_slice(),
@@ -3610,8 +3760,29 @@ impl Parser<Token> {
                     got,
                     expected: "fn, function, or ( after type".into(),
                 }));
-            };
+            }};
             return self.finish_member(TypeDesc::FnLit(params, Box::new(body)));
+        }
+
+        if self.config.type_annotations
+            && matches!(self.peek_token(0)?.0, TokenKind::Object | TokenKind::Enum)
+        {
+            let is_enum = matches!(self.peek_token(0)?.0, TokenKind::Enum);
+            self.next_token()?;
+
+            let (name, span) = self.must_ident()?;
+            let args = if self.peek_token(0)?.0 == TokenKind::Less {
+                self.next_token()?;
+                self.ty_par_list()?.into_boxed_slice()
+            } else {
+                [].into()
+            };
+            return self.finish_member(TypeDesc::Qualified(
+                is_enum,
+                name.into_boxed_str(),
+                args,
+                span,
+            ));
         }
 
         // oneof
@@ -3918,6 +4089,36 @@ impl Parser<Token> {
     fn finish_member(&mut self, ty: TypeDesc) -> Result<Option<TypeDesc>, DukaSpannedError> {
         let mut ty = ty;
         loop {
+            // A type-position call can be chained: `Make()(x)` applies the type
+            // closure returned by `Make` to `x`. Only a call expression can be
+            // called again; other shapes keep their existing meaning of `(`.
+            let chainable = matches!(&ty, TypeDesc::Expr(e) if matches!(e.0, NodeKind::Call(..)));
+            if chainable && self.peek_token(0)?.0 == TokenKind::LParen {
+                let start = self.current_span;
+                let saved = self.config.default_nonnilable;
+                self.config.default_nonnilable = true;
+                let args = between!(self:
+                    must opt({
+                        Ok(list!(self:
+                            by Comma separate (self.parse_type_annotation())
+                            nonempty
+                        ))
+                    })[vec![]]
+                    in LParen, RParen
+                );
+                self.config.default_nonnilable = saved;
+                let span = start + self.current_span;
+                let callee = match &ty {
+                    TypeDesc::Expr(e) => e.clone(),
+                    _ => unreachable!("chainable"),
+                };
+                let args = args
+                    .into_iter()
+                    .map(|a| Node(NodeKind::TypeLit(a), span))
+                    .collect();
+                ty = TypeDesc::Expr(Box::new(Node(NodeKind::Call(callee, args), span)));
+                continue;
+            }
             oneof! {
                 let (member, span) = if self.then(TokenKind::Dot)? {
                     let (member, member_span) = match self.peek_token(0)? {

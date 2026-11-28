@@ -325,9 +325,32 @@ local instance: A = A.new() -- type is object
 local parent: B = instance  -- upcast
 ```
 
+To clarify a object type when there is an ambiguity, you can use `object Name<...>` to implicitly refer a object type `Name` with its generics (if given)
+
+The kind of object type is `type object`.
+
 See [objects](../objects).
 
-## `Self`
+## Enum type
+
+```duka
+enum A
+    Ok(int)
+    Err(string)
+end
+```
+
+```duka
+local variant: A = A.Ok(1)
+```
+
+To clarify an enum type when there is an ambiguity, you can use `enum Name<...>` to implicityly refer an enum type `Name` with its generics (if given)
+
+The kind of enum type is `type enum`.
+
+See [enums](../enums).
+
+## `Self` type
 
 Inside an object declaration or a table type (a record `{ ... }`), `Self`
 names the type that encloses the annotation: the class for an object, the table

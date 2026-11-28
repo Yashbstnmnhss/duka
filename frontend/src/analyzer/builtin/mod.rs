@@ -15,7 +15,7 @@ use crate::analyzer::builtin::arg::{TypeResult, plain};
 use crate::analyzer::modules::ModuleMap;
 use crate::analyzer::objects::ObjectType;
 use crate::analyzer::tyval::{
-    TypeLeaf, TypeValue, TypeValueExt, brand_value, is_typefn_value, unit_value,
+    TypeLeaf, TypeValue, TypeValueExt, brand_value, has_typefn_value, unit_value,
 };
 
 pub mod arg;
@@ -1321,8 +1321,8 @@ duka_builtin_type_def! {
         #[duka_builtin(doc = "Get the kind of given type", count = 1)]
         fn KindOf(v: Box<[TypeValue]>) -> TypeResult {
             plain(tv!(Type::Literal(ConstValue::String(
-                if is_typefn_value(&v[0]) {
-                    Kind::TypeFn(Some(Box::new(v[0].clone()))).simple_name_of().into_bytes().into_boxed_slice()
+                if has_typefn_value(&v[0]) {
+                    Kind::<duka_shared::dtype::NoExt>::TypeFn(None).simple_name_of().into_bytes().into_boxed_slice()
                 } else {
                     match v[0].to_type() {
                         Ty::Literal(cv) => Kind::LiteralType(cv.type_of()),

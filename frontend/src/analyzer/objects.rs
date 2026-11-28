@@ -45,6 +45,22 @@ pub struct ObjectType {
     pub decl_span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariantInfo {
+    pub name: Box<str>,
+    pub span: Span,
+    pub params: Option<Box<[TypeDesc]>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumType {
+    pub name: Box<str>,
+    pub global: bool,
+    pub type_params: Box<[Box<str>]>,
+    pub variants: Box<[EnumVariantInfo]>,
+    pub decl_span: Span,
+}
+
 /// Whether `target` is anywhere above `from` in the class table.
 ///
 /// `Type::Object.base` is an `ObjectId` -- an index into one analysis's own

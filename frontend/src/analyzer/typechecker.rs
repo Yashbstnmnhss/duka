@@ -26,7 +26,7 @@ use crate::analyzer::{BindingKind, BuiltinRules, GenericBinding, ModuleType, att
 use crate::solver;
 use crate::{
     analyzer::{
-        AnalyzerData, CallResults, InlineTypeFn, TypeFn, Visit, Visitor,
+        AnalyzerData, CallResults, EnumType, InlineTypeFn, TypeFn, Visit, Visitor,
         eval::{EvalCtx, EvalCtxInit},
         modules::DukaSourceProvider,
         objects::{self, MethodLink, ObjectMethod, ObjectType},
@@ -480,6 +480,65 @@ fn class_named(checker: &TypeCheckerCtx<'_>, name: &str) -> Option<Type> {
     })
 }
 
+fn enum_named(checker: &mut TypeCheckerCtx<'_>, name: &str) -> Option<Type> {
+    let id = checker.env.enums.iter().position(|e| &*e.name == name)?;
+    let e = &checker.env.enums[id];
+    let names: Vec<&str> = e.type_params.iter().map(|n| &**n).collect();
+    let value = Type::Enum {
+        id,
+        name: e.name.clone(),
+        args: e
+            .type_params
+            .iter()
+            .enumerate()
+            .map(|(i, _)| Type::Var(i))
+            .collect(),
+        module: checker.env.module.clone(),
+    };
+    let vars: Vec<TypeVar> = e
+        .type_params
+        .iter()
+        .map(|n| TypeVar {
+            name: n.clone(),
+            ..Default::default()
+        })
+        .collect();
+    let fields = e
+        .variants
+        .iter()
+        .map(|v| {
+            let ty = match &v.params {
+                None => Type::Enum {
+                    id,
+                    name: e.name.clone(),
+                    args: vec![Type::Any; e.type_params.len()].into(),
+                    module: checker.env.module.clone(),
+                },
+                Some(params) => {
+                    let params = params
+                        .iter()
+                        .map(|p| {
+                            let n = normalize_generic_names(p, &names);
+                            to_vars(&checker.resolve_type_quiet(&n), &names)
+                        })
+                        .collect();
+                    Type::Function(Some(FunctionType {
+                        params,
+                        returns: [value.clone()].into(),
+                        type_vars: vars.clone().into(),
+                        ..Default::default()
+                    }))
+                }
+            };
+            (
+                ConstValue::String(v.name.as_bytes().to_vec().into()),
+                Box::new(ty),
+            )
+        })
+        .collect();
+    Some(Type::TypeTable(fields, None))
+}
+
 /// Where a `do` block was written, which is what its gathered value is keyed by.
 ///
 /// A block has no span of its own, so this is the span of its last statement --
@@ -529,6 +588,7 @@ struct CtxEnv<'a> {
     source: Arc<SourceInfo>,
     viewer: SymbolTableViewer<'a>,
     objects: &'a [ObjectType],
+    enums: &'a [EnumType],
     /// Which class each method's body belongs to, and whether it is static, so
     /// `Self` is that class inside it. A static method has no `self` value, but
     /// `Self` still names the class it was declared on.
@@ -894,6 +954,7 @@ impl<'a> TypeCheckerCtx<'a> {
                 source,
                 viewer: SymbolTableViewer::new(&data.1.symbols),
                 objects: &data.1.objects,
+                enums: &data.1.enums,
                 method_owner: data
                     .1
                     .objects
@@ -1086,6 +1147,12 @@ impl<'a> TypeCheckerCtx<'a> {
                 Some(snap) => parts.push(self.snapshot_fact(snap, &join.entry, &name)),
                 None => parts.push(self.snapshot_fact(&join.entry, &join.entry, &name)),
             }
+            // A branch can leave a name as a refinement of what another branch
+            // left it as: `if x ~= 1` gives `∉{1}` in the then branch and the
+            // undecorated type in the else. Their join is the wider one, not a
+            // union of a type and its own subtype -- keeping both would leak a
+            // bogus `p | p-refined` into every later use of the name.
+            let parts = collapse_subsumed(parts, |a, b| self.accepts(a, b));
             let joined = Type::from_union_kept(parts);
             if joined == Type::Never {
                 continue;
@@ -1461,6 +1528,7 @@ impl<'a> TypeCheckerCtx<'a> {
                         type_fns: self.env.type_fns,
                         inline_type_fns: self.env.inline_type_fns,
                         objects: self.env.objects,
+                        enums: self.env.enums,
                         aliases: self.env.aliases,
                         type_values: self.env.type_values,
                         results: self.env.call_cache.clone(),
@@ -1473,7 +1541,18 @@ impl<'a> TypeCheckerCtx<'a> {
                     let report_span = self.report_span;
                     let mut hook = |t: &TypeDesc| match t {
                         TypeDesc::TypeOf(expr, _) => Some(tv!(self.infer_expr(expr))),
-                        TypeDesc::Named(name, _) => self.lookup_type(name).map(tv),
+                        TypeDesc::Named(name, _) => {
+                            if self
+                                .env
+                                .viewer
+                                .lookup_type(name)
+                                .is_some_and(|s| s.symbol_type.is_enum())
+                            {
+                                None
+                            } else {
+                                self.lookup_type(name).map(tv)
+                            }
+                        }
                         _ => None,
                     };
                     let mut ev = EvalCtx::new(init)
@@ -1559,6 +1638,11 @@ impl<'a> TypeCheckerCtx<'a> {
             TypeDesc::SelfType(_) | TypeDesc::Pattern(_, _) => {}
             TypeDesc::Named(name, span) => {
                 self.check_type_name(name, *span, bound);
+            }
+            TypeDesc::Qualified(_, _, args, _) => {
+                for arg in args.iter() {
+                    self.check_type_names_with(arg, bound);
+                }
             }
             TypeDesc::Splice(inner, _) => {
                 self.check_type_names_with(inner, bound);
@@ -1821,6 +1905,7 @@ impl<'a> TypeCheckerCtx<'a> {
             type_fns: self.env.type_fns,
             inline_type_fns: self.env.inline_type_fns,
             objects: self.env.objects,
+            enums: self.env.enums,
             aliases: self.env.aliases,
             type_values: self.env.type_values,
             results: self.env.call_cache.clone(),
@@ -1857,6 +1942,7 @@ impl<'a> TypeCheckerCtx<'a> {
             type_fns: self.env.type_fns,
             inline_type_fns: self.env.inline_type_fns,
             objects: self.env.objects,
+            enums: self.env.enums,
             aliases: self.env.aliases,
             type_values: self.env.type_values,
             results: self.env.call_cache.clone(),
@@ -1881,22 +1967,19 @@ impl<'a> TypeCheckerCtx<'a> {
                     .params()
                     .iter()
                     .map(|p| match p {
-                        TypeFnParam::Typed((_, _), t, _) => t.to_string(),
-                        _ => "any".to_owned(),
+                        TypeFnParam::Name((n, _), _) => n.to_string(),
+                        TypeFnParam::Typed((n, _), t, _) => format!("{}: {}", n, t),
+                        TypeFnParam::Kinded((n, _), k, _, _) => format!("{}: {}", n, k),
+                        TypeFnParam::Var(_, Some((n, _))) => format!("...{}", n),
+                        TypeFnParam::Var(..) => "...".to_owned(),
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                let ret = c
-                    .return_annotation()
-                    .as_ref()
-                    .map(|r| {
-                        r.tys
-                            .iter()
-                            .map(|t| t.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
+                let ret = crate::analyzer::tyval::closure_return(c)
+                    .into_iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let arrow = if ret.is_empty() { "" } else { " -> " };
                 Some(format!("type fn({params}){arrow}{ret}"))
             }
@@ -2243,6 +2326,14 @@ pub fn normalize_generic_names(tv: &TypeDesc, names: &[&str]) -> TypeDesc {
         | TypeDesc::Splice(..)
         | TypeDesc::SelfType(_)
         | TypeDesc::Pattern(..) => tv.clone(),
+        TypeDesc::Qualified(is_enum, name, args, span) => TypeDesc::Qualified(
+            *is_enum,
+            name.clone(),
+            args.iter()
+                .map(|a| normalize_generic_names(a, names))
+                .collect(),
+            *span,
+        ),
         // a name in a type-level expression is a parameter too, and leaving it
         // alone would resolve it to `any` at every use
         TypeDesc::Expr(expr) => {
@@ -3094,7 +3185,8 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         }
                     }
 
-                    let lowered = class_named(self, name.as_str());
+                    let lowered = class_named(self, name.as_str())
+                        .or_else(|| enum_named(self, name.as_str()));
                     match declared.or(lowered) {
                         Some(ty) => {
                             // a declaration with no value holds `nil`, so the
@@ -3382,7 +3474,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             NodeKind::TypeAlias((_, span), ty) => {
                 let resolved = self.resolve_type(ty);
                 let display = self.resolve_userdata_display(ty).unwrap_or_else(|| {
-                    if resolved == Type::Any {
+                    if resolved == Type::Any || resolved == Type::Function(None) {
                         self.resolve_display(ty)
                             .unwrap_or_else(|| resolved.to_string())
                     } else {
@@ -4390,6 +4482,17 @@ impl TypeCheckerCtx<'_> {
             // a record keeps its own slot, and an undecided value has nothing to
             // say about one either
             Type::TypeTable(fields, _) => Type::TypeTable(fields, mt.map(Box::new)),
+            Type::Enum {
+                id,
+                name,
+                args,
+                module,
+            } => Type::Enum {
+                id,
+                name,
+                args,
+                module,
+            },
             // a label says nothing about the metatable, so it is set on the
             // value underneath and the label is kept
             Type::Brand(b) => {
@@ -4666,6 +4769,9 @@ impl TypeCheckerCtx<'_> {
 
     fn meta_result(&mut self, ty: &Type, name: &str, span: Span) -> Option<Type> {
         let ty = ty.base();
+        if ty.is_enum() && name == MetaMethod::Call.name() {
+            return Some(ty.clone());
+        }
         if let Type::Union(ts) = ty {
             return ts.iter().find_map(|t| self.meta_result(t, name, span));
         }
@@ -6258,6 +6364,15 @@ impl TypeCheckerCtx<'_> {
                             .with_objects(self.env.objects)
                             .with_fn_types(self.env.strict.fn_types);
                         let actuals = self.literal_actuals(&ft.params, &arg_types, args, &vars);
+                        self.constrain_arguments(
+                            &ft,
+                            &arg_types,
+                            args_var_arg.as_deref(),
+                            args,
+                            &vars,
+                            &mut solver,
+                            call_span,
+                        );
                         let solution = solver.solve(given, call_span);
                         self.report_solution(solution);
                         if let Some(decl) = &decl {
@@ -6302,6 +6417,9 @@ impl TypeCheckerCtx<'_> {
                 let (name, name_span) = (String::from(name), *name_span);
                 if name == csugar::NEW_FUNC
                     && let Some(obj) = self.receiver_object(receiver)
+                    && self
+                        .object_class(&obj)
+                        .is_some_and(|c| c.type_params.is_empty())
                 {
                     // a factory hands back the class it was read off, whatever
                     // module declared it -- and the arguments are the ones its
@@ -6431,6 +6549,9 @@ impl TypeCheckerCtx<'_> {
         }
         let member = self.member_type(&recv, name);
         let Some(ft) = Self::as_function(&member) else {
+            if let Some(ret) = self.meta_result(&member, MetaMethod::Call.name(), name_span) {
+                return Some((vec![ret], None));
+            }
             if !callable_shape_unknown(&member) {
                 let shown = self.display_type(&member);
                 self.err(DukaSemanticError::NotCallable(shown.into()), name_span);
@@ -6838,6 +6959,17 @@ pub(crate) fn substitute_params(ty: &Type, subst: &HashMap<Box<str>, Type>) -> T
             module: module.clone(),
             mt: mt.as_deref().map(|m| Box::new(substitute_params(m, subst))),
         },
+        Type::Enum {
+            id,
+            name,
+            args,
+            module,
+        } => Type::Enum {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(|t| substitute_params(t, subst)).collect(),
+            module: module.clone(),
+        },
         Type::Function(Some(ft)) => Type::Function(Some(FunctionType {
             params: ft
                 .params
@@ -7166,6 +7298,7 @@ fn type_has_pattern(ty: &Type) -> bool {
     match ty {
         Type::Pattern(_) => true,
         Type::Array(Some(inner)) => type_has_pattern(inner),
+        Type::TypeTable(fields, _) => fields.iter().any(|(_, v)| type_has_pattern(v)),
         Type::Union(us) => us.iter().any(type_has_pattern),
         Type::TypeTuple(items, rest) => {
             items.iter().any(type_has_pattern) || rest.as_deref().is_some_and(type_has_pattern)
@@ -7275,24 +7408,39 @@ fn negate_pattern(pat: &Pattern) -> Option<Type> {
             mul: -1.0,
             add: 0.0,
         },
-        Pred::Text(_) => return None,
+        Pred::Text(_) | Pred::Quant(..) => return None,
     };
     apply_pattern_linear(pat, pat.base.clone(), linear)
 }
 
 fn pattern_check_actual(expr: Option<&Expr>, inferred: &Type) -> Option<Type> {
-    let Node(NodeKind::Array(items), _) = expr? else {
-        return None;
-    };
-    let Type::TypeTuple(elems, rest) = inferred else {
-        return None;
-    };
-    let checked = items
-        .iter()
-        .zip(elems)
-        .map(|(e, ty)| literal_type(e).unwrap_or_else(|| ty.clone()))
-        .collect();
-    Some(Type::TypeTuple(checked, rest.clone()))
+    let Node(kind, _) = expr?;
+    match (kind, inferred) {
+        (NodeKind::Array(items), Type::TypeTuple(elems, rest)) => {
+            let checked = items
+                .iter()
+                .zip(elems)
+                .map(|(e, ty)| literal_type(e).unwrap_or_else(|| ty.clone()))
+                .collect();
+            Some(Type::TypeTuple(checked, rest.clone()))
+        }
+        (NodeKind::Table(fields), Type::TypeTable(tys, mt)) => {
+            let checked: Vec<_> = tys
+                .iter()
+                .map(|(k, ty)| {
+                    let lit = fields.iter().find_map(|f| match (f, k) {
+                        (Field::NameValue(n, v, _), ConstValue::String(k)) if n.0.as_bytes() == k.as_ref() => {
+                            literal_type(v)
+                        }
+                        _ => None,
+                    });
+                    (k.clone(), Box::new(lit.unwrap_or_else(|| (**ty).clone())))
+                })
+                .collect();
+            Some(Type::TypeTable(checked, mt.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// The type a `typeof` kind test proves, for the members that had no type to
@@ -7416,6 +7564,25 @@ fn cannot_mask_equality(t: &Type) -> bool {
         Type::Union(us) => us.iter().all(cannot_mask_equality),
         _ => false,
     }
+}
+
+/// Drops members of a union that another member accepts, keeping only the
+/// widest ones. `accepts(a, b)` means `a` is at least as wide as `b`, so when
+/// `a` accepts `b` the `b` adds nothing to the union. This is the join that a
+/// control-flow merge wants: a refinement and the type it refines merge to the
+/// latter, not to a union of the two.
+fn collapse_subsumed(types: Vec<Type>, accepts: impl Fn(&Type, &Type) -> bool) -> Vec<Type> {
+    let mut kept: Vec<Type> = vec![];
+    for t in types {
+        // If an existing member already covers this one, this one is redundant.
+        if kept.iter().any(|k| accepts(k, &t)) {
+            continue;
+        }
+        // If this one covers existing members, those become redundant.
+        kept.retain(|k| !accepts(&t, k));
+        kept.push(t);
+    }
+    kept
 }
 
 /// A type with one value removed.
@@ -11185,6 +11352,98 @@ local x: Apply(type fn() int) = 1
             errors.is_empty(),
             "a type function satisfies type fn: {errors:?}"
         );
+    }
+
+    #[test]
+    fn kind_of_type_and_kind_of_any_both_take_a_type_function() {
+        assert!(kind_errors(
+            "type function F(t: type) return int end\nlocal x: F(type fn(x) x?) = 1\n"
+        )
+        .is_empty());
+        assert!(kind_errors(
+            "type function F(t: any) return int end\nlocal x: F(type fn(x) x?) = 1\n"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn type_record_accepts_records_objects_and_tables() {
+        assert!(kind_errors(
+            "type function F(t: type record) return int end\nlocal x: F({ x: int }) = 1\n"
+        )
+        .is_empty());
+        assert!(kind_errors(
+            "object B x: int = 1 end\ntype function F(t: type record) return int end\nlocal x: F(B) = 1\n"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn type_array_accepts_a_tuple_literal() {
+        assert!(kind_errors(
+            "type function F(t: type array<int>) return int end\nlocal x: F([int]) = 1\n"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_nested_type_family_kind_checks_its_signature() {
+        assert!(kind_errors(
+            r#"
+type function Apply(f: type fn(int) int) return f(int) end
+local ok: Apply(type fn(x) x) = 1
+"#
+        )
+        .is_empty());
+        let errors = kind_errors(
+            r#"
+type function Apply(f: type fn(int) int) return f(int) end
+local bad: Apply(type fn(x) string) = 1
+"#,
+        );
+        assert!(message_contains(&errors, "type int"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_kind_bound_resolves_aliases_at_the_call_site() {
+        let errors = kind_errors(
+            r#"
+type Num = int
+type function F(t: Num) return int end
+local x: F(string) = 1
+"#,
+        );
+        assert!(message_contains(&errors, "expected int"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_type_function_kind_checks_the_closures_signature() {
+        let errors = kind_errors(
+            r#"
+type function Apply(f: type fn() int)
+    return 1
+end
+local ok: Apply(type fn() int) = 1
+local bad_return: Apply(type fn() string) = 1
+local bad_arity: Apply(type fn(x) int) = 1
+"#,
+        );
+        assert!(message_contains(&errors, "returning int"), "{errors:?}");
+        assert!(message_contains(&errors, "0 argument(s)"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_type_function_kind_requires_the_closures_arity() {
+        let errors = kind_errors(
+            r#"
+type function NeedOne(f: type fn(x) int)
+    return 1
+end
+local ok: NeedOne(type fn(x) x) = 1
+local bad: NeedOne(type fn() 1) = 1
+"#,
+        );
+        assert!(message_contains(&errors, "1 argument(s)"), "{errors:?}");
     }
 
     #[test]

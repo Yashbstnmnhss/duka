@@ -138,7 +138,7 @@ pub mod ctype {
 
     const_str!(UNIT_UD = "Unit");
     const_str!(BRAND_UD = "Brand");
-    const_str!(PATTERN_UD = "Pattern");
+    const_str!(PRED_UD = "Pred");
 
     const_str!(REQUIRE = "RequireType");
 
@@ -151,6 +151,8 @@ pub mod ctype {
     const_str!(TAB = "table");
     const_str!(ARR = "array");
     const_str!(OBJ = "object");
+    const_str!(ENUM = "enum");
+    const_str!(USERDATA = "userdata");
     const_str!(LIST = "list");
     const_str!(FUN = "function");
     const_str!(BOO = "bool");

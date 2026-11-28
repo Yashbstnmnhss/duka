@@ -71,6 +71,7 @@ doc! {
     for function: "function", "Define a function";
     for fn: "lambda function", "A lambda expression";
     for object: "object", "Define a object";
+    for enum: "enum", "Define an enum with variants";
     for in: "in", "Used in `for` loop and `linq!`";
     for match: "match", "Control flow based on pattern matching";
     for return: "return", "Return value(s) from function\nIt may be written anywhere in a block; whatever follows it is unreachable";
@@ -657,9 +658,9 @@ impl Display for DocType {
                     },
                 DocType::UserData(name) => {
                     if name.is_empty() {
-                        "userdata".to_owned()
+                        ctype::USERDATA.to_owned()
                     } else {
-                        (*name).to_owned()
+                        format!("{} {name}", ctype::USERDATA)
                     }
                 }
                 DocType::Bytes => ctype::STR.to_owned(),

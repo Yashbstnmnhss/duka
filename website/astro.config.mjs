@@ -74,6 +74,7 @@ export default defineConfig({
                         { label: 'Types', slug: 'language/types', badge: 'type' },
                         { label: 'Type context', slug: 'language/type-context', badge: 'type' },
                         { label: 'Objects', slug: 'language/objects' },
+                        { label: 'Enums', slug: 'language/enums' },
                         { label: 'Match', slug: 'language/match' },
                         { label: 'Macros & bang', slug: 'language/macros' },
                         { label: 'Modules', slug: 'language/modules' },
@@ -107,9 +108,7 @@ export default defineConfig({
                 },
                 {
                     label: 'C API',
-                    items: [
-                        { label: 'C plugins', slug: 'c/plugins', badge: 'native' },
-                    ],
+                    items: [{ label: 'C plugins', slug: 'c/plugins', badge: 'native' }],
                 },
             ],
         }),

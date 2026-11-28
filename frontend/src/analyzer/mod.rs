@@ -115,14 +115,16 @@ use crate::{
         },
     },
     parser::ast::{
-        Attrs, Block, DukaChunk, Expr, FuncBody, If, IfClause, Match, MatchClause, Node, NodeKind,
-        ObjectDef, ObjectProperty, Param, ParamMode, Path, PathSuffix, Stmt, TypeDesc, TypeFnParam,
+        Attrs, Block, DukaChunk, EnumDef, EnumVariant, Expr, FuncBody, If, IfClause, Match,
+        MatchClause, Node, NodeKind, ObjectDef, ObjectProperty, Param, ParamMode, Path, PathSuffix,
+        Stmt, TypeDesc, TypeFnParam,
         TypeParam, WhereClause, doc_text, has_attr,
     },
 };
 
 pub use objects::{
-    DeclaredTypeParam, MethodLink, ObjectMember, ObjectMethod, ObjectType, declared_type_params,
+    DeclaredTypeParam, EnumType, EnumVariantInfo, MethodLink, ObjectMember, ObjectMethod, ObjectType,
+    declared_type_params,
 };
 
 pub trait Visit {
@@ -308,6 +310,7 @@ pub struct InlineTypeFn {
 pub struct ScopeAnalysis {
     pub symbols: SymbolTable,
     pub objects: Vec<ObjectType>,
+    pub enums: Vec<EnumType>,
     pub type_fns: Vec<TypeFn>,
     pub inline_type_fns: Vec<InlineTypeFn>,
     pub aliases: Vec<(Box<str>, TypeDesc)>,
@@ -497,7 +500,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
             /// shape of the tokens around it.
             fn declare_record_fields(&mut self, ty: &TypeDesc, owner: usize) {
                 match ty {
-                    TypeDesc::Pattern(_, _) => {}
+                    TypeDesc::Pattern(_, _) | TypeDesc::Qualified(..) => {}
                     TypeDesc::Splice(inner, _) => self.declare_record_fields(inner, owner),
                     TypeDesc::TypeTable(fields) => {
                         for field in fields.iter() {
@@ -1199,6 +1202,7 @@ impl DukaAnalyzer for BasicAnalyzer {
 #[derive(Debug, Clone, Default)]
 pub struct AdaptedData {
     pub objects: Vec<ObjectDef>,
+    pub enums: Vec<EnumDef>,
     pub exports: Vec<Node>,
 }
 
@@ -1209,7 +1213,9 @@ impl AdaptedData {
         analysis: &mut ScopeAnalysis,
         source_info: Arc<SourceInfo>,
     ) -> Option<DukaSpannedError> {
-        let attr = seed_objects(analysis, &self.objects).err();
+        let attr = seed_objects(analysis, &self.objects)
+            .err()
+            .or_else(|| seed_enums(analysis, &self.enums).err());
         analysis.object_defs = self.objects;
         // The classes that were just pushed carry the name they extend and not the
         // link to it: `seed_objects` only knows what the rewrite recorded. Without
@@ -1285,6 +1291,7 @@ impl DukaAdapter for Adapter {
         (
             AdaptedData {
                 objects: desugar.objects().to_vec(),
+                enums: desugar.enums().to_vec(),
                 exports: ex.exported().to_vec(),
             },
             a.into_iter(),
@@ -1350,6 +1357,76 @@ pub fn seed_objects(
             members: members.into(),
             methods: methods.into(),
             decl_span: crate::analyzer::objects::object_span(od),
+        });
+    }
+    Ok(())
+}
+
+pub fn seed_enums(
+    analysis: &mut ScopeAnalysis,
+    enums: &[EnumDef],
+) -> Result<(), (AttrError, Span, String)> {
+    for ed in enums {
+        let id = analysis.enums.len();
+        let name = ed.name.0.clone().into_boxed_str();
+        let owner = analysis
+            .symbols
+            .declare_enum(name.clone(), ed.name.1, ed.global, id);
+        analysis
+            .symbols
+            .set_attributes(owner, attributes::from_attrs(&ed.attrs, AttrUsage::Object)?);
+        let variants = ed
+            .variants
+            .iter()
+            .map(|v| {
+                let (n, params) = match v {
+                    EnumVariant::Field(n, _) => (n, None),
+                    EnumVariant::Function(n, ps, named) => {
+                        let params = if *named {
+                            let fields = ps
+                                .iter()
+                                .filter_map(|p| match p {
+                                    crate::parser::ast::Param::Named(n, ty, _) => {
+                                        Some(crate::parser::ast::TypeField::new(
+                                            n.0.clone().into_boxed_str(),
+                                            n.1,
+                                            ty.clone().unwrap_or(TypeDesc::Pure(Type::Any)),
+                                        ))
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>();
+                            vec![TypeDesc::TypeTable(fields.into())]
+                        } else {
+                            ps.iter()
+                                .map(|p| match p {
+                                    crate::parser::ast::Param::Named(_, ty, _) => {
+                                        ty.clone().unwrap_or(TypeDesc::Pure(Type::Any))
+                                    }
+                                    _ => TypeDesc::Pure(Type::Any),
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        (n, Some(params.into_boxed_slice()))
+                    }
+                };
+                EnumVariantInfo {
+                    name: n.0.clone().into_boxed_str(),
+                    span: n.1,
+                    params,
+                }
+            })
+            .collect();
+        analysis.enums.push(EnumType {
+            name,
+            global: ed.global,
+            type_params: ed
+                .type_params
+                .iter()
+                .map(|TypeParam((n, _), ..)| n.clone().into_boxed_str())
+                .collect(),
+            variants,
+            decl_span: ed.name.1,
         });
     }
     Ok(())

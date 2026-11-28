@@ -781,6 +781,113 @@ return a
     .unwrap();
 }
 
+/// A closure returned by a type function can be called right away, without
+/// first binding it to a name.
+#[test]
+fn a_returned_type_closure_can_be_called_directly() {
+    simple_run_results(
+        r#"
+type function Make()
+    return type fn(x) x?
+end
+type function Apply()
+    return Make()(int)
+end
+local a: Apply() = 1
+return a
+"#,
+    )
+    .unwrap();
+    let err = simple_run(
+        r#"
+type function Make()
+    return type fn(x) x?
+end
+type function Apply()
+    return Make()(int)
+end
+local a: Apply() = "no"
+return a
+"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("int?"), "{err}");
+}
+
+/// A type annotation can call a type function inline, and the call can chain:
+/// `Make()(int)` applies the closure returned by `Make` directly in the type.
+#[test]
+fn a_type_annotation_can_chain_calls() {
+    simple_run_results(
+        r#"
+type function Make() return type fn(x) x? end
+type A = Make()(int)
+local a: A = 1
+return a
+"#,
+    )
+    .unwrap();
+    let err = simple_run(
+        r#"
+type function Make() return type fn(x) x? end
+type A = Make()(int)
+local a: A = "no"
+return a
+"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("int?"), "{err}");
+}
+
+/// A union can carry type closures alongside plain types, and applying the
+/// union applies each closure while keeping the other members.
+#[test]
+fn a_union_can_hold_and_apply_a_type_closure() {
+    simple_run_results(
+        r#"
+type U = (type fn(t) t?) | int
+type function Apply(f, t) return f(t) end
+type A = Apply(U, int)
+local a: A = 1
+return a
+"#,
+    )
+    .unwrap();
+    let err = simple_run(
+        r#"
+type U = (type fn(t) t?) | int
+type function Apply(f, t) return f(t) end
+type A = Apply(U, int)
+local a: A = "no"
+return a
+"#,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("int?"), "{err}");
+}
+
+/// A type closure captures the environment it was written in, so two calls to
+/// the same factory with different arguments yield different closures.
+#[test]
+fn a_type_closure_captures_its_environment() {
+    for (base, capture, expected) in [("Apply1", "1", "11"), ("Apply2", "2", "12")] {
+        let src = format!(
+            r#"
+type function Make(n)
+    return type fn(x) x + n
+end
+type function {base}()
+    return Make({capture})(10)
+end
+local a: {base}() = "x"
+return a
+"#
+        );
+        let err = simple_run(&src).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
 /// `and` and `or` read their operands as truth values, and the result is a
 /// boolean, which the language spells `bool` rather than `true` or `false`:
 /// the answer no longer depends on which operands produced it.
@@ -1794,4 +1901,47 @@ return x
         let message = err.to_string();
         assert!(message.contains(expected), "{message}");
     }
+}
+
+#[test]
+fn a_const_kind_guards_arithmetic_at_the_call_site() {
+    // A parameter declared `const number` promises a literal, which is what
+    // arithmetic in a type function body needs. A caller that passes a wide
+    // type instead is refused at the call, not inside the body.
+    simple_run(
+        r#"
+type function Inc(n: const number) return n + 1 end
+type A = Inc(3)
+local a: A = 4
+return a
+"#,
+    )
+    .unwrap();
+    let err = simple_run(
+        r#"
+type function Inc(n: const number) return n + 1 end
+type A = Inc(int)
+local a: A = 1
+"#,
+    )
+    .unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("expected a literal type"), "{message}");
+}
+
+#[test]
+fn non_concrete_arithmetic_operand_is_reported_at_its_span() {
+    let err = simple_run(
+        r#"
+type function F(x)
+    return x + 1
+end
+local a: F(int) = 1
+return a
+"#,
+    )
+    .unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("left operand is not a concrete type"), "{message}");
+    assert!(message.contains("3:5-3:17"), "operand span: {message}");
 }

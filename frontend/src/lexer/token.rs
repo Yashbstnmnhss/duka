@@ -28,7 +28,12 @@ pub enum TokenKind {
     Match,
     #[tag(keyword)]
     #[tag(sync)]
+    #[tag(define)]
     Object,
+    #[tag(keyword)]
+    #[tag(sync)]
+    #[tag(define)]
+    Enum,
     #[tag(keyword)]
     Extends,
     //RAGUS
@@ -52,6 +57,7 @@ pub enum TokenKind {
     Local,
     #[tag(keyword)]
     #[tag(sync)]
+    #[tag(define)]
     Function,
     #[tag(keyword)]
     Fn,

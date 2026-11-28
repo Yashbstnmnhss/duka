@@ -1,14 +1,5 @@
 //! Reading a pattern against a value.
-//!
-//! A pattern appears in three places -- `local { a } = e`, a `match` arm, and
-//! `where type [C, _] = T` -- and each of them used to read it apart on its own.
-//! They disagreed: a name took the whole value in one of them and its own place
-//! in another, so `type [C, _] = [V, T]` gave `C` the type `[V, T]`.
-//!
-//! So this is the one walk, and every place that has a pattern to read goes
-//! through it. What a pattern binds is decided here and nowhere else.
-
-use duka_shared::{constants::cpar, dtype::Type};
+use duka_shared::dtype::Type;
 
 use crate::parser::ast::{DestructingTableTerm, DestructingTerm, Destructuring, Name};
 
@@ -21,13 +12,6 @@ pub enum Bind {
     Ignored,
     /// `...`. Everything the pattern did not reach.
     Rest,
-}
-
-#[inline]
-/// The names `_` and `...` are written with. Neither binds anything, and a
-/// pattern that reads them as names would put a `_` in scope.
-pub fn is_placeholder(name: &str) -> bool {
-    matches!(name, cpar::DISCARD | "...")
 }
 
 /// What `pattern` binds, read against `value`.

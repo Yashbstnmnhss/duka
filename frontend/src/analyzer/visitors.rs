@@ -2,9 +2,10 @@ use super::AnalyzerData;
 use crate::analyzer::{VisitMut, Visitor, VisitorMut};
 use crate::parser::ast::{
     AttrTypedName, BangDoNode, Block, DestructingTableTerm, DestructingTerm, Destructuring,
-    DukaChunk, Expr, Field, FuncBody, If, IfClause, Linq, LinqClause, Match, MatchClause, Name,
-    Node, NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm,
-    PatternFieldTerm, PatternOp, PatternTerm, Stmt, TypeDesc, get_attr, has_attr,
+    DukaChunk, EnumDef, EnumVariant, Expr, Field, FuncBody, If, IfClause, Linq, LinqClause, Match,
+    MatchClause, Name, Node, NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm,
+    PatternFieldTerm, PatternOp, PatternTerm, ReturnAnnotation, Stmt, TypeDesc, TypeField, get_attr,
+    has_attr,
 };
 use duka_shared::constants::{MetaMethod, catt};
 use duka_shared::dtype::Type;
@@ -930,7 +931,7 @@ transformer! {
 }
 
 transformer! {
-    DesugarTransformer(objects: Vec<ObjectDef> = vec![]),
+    DesugarTransformer(objects: Vec<ObjectDef> = vec![], enums: Vec<EnumDef> = vec![]),
     fn visit_block(&mut self, block: &mut Block) {
         let stmts = std::mem::take(&mut block.0);
         let mut res = vec![];
@@ -969,6 +970,12 @@ transformer! {
                 } else {
                     self.desugar_object(*od, span)
                 };
+                adapting!(stmt <- Node(new_ek, span));
+            },
+            NodeKind::Enum(_) => {
+                adapting!(Node(NodeKind::Enum(ed), span) in stmt);
+                self.enums.push((*ed).clone());
+                let new_ek = self.desugar_enum(*ed, span);
                 adapting!(stmt <- Node(new_ek, span));
             },
             NodeKind::Destructing(..) => {
@@ -1056,7 +1063,9 @@ fn type_to_checker(ty: Type, target: Expr) -> NodeKind {
         Type::Coroutine => type_name_eq(target, ctype::COR),
         // a userdata answers with the name its payload carries
         Type::UserData { name, .. } => type_name_eq(target, name.as_ref()),
-        Type::Table(..) | Type::Object { .. } => type_name_eq(target, ctype::TAB),
+        Type::Table(..) | Type::Object { .. } | Type::Enum { .. } => {
+            type_name_eq(target, ctype::TAB)
+        }
         Type::Function(_) => type_name_eq(target, ctype::FUN),
         // 以下类型均不支持具体值比较
         Type::Param(_)
@@ -1076,6 +1085,10 @@ fn type_to_checker(ty: Type, target: Expr) -> NodeKind {
 impl DesugarTransformer {
     pub fn objects(&self) -> &[ObjectDef] {
         &self.objects
+    }
+
+    pub fn enums(&self) -> &[EnumDef] {
+        &self.enums
     }
 
     fn desugar_destruct(
@@ -1649,6 +1662,197 @@ impl DesugarTransformer {
         )
     }
 
+    fn enum_ty_desc(&self, name: &Name, type_params: &[crate::parser::ast::TypeParam]) -> TypeDesc {
+        let name_str = name.0.clone().into_boxed_str();
+        if type_params.is_empty() {
+            TypeDesc::Named(name_str, name.1)
+        } else {
+            let args = type_params
+                .iter()
+                .map(|crate::parser::ast::TypeParam((n, sp), ..)| {
+                    TypeDesc::Named(n.clone().into_boxed_str(), *sp)
+                })
+                .collect();
+            TypeDesc::Generic(name_str, args, name.1)
+        }
+    }
+
+    fn as_enum(&self, name: &Name, type_params: &[crate::parser::ast::TypeParam], value: Expr, span: Span) -> Expr {
+        let path = Path::Base(name!("as", span))
+            + PathSuffix::TypeArgs([self.enum_ty_desc(name, type_params)].into(), span);
+        Node(
+            NodeKind::Call(
+                boxed!(Node(NodeKind::Access(boxed!(path)), span)),
+                [value].into(),
+            ),
+            span,
+        )
+    }
+
+    fn enum_payload(&self, tag: &Name, value: Option<Expr>, span: Span) -> Expr {
+        let mut fields = vec![Field::NameValue(
+            name!("tag", span),
+            span * NodeKind::Literal(ConstValue::String(tag.0.as_bytes().to_vec().into())),
+            None,
+        )];
+        if let Some(value) = value {
+            fields.push(Field::NameValue(name!("value", span), value, None));
+        }
+        span * NodeKind::Table(fields.into())
+    }
+
+    fn desugar_enum(&self, r#enum: EnumDef, span: Span) -> NodeKind {
+        let EnumDef {
+            global,
+            name,
+            type_params,
+            variants,
+            ..
+        } = r#enum;
+        let table = attrname!(csugar::OBJECT_TABLE, span);
+        let table_path = table.0.0.clone();
+        let mut stmts: Vec<Stmt> = vec![span
+            * define!(local {table.clone()} = { span * NodeKind::Table([].into()) })];
+
+        for (idx, variant) in variants.into_vec().into_iter().enumerate() {
+            match variant {
+                EnumVariant::Field(vname, value) => {
+                    let payload = self.enum_payload(&vname, value.map(|v| *v), span);
+                    let cast = self.as_enum(&name, &type_params, payload, span);
+                    let local_name: AttrTypedName = attrname!(format!("_ev{idx}"), span);
+                    let local_path = local_name.0.0.clone();
+                    let call_body = FuncBody(
+                        [Param::Named(
+                            name!("self", span),
+                            Some(TypeDesc::Pure(Type::Any)),
+                            None,
+                        )]
+                        .into(),
+                        [].into(),
+                        None,
+                        [].into(),
+                        Box::new(Block(
+                            [return_!(
+                                [access!(boxed!(Path::Base(name!("self", span))), span)].into(),
+                                span
+                            )]
+                            .into(),
+                        )),
+                    );
+                    let meta = span * NodeKind::Table(
+                        [Field::NameValue(
+                            name!(MetaMethod::Call.name(), span),
+                            span * NodeKind::Function(call_body, [].into()),
+                            None,
+                        )]
+                        .into(),
+                    );
+                    stmts.push(span * define!(local {local_name.clone()} = {cast}));
+                    stmts.push(Node(
+                        NodeKind::Call(
+                            boxed!(access!(
+                                boxed!(Path::Base(name!("set_metatable", span))),
+                                span
+                            )),
+                            [
+                                access!(boxed!(Path::Base(local_path.clone())), span),
+                                meta,
+                            ]
+                            .into(),
+                        ),
+                        span,
+                    ));
+                    stmts.push(assign!(
+                        { Path::Base(table_path.clone()) + PathSuffix::Dot(vname) } = {
+                            access!(boxed!(Path::Base(local_path)), span)
+                        },
+                        span
+                    ));
+                }
+                EnumVariant::Function(vname, params, named) => {
+                    let params = params.into_vec();
+                    let (fn_params, value) = if named {
+                        let fields = params
+                            .iter()
+                            .filter_map(|p| match p {
+                                Param::Named(n, ty, _) => Some(TypeField::new(
+                                    n.0.clone().into_boxed_str(),
+                                    n.1,
+                                    ty.clone().unwrap_or(TypeDesc::Pure(Type::Any)),
+                                )),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let ty = TypeDesc::TypeTable(fields.into());
+                        let arg: Name = name!("value", span);
+                        (
+                            vec![Param::Named(arg.clone(), Some(ty), None)],
+                            Some(access!(boxed!(Path::Base(arg)), span)),
+                        )
+                    } else {
+                        let items = params
+                            .iter()
+                            .filter_map(|p| p.name().cloned())
+                            .map(|n| access!(boxed!(Path::Base(n)), span))
+                            .collect::<Vec<_>>();
+                        let arr = if items.is_empty() {
+                            span * NodeKind::Table([].into())
+                        } else {
+                            span * NodeKind::Array(items.into())
+                        };
+                        (params, Some(arr))
+                    };
+                    let payload = self.enum_payload(&vname, value, span);
+                    let cast = self.as_enum(&name, &type_params, payload, span);
+                    let ret = ReturnAnnotation {
+                        tys: [self.enum_ty_desc(&name, &type_params)].into(),
+                        var_arg: false,
+                        var_arg_bind: None,
+                        span,
+                        ensure: None,
+                    };
+                    let body = FuncBody(
+                        fn_params.into(),
+                        type_params.clone(),
+                        Some(ret),
+                        [].into(),
+                        Box::new(Block([return_!([cast].into(), span)].into())),
+                    );
+                    stmts.push(Node(
+                        NodeKind::FunctionDecl(
+                            Path::Base(table_path.clone()) + PathSuffix::Dot(vname),
+                            [].into(),
+                            Box::new(body),
+                            false,
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+
+        let block = Block(
+            stmts
+                .into_iter()
+                .chain(std::iter::once(Node(
+                    NodeKind::Break(
+                        None,
+                        [access!(boxed!(Path::Base(table_path)), span)].into(),
+                        false,
+                    ),
+                    span,
+                )))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        NodeKind::Define(
+            [attrname!(name.0, name.1)].into(),
+            [span * NodeKind::Do(Box::new(block), false, None)].into(),
+            global,
+            false,
+        )
+    }
+
     fn desugar_object(&self, object: ObjectDef, span: Span) -> NodeKind {
         let ObjectDef {
             global,
@@ -1657,6 +1861,7 @@ impl DesugarTransformer {
             base,
             base_args,
             properties,
+            type_params,
             static_methods,
             methods,
             ..
@@ -2013,7 +2218,17 @@ impl DesugarTransformer {
             ))
         }
 
+        let init_params = methods
+            .iter()
+            .find(|(n, _, _)| n.0.as_str() == csugar::INIT_FUNC)
+            .map(|(_, _, b)| b.0.clone());
+
         for (func_name, attrs, mut body) in static_methods {
+            if !type_params.is_empty() {
+                let mut tps = type_params.to_vec();
+                tps.extend(body.1.iter().cloned());
+                body.1 = tps.into();
+            }
             if let Some(sn) = &base_super {
                 let mut replacer = SuperReplacer::new(self.source_info.clone());
                 replacer.super_name = Some(sn.clone());
@@ -2027,6 +2242,11 @@ impl DesugarTransformer {
         }
 
         for (func_name, attrs, mut body) in methods {
+            if !type_params.is_empty() {
+                let mut tps = type_params.to_vec();
+                tps.extend(body.1.iter().cloned());
+                body.1 = tps.into();
+            }
             if let Some(sn) = &base_super {
                 let mut replacer = SuperReplacer::new(self.source_info.clone());
                 replacer.super_name = Some(sn.clone());
@@ -2045,10 +2265,44 @@ impl DesugarTransformer {
         // this tree after it was written into, and `self` is a name it reserves.
         if !has_new {
             let self_name = attrname!(csugar::NEW_SELF, span);
+            let new_ret = if type_params.is_empty() {
+                None
+            } else {
+                let args = type_params
+                    .iter()
+                    .map(|crate::parser::ast::TypeParam((n, sp), ..)| {
+                        TypeDesc::Named(n.clone().into_boxed_str(), *sp)
+                    })
+                    .collect();
+                Some(ReturnAnnotation {
+                    tys: [TypeDesc::Generic(
+                        name.0.clone().into_boxed_str(),
+                        args,
+                        name.1,
+                    )]
+                    .into(),
+                    var_arg: false,
+                    var_arg_bind: None,
+                    span,
+                    ensure: None,
+                })
+            };
+            let new_params: Box<[Param]> = init_params
+                .clone()
+                .unwrap_or_else(|| vec![Param::Var(span, None)].into());
+            let init_args: Vec<Expr> = if init_params.is_some() {
+                new_params
+                    .iter()
+                    .filter_map(|p| p.name().cloned())
+                    .map(|n| access!(boxed!(Path::Base(n)), span))
+                    .collect()
+            } else {
+                vec![Node(NodeKind::VarArg, span)]
+            };
             let new_body = FuncBody(
-                [Param::Var(span, None)].into(),
-                [].into(),
-                None,
+                new_params.into(),
+                type_params.clone(),
+                new_ret,
                 [].into(),
                 Box::new(Block(
                     [
@@ -2076,7 +2330,7 @@ impl DesugarTransformer {
                                 ),
                                 span
                             )),
-                            [Node(NodeKind::VarArg, span)].into(),
+                            init_args.into(),
                         ),
                         return_!(
                             [access!(

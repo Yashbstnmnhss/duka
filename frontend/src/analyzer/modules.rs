@@ -43,6 +43,7 @@ pub trait DukaSourceProvider {
 #[derive(Debug, Clone)]
 pub enum ExportedTypeKind {
     Object(usize),
+    Enum(usize),
     Alias(usize),
     TypeFn(usize),
     InlineFn(usize),
@@ -683,6 +684,7 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
         | NodeKind::Continue(_)
         | NodeKind::Return(..)
         | NodeKind::Object(_)
+        | NodeKind::Enum(_)
         | NodeKind::Export(_)
         | NodeKind::ForNumeric(..)
         | NodeKind::ForGeneric(..)
@@ -716,7 +718,7 @@ fn walk_type_value(tv: &TypeDesc, out: &mut Vec<(String, Span)>) {
         // with operators was already reached. Same walk, one shape.
         TypeDesc::TypeOf(expr, _) => walk_expr(expr, out),
         TypeDesc::Splice(inner, _) => walk_type_value(inner, out),
-        TypeDesc::SelfType(_) | TypeDesc::Pattern(_, _) => {}
+        TypeDesc::SelfType(_) | TypeDesc::Pattern(_, _) | TypeDesc::Qualified(..) => {}
         // a `require` can be written inside a type-level expression too
         TypeDesc::Expr(expr) => walk_expr(expr, out),
         TypeDesc::Generic(_, args, _) => {
@@ -851,6 +853,16 @@ fn collect_exports_stmt(
                 );
             }
         }
+        NodeKind::Enum(e) => {
+            if let Some(sym) = viewer.lookup_anywhere(&e.name.0)
+                && let SymbolType::Enum(id) = sym.symbol_type
+            {
+                exported.insert(
+                    e.name.0.clone().into_boxed_str(),
+                    ExportedTypeKind::Enum(id),
+                );
+            }
+        }
         _ => {}
     }
 }
@@ -909,7 +921,7 @@ pub fn sanitize_foreign(t: Type) -> Type {
         // a class with no module was never stamped with one, so nothing on this
         // side can say which table its id indexes -- and answering `any` is the
         // reading that never rejects a call the other side would accept
-        Type::Object { module: None, .. } => Some(Type::Any),
+        Type::Object { module: None, .. } | Type::Enum { module: None, .. } => Some(Type::Any),
         _ => None,
     })
 }

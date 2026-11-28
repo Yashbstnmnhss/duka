@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use duka_lib::duka_frontend::analyzer::{ObjectType, objects::ObjectMethod};
+use duka_lib::duka_frontend::analyzer::{EnumType, ObjectType, objects::ObjectMethod};
 use duka_lib::duka_frontend::lexer::token::TokenKind;
 use duka_lib::duka_shared::constants::{ccallish, cgen, cpar, csugar, ctype};
 use duka_lib::duka_shared::{
@@ -1431,6 +1431,30 @@ impl Backend {
             )));
         }
 
+        if let Some((base, variant)) = member_base(analysis, *span)
+            .zip(ident_name(kind))
+            .and_then(|(base, v)| enum_named(analysis, &base).map(|en| (en, v)))
+            .and_then(|(en, v)| {
+                en.variants
+                    .iter()
+                    .find(|variant| variant.name.as_ref() == v)
+                    .map(|variant| (en.name.clone(), variant))
+            })
+        {
+            let detail = match &variant.params {
+                None => format!("enum {base}"),
+                Some(params) => format!(
+                    "function({}) -> {base}",
+                    params
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            };
+            return Ok(Some(convert::to_member_hover(text, token, &base, &detail)));
+        }
+
         if table_key_at(&analysis.tokens.tokens, idx) {
             return Ok(convert::to_table_key_hover(line_index, text, token));
         }
@@ -1466,6 +1490,15 @@ impl Backend {
                     text, token, &base, &detail, declared,
                 )));
             }
+            if let Some(container) = path_type(analysis, &base)
+                && let Some((_, detail)) = userdata_members(analysis, &container)
+                    .into_iter()
+                    .find(|(name, _)| Some(name.as_str()) == ident_name(kind))
+            {
+                return Ok(Some(convert::member_hover(
+                    text, token, &base, &detail, false,
+                )));
+            }
             // an object value carries its type as a class, and a class that came
             // through a `require` is read out of the module that declared it, so
             // the members come from that class rather than from record text
@@ -1493,6 +1526,10 @@ impl Backend {
 
         if let Some(ty) = analysis.scope.type_at_span.get(span) {
             let name = ident_name(kind).unwrap_or_default();
+            if let Type::Enum { id, .. } = ty.as_ref() {
+                let card = enum_card(analysis.scope.enums.get(*id), &name);
+                return Ok(Some(convert::to_markup_hover(text, token, &card.render())));
+            }
             return Ok(Some(convert::to_markup_hover(
                 text,
                 token,
@@ -1958,77 +1995,88 @@ impl Backend {
             }
         }
 
-        if let Some(AccessBase::Path(base)) = member_access_base(index, text, pos) {
-            // a standard library module has no type to read members off
-            let members = docs::value_builtin_members(&base);
-            if !members.is_empty() {
+        match member_access_base(index, text, pos) {
+            Some(AccessBase::Path(base)) => {
+                // a standard library module has no type to read members off
+                let members = docs::value_builtin_members(&base);
+                if !members.is_empty() {
+                    return Ok(Some(CompletionResponse::List(CompletionList {
+                        is_incomplete: false,
+                        items: members
+                            .into_iter()
+                            .filter(|view| !is_hidden_name(&view.name))
+                            .take(MAX_COMPLETION_ITEMS)
+                            .map(|view| {
+                                let lookup = format!("{base}.{}", view.name);
+                                builtin_item_for(view, lookup)
+                            })
+                            .collect(),
+                    })));
+                }
+                let items = enum_named(analysis, &base)
+                    .map(enum_variant_items)
+                    .or_else(|| {
+                        let members = match base_class(analysis, pos, &base) {
+                            Some((class, objects)) => {
+                                class_members(objects, class, base_names_class(analysis, &base))
+                            }
+                            None => match path_resolved(analysis, &base).and_then(|r| r.structured)
+                            {
+                                Some(ty) => match ty.as_ref() {
+                                    Type::UserData { name, .. } => userdata_members_inner(
+                                        analysis,
+                                        &ty,
+                                        analysis.scope.userdata_types.contains_key(name.as_ref()),
+                                    ),
+                                    _ => convert::record_members(&ty),
+                                },
+                                None => return None,
+                            },
+                        };
+                        let members = visible_members(members);
+                        (!members.is_empty()).then(|| {
+                            members
+                                .into_iter()
+                                .take(MAX_COMPLETION_ITEMS)
+                                .map(|(name, detail)| {
+                                    let kind = if detail.starts_with("function") {
+                                        CompletionItemKind::FUNCTION
+                                    } else {
+                                        CompletionItemKind::FIELD
+                                    };
+                                    CompletionItem {
+                                        label: name,
+                                        kind: Some(kind),
+                                        detail: Some(detail),
+                                        ..Default::default()
+                                    }
+                                })
+                                .collect()
+                        })
+                    });
+                return Ok(items.map(|items| {
+                    CompletionResponse::List(CompletionList {
+                        is_incomplete: false,
+                        items,
+                    })
+                }));
+            }
+            Some(AccessBase::Require {
+                module,
+                members,
+                type_position,
+            }) => {
+                let items = if type_position {
+                    require_type_members(analysis, &module, &members)
+                } else {
+                    require_value_members(analysis, &module, &members)
+                };
                 return Ok(Some(CompletionResponse::List(CompletionList {
                     is_incomplete: false,
-                    items: members
-                        .into_iter()
-                        .filter(|view| !is_hidden_name(&view.name))
-                        .take(MAX_COMPLETION_ITEMS)
-                        .map(|view| {
-                            let lookup = format!("{base}.{}", view.name);
-                            builtin_item_for(view, lookup)
-                        })
-                        .collect(),
+                    items,
                 })));
             }
-            let members = match base_class(analysis, pos, &base) {
-                Some((class, objects)) => {
-                    class_members(objects, class, base_names_class(analysis, &base))
-                }
-                None => match path_resolved(analysis, &base).and_then(|r| r.structured) {
-                    Some(ty) => match ty.as_ref() {
-                        Type::UserData { .. } => userdata_members(analysis, &ty),
-                        _ => convert::record_members(&ty),
-                    },
-                    None => return Ok(None),
-                },
-            };
-            let members = visible_members(members);
-            if members.is_empty() {
-                return Ok(None);
-            }
-            let items = members
-                .into_iter()
-                .take(MAX_COMPLETION_ITEMS)
-                .map(|(name, detail)| {
-                    let kind = if detail.starts_with("function") {
-                        CompletionItemKind::FUNCTION
-                    } else {
-                        CompletionItemKind::FIELD
-                    };
-                    CompletionItem {
-                        label: name,
-                        kind: Some(kind),
-                        detail: Some(detail),
-                        ..Default::default()
-                    }
-                })
-                .collect();
-            return Ok(Some(CompletionResponse::List(CompletionList {
-                is_incomplete: false,
-                items,
-            })));
-        }
-        // A type position reads off a module, which no symbol describes
-        if let Some(AccessBase::Require {
-            module,
-            members,
-            type_position,
-        }) = member_access_base(index, text, pos)
-        {
-            let items = if type_position {
-                require_type_members(analysis, &module, &members)
-            } else {
-                require_value_members(analysis, &module, &members)
-            };
-            return Ok(Some(CompletionResponse::List(CompletionList {
-                is_incomplete: false,
-                items,
-            })));
+            None => {}
         }
 
         // What is being completed decides which namespace applies. The standard
@@ -3102,20 +3150,39 @@ fn require_type_members(
         .collect()
 }
 
-/// One item per name. A builtin the analyser also declared is the same thing
-/// seen twice: the symbol knows the type it was given and the metadata knows the
-/// prose, so the item takes the type from one and the documentation from the
-/// other instead of being offered twice under the same name.
+fn name_matches(name: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return true;
+    }
+    let lower_name = name.to_lowercase();
+    let lower_word = word.to_lowercase();
+    lower_name.contains(&lower_word)
+}
+
+fn name_rank(name: &str, word: &str, tier: u32, _extra: u32) -> u32 {
+    let match_rank = if word.is_empty() {
+        1
+    } else if name.starts_with(word) {
+        0
+    } else if name.to_lowercase().starts_with(&word.to_lowercase()) {
+        1
+    } else {
+        2
+    };
+    tier.saturating_mul(4).saturating_add(match_rank)
+}
+
 fn completion_items(
     analysis: &compile::DocAnalysis,
     context: CompletionContext,
     word: &str,
 ) -> (Vec<CompletionItem>, bool) {
     let mut items: Vec<CompletionItem> = vec![];
+    let mut ranks: Vec<u32> = vec![];
     let mut at: HashMap<String, usize> = HashMap::new();
     let mut truncated = false;
 
-    'scopes: for scope in analysis.scope.symbols.scopes.iter().rev() {
+    'scopes: for (depth, scope) in analysis.scope.symbols.scopes.iter().rev().enumerate() {
         for (name, syms) in scope.all_symbols() {
             if items.len() >= MAX_COMPLETION_ITEMS {
                 truncated = true;
@@ -3123,6 +3190,9 @@ fn completion_items(
             }
 
             if csugar::HIDDENS.contains(&&**name) || is_hidden_name(name) {
+                continue;
+            }
+            if !name_matches(name, word) {
                 continue;
             }
 
@@ -3151,6 +3221,7 @@ fn completion_items(
                 _ => None,
             };
             at.insert(name.to_string(), items.len());
+            ranks.push(name_rank(name, word, depth as u32, 0));
             items.push(CompletionItem {
                 label: name.to_string(),
                 kind: Some(kind),
@@ -3184,6 +3255,7 @@ fn completion_items(
             None => {
                 let label = view.name.clone().into_owned();
                 at.insert(label.clone(), items.len());
+                ranks.push(name_rank(&view.name, word, 1_000_000, 0));
                 items.push(builtin_item_for(view, lookup));
             }
         }
@@ -3203,6 +3275,7 @@ fn completion_items(
                 continue;
             }
             at.insert(label.clone(), items.len());
+            ranks.push(name_rank(keyword, word, 2_000_000, 0));
             items.push(CompletionItem {
                 label,
                 kind: Some(CompletionItemKind::KEYWORD),
@@ -3213,11 +3286,39 @@ fn completion_items(
         }
     }
 
-    for (index, item) in items.iter_mut().enumerate() {
+    if context == CompletionContext::Type {
+        for doc in duka_lib::duka_shared::docs::TYPE_DOCS {
+            let duka_lib::duka_shared::docs::KeywordDoc::Type { doc, ty } = doc else {
+                continue;
+            };
+            if items.len() >= MAX_COMPLETION_ITEMS {
+                truncated = true;
+                break;
+            }
+            let name = ty.to_lowercase();
+            if !name_matches(&name, word) || at.contains_key(&name) {
+                continue;
+            }
+            at.insert(name.clone(), items.len());
+            ranks.push(name_rank(&name, word, 1_500_000, 0));
+            items.push(CompletionItem {
+                label: name,
+                kind: Some(CompletionItemKind::STRUCT),
+                detail: Some(doc.title.to_string()),
+                ..Default::default()
+            });
+        }
+    }
+
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| (ranks[i], items[i].label.clone()));
+    let sorted: Vec<CompletionItem> = order.into_iter().map(|i| items[i].clone()).collect();
+    let mut sorted = sorted;
+    for (index, item) in sorted.iter_mut().enumerate() {
         item.sort_text = Some(format!("{index:05}{}", item.label));
     }
 
-    (items, truncated)
+    (sorted, truncated)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3281,6 +3382,7 @@ fn completion_kind(kind: &SymbolType, context: CompletionContext) -> Option<Comp
         (S::Variable | S::Parameter(_), CompletionContext::Value) => CompletionItemKind::VARIABLE,
         (S::TypeAlias(_), CompletionContext::Type) => CompletionItemKind::STRUCT,
         (S::ObjectClass(_), CompletionContext::Type) => CompletionItemKind::CLASS,
+        (S::Enum(_), CompletionContext::Type) => CompletionItemKind::ENUM,
         (S::TypeFunction(_) | S::InlineTypeFunction(_), CompletionContext::Type) => {
             CompletionItemKind::FUNCTION
         }
@@ -4020,7 +4122,68 @@ fn class_members(
     out
 }
 
+fn enum_named<'a>(analysis: &'a compile::DocAnalysis, name: &str) -> Option<&'a EnumType> {
+    let sym = analysis.scope.symbols.lookup_unambiguous(name)?;
+    let SymbolType::Enum(id) = sym.symbol_type else {
+        return None;
+    };
+    analysis.scope.enums.get(id)
+}
+
+fn enum_variant_items(en: &EnumType) -> Vec<CompletionItem> {
+    en.variants
+        .iter()
+        .filter(|v| !is_hidden_name(&v.name))
+        .map(|v| {
+            let detail = match &v.params {
+                None => format!("enum {}", en.name),
+                Some(params) => {
+                    let args = params
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("function({args}) -> {}", en.name)
+                }
+            };
+            CompletionItem {
+                label: v.name.to_string(),
+                kind: Some(CompletionItemKind::ENUM_MEMBER),
+                detail: Some(detail),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
+fn strip_receiver(ty: &Type) -> String {
+    match ty {
+        Type::Function(Some(ft)) => Type::Function(Some(FunctionType {
+            params: ft.params.iter().skip(1).cloned().collect(),
+            required_params: ft.required_params.map(|n| n.saturating_sub(1)),
+            ..ft.clone()
+        }))
+        .to_string(),
+        _ => ty.to_string(),
+    }
+}
+
 fn userdata_members(analysis: &compile::DocAnalysis, ty: &Type) -> Vec<(String, String)> {
+    userdata_members_inner(analysis, ty, false)
+}
+
+fn userdata_members_inner(
+    analysis: &compile::DocAnalysis,
+    ty: &Type,
+    include_static: bool,
+) -> Vec<(String, String)> {
+    let ty = match ty {
+        Type::Union(parts) => parts
+            .iter()
+            .find(|p| matches!(p, Type::UserData { .. }))
+            .unwrap_or(ty),
+        other => other,
+    };
     let Type::UserData { name, mt } = ty else {
         return Vec::new();
     };
@@ -4041,10 +4204,15 @@ fn userdata_members(analysis: &compile::DocAnalysis, ty: &Type) -> Vec<(String, 
     }
     if let Some(methods) = analysis.scope.userdata_types.get(name.as_ref()) {
         for (method, method_ty, is_static) in methods.iter() {
-            if *is_static || out.iter().any(|(n, _)| n == method.as_ref()) {
+            if *is_static != include_static || out.iter().any(|(n, _)| n == method.as_ref()) {
                 continue;
             }
-            out.push((method.to_string(), method_ty.to_string()));
+            let detail = if *is_static {
+                method_ty.to_string()
+            } else {
+                strip_receiver(method_ty)
+            };
+            out.push((method.to_string(), detail));
         }
     }
     out
@@ -4150,7 +4318,7 @@ fn type_fn_signature(
     }
     fn has_splice(ty: &TypeDesc) -> bool {
         match ty {
-            TypeDesc::Pattern(_, _) => false,
+            TypeDesc::Pattern(_, _) | TypeDesc::Qualified(..) => false,
             TypeDesc::Splice(..) => true,
             TypeDesc::Generic(_, args, _) => args.iter().any(has_splice),
             TypeDesc::Array(Some(inner)) => has_splice(inner),
@@ -4186,7 +4354,7 @@ fn type_fn_signature(
             .map(|p| match p {
                 TypeFnParam::Typed((n, _), ty, _) => format!("{n}: {}", show(ty, names)),
                 TypeFnParam::Name((n, _), _) => n.to_string(),
-                TypeFnParam::Kinded((n, _), k, _) => format!("{n}: {k}"),
+                TypeFnParam::Kinded((n, _), k, _, _) => format!("{n}: {k}"),
                 TypeFnParam::Var(_, Some((n, _))) => format!("...{n}"),
                 TypeFnParam::Var(_, None) => "...".to_owned(),
             })
@@ -4212,25 +4380,21 @@ fn type_fn_signature(
         }
     }
 
-    let generics = declared_generics(analysis, symbol).unwrap_or_default();
     let found = match &symbol.symbol_type {
         SymbolType::TypeFunction(id) => analysis.scope.type_fns.get(*id).map(|f| {
             let names = type_param_names(&f.body);
-            (
-                params(&f.params, &names),
-                returns(f.body.2.as_ref(), &names),
-            )
+            (params(&f.params, &names), returns(f.body.2.as_ref(), &names), false)
         }),
         SymbolType::InlineTypeFunction(id) => analysis.scope.inline_type_fns.get(*id).map(|f| {
             // the body is a single type, and a name inside it that the
             // parameters introduce is that parameter -- leaving it unnamed
             // would resolve it to `any` at every use, in the hover too
-            let names: Vec<Box<str>> = f
+            let names: Vec<_> = f
                 .params
                 .iter()
                 .filter_map(|p| match p {
                     TypeFnParam::Name((n, _), _)
-                    | TypeFnParam::Kinded((n, _), _, _)
+                    | TypeFnParam::Kinded((n, _), _, _, _)
                     | TypeFnParam::Typed((n, _), _, _)
                     | TypeFnParam::Var(_, Some((n, _))) => {
                         Some(n.as_str().to_owned().into_boxed_str())
@@ -4238,19 +4402,24 @@ fn type_fn_signature(
                     TypeFnParam::Var(_, None) => None,
                 })
                 .collect();
-            (params(&f.params, &names), show(&f.ret_ty, &names))
+            (params(&f.params, &names), show(&f.ret_ty, &names), true)
         }),
         _ => None,
     };
-    let (params, returns) = found.unwrap_or_else(|| {
+    let (params, returns, inline) = found.unwrap_or_else(|| {
         (
             symbol.ty_display.clone().unwrap_or_default().into(),
             String::new(),
+            false,
         )
     });
-    match returns.is_empty() {
-        true => format!("type function {name}{generics}({params})"),
-        false => format!("type function {name}{generics}({params}) -> {returns}"),
+
+    if returns.is_empty() {
+        format!("type function {name}({params})")
+    } else if inline {
+        format!("type function {name}({params}) = {returns}")
+    } else {
+        format!("type function {name}({params}) -> {returns}")
     }
 }
 
@@ -4308,6 +4477,45 @@ fn type_label<'a>(name: &'a str, rendered: &'a str) -> Cow<'a, str> {
     } else {
         Cow::Borrowed(rendered)
     }
+}
+
+fn enum_card(en: Option<&EnumType>, name: &str) -> crate::hover::Card {
+    let signature = match en {
+        Some(en) if !en.type_params.is_empty() => format!(
+            "enum {name}<{}>",
+            en.type_params
+                .iter()
+                .map(|p| &**p)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => format!("enum {name}"),
+    };
+    let mut card = crate::hover::Card::new().signature(signature);
+    if let Some(en) = en {
+        let variants = en
+            .variants
+            .iter()
+            .filter(|v| !is_hidden_name(&v.name))
+            .map(|v| match &v.params {
+                None => format!("- `{}`", v.name),
+                Some(params) => format!(
+                    "- `{}({})`",
+                    v.name,
+                    params
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !variants.is_empty() {
+            card = card.prose(variants);
+        }
+    }
+    card
 }
 
 fn symbol_hover(
@@ -4463,6 +4671,12 @@ fn symbol_hover(
             hover
         }
         SymbolType::Variable | SymbolType::Constant(_) => {
+            if let Some(Type::TypeTable(fields, _)) = symbol.ty.as_deref()
+                && let Some(Type::Enum { id, .. }) = fields.first().map(|(_, v)| v.as_ref())
+            {
+                let card = enum_card(analysis.scope.enums.get(*id), name);
+                return Some(convert::to_markup_hover(text, token, &card.render()));
+            }
             if symbol.span == Span::EMPTY
                 && let Some(builtin) = docs::value_builtin_view(name)
             {
@@ -4489,6 +4703,10 @@ fn symbol_hover(
                     card = card.prose(body);
                 }
             }
+            convert::to_markup_hover(text, token, &card.render())
+        }
+        SymbolType::Enum(id) => {
+            let card = enum_card(analysis.scope.enums.get(*id), name);
             convert::to_markup_hover(text, token, &card.render())
         }
         _ => return None,
@@ -5166,8 +5384,8 @@ local g = curry(add, 1, 2)\n";
             "return 1\n",
         );
         let markup = hover_markup(src, "Ident", "Ident(T");
-        assert!(markup.contains("-> Alias"), "{markup}");
-        assert!(!markup.contains("-> any"), "{markup}");
+        assert!(markup.contains("= Alias"), "{markup}");
+        assert!(!markup.contains("= any"), "{markup}");
     }
 
     #[test]
@@ -5186,7 +5404,7 @@ local g = curry(add, 1, 2)\n";
         );
         let markup = hover_markup(src, "FFFF", "FFFF(...");
         assert!(
-            markup.contains("type function FFFF(...ts) -> [int, ...ts]"),
+            markup.contains("type function FFFF(...ts) = [int, ...ts]"),
             "{markup}"
         );
     }
@@ -6198,7 +6416,7 @@ local re = regex.compile("a+")
             symbol_of(text, &analysis, "re = regex.compile")
                 .ty_display
                 .as_deref(),
-            Some("CompiledRegex"),
+            Some("userdata CompiledRegex"),
             "a userdata is the userdata it is"
         );
     }
@@ -6214,7 +6432,7 @@ local ok, f = io.open("a.txt", "r")
             symbol_of(text, &analysis, "f = io.open")
                 .ty_display
                 .as_deref(),
-            Some("File"),
+            Some("userdata File"),
             "the successful payload of io.open is a File userdata"
         );
     }
@@ -6439,7 +6657,7 @@ end
             symbol_of(text, &analysis, "Result = bang")
                 .ty_display
                 .as_deref(),
-            Some("Bang"),
+            Some("userdata Bang"),
             "bang turns the table into a Bang userdata"
         );
     }
@@ -6623,7 +6841,14 @@ end
         assert!(names.contains(&"read"), "{names:?}");
         assert!(names.contains(&"write"), "{names:?}");
         assert!(names.contains(&"close"), "{names:?}");
+        let read = members
+            .iter()
+            .find(|(n, _)| n == "read")
+            .map(|(_, d)| d.as_str())
+            .unwrap();
+        assert!(!read.contains("userdata File"), "receiver stripped: {read}");
     }
+
 
     #[test]
     fn a_class_name_offers_its_factory_and_hides_private_members() {
@@ -6871,6 +7096,70 @@ end
 
     fn labels(items: &[CompletionItem]) -> Vec<&str> {
         items.iter().map(|i| i.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_type_function_alias_shows_its_signature_not_function() {
+        let text = "type A = type fn(x) x?\n";
+        let analysis = analyze(text);
+        let sym = symbol_of(text, &analysis, "A");
+        let display = sym.ty_display.as_deref().unwrap_or_default();
+        assert!(
+            display.contains("type fn") && !display.contains("function"),
+            "{display}"
+        );
+        assert!(display.contains('x'), "{display}");
+    }
+
+    #[test]
+    fn an_enum_name_completes_in_the_type_namespace() {
+        let text = r#"
+enum Color
+    Red
+    Blue = 2
+end
+"#;
+        let analysis = analyze(text);
+        let (items, _) = completion_items(&analysis, CompletionContext::Type, "");
+        assert!(
+            items
+                .iter()
+                .any(|i| i.label == "Color" && i.kind == Some(CompletionItemKind::ENUM)),
+            "{:?}",
+            labels(&items)
+        );
+        let (items, _) = completion_items(&analysis, CompletionContext::Type, "Col");
+        assert_eq!(labels(&items), ["Color"], "prefix filters candidates");
+    }
+
+    #[test]
+    fn primitive_types_complete_in_a_type_position() {
+        let analysis = analyze("local x:  = 1\n");
+        let (items, _) = completion_items(&analysis, CompletionContext::Type, "");
+        let type_labels = labels(&items);
+        for ty in ["int", "float", "string", "bool", "array", "table"] {
+            assert!(type_labels.contains(&ty), "missing {ty} in {type_labels:?}");
+        }
+        let (items, _) = completion_items(&analysis, CompletionContext::Type, "str");
+        assert!(labels(&items).contains(&"string"));
+        assert!(!labels(&items).contains(&"int"));
+    }
+
+    #[test]
+    fn an_enum_hover_lists_its_variants() {
+        let text = r#"
+enum Result
+    Ok(int)
+    Err(string)
+    None
+end
+local x: Result = Result.None
+"#;
+        let markup = hover_markup(text, "Result", "enum Result");
+        assert!(markup.contains("enum Result"), "{markup}");
+        assert!(markup.contains("Ok"), "{markup}");
+        assert!(markup.contains("Err"), "{markup}");
+        assert!(markup.contains("None"), "{markup}");
     }
 
     #[test]

@@ -894,6 +894,7 @@ impl<Source: Read> Lexer<Source> {
             "goto" => TokenKind::Goto,
             "match" => TokenKind::Match,
             "object" => TokenKind::Object,
+            "enum" => TokenKind::Enum,
             "extends" => TokenKind::Extends,
             _ => check_identifier(string)
                 .map_err(DukaLexerError::UnexpectedCharacter)

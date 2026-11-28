@@ -134,9 +134,9 @@ duka_user_data! {
     name = "as",
     doc = "Forces the type of a value. The type argument says what it is, and nothing checks that it is right",
     example = r#"as.<any>(1)"#,
-    type_params(...T),
-    params(who: vararg<T>),
-    returns(vararg<T>),
+    type_params(...__AsT),
+    params(who: vararg<__AsT>),
+    returns(vararg<__AsT>),
     flags(@inline(fake), @keywordish())
 )]
 fn impl_as(who: Vec<RuntimeValue>) -> Result<Vec<RuntimeValue>, DukaRuntimeError> {

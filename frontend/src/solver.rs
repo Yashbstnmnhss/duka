@@ -703,6 +703,17 @@ impl Solution {
                     effects: ft.effects,
                 }))
             }
+            Type::Enum {
+                id,
+                name,
+                args,
+                module,
+            } => Type::Enum {
+                id: *id,
+                name: name.clone(),
+                args: args.iter().map(|t| self.substitute(t)).collect(),
+                module: module.clone(),
+            },
             Type::Rec(inner) => Type::Rec(Box::new(self.substitute(inner))),
             other => other.clone(),
         }

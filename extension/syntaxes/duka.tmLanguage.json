@@ -122,7 +122,7 @@
             "patterns": [
                 {
                     "name": "keyword.control.duka",
-                    "match": "\\b(global|local|function|fn|return|end|if|else|elseif|then|do|while|for|in|break|continue|goto|match|object|extends|export|and|or|not|xor|where)\\b"
+                    "match": "\\b(global|local|function|fn|return|end|if|else|elseif|then|do|while|for|in|break|continue|goto|match|object|enum|extends|export|and|or|not|xor|where)\\b"
                 }
             ]
         },

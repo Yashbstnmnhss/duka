@@ -12,8 +12,8 @@ use crate::{
     lexer::span_mut::SpanMut,
 };
 use duka_shared::{
-    constants::{catt, ccallish, cpar},
-    dtype::{CmpOp, FunctionType, Kind, KindShape, NoExt, Type, self_marker},
+    constants::{catt, ccallish, cpar, ctype},
+    dtype::{CmpOp, FunctionKind, FunctionType, Kind, KindShape, NoExt, Quant, Type, self_marker},
     effects::EffectSet,
     errors::Span,
     types::{BinOp, LogicDatabase, LogicOp, Pipeline, SourceInfo, Spanned, SysCall, UnOp},
@@ -100,6 +100,9 @@ pub enum NodeKind {
     #[tag(stmt_only)]
     #[tag(sugar)]
     Object(Box<ObjectDef>),
+    #[tag(stmt_only)]
+    #[tag(sugar)]
+    Enum(Box<EnumDef>),
     #[tag(stmt_only)]
     #[tag(sugar)]
     Export(Box<Node>),
@@ -495,6 +498,9 @@ pub enum PatternDesc {
     Not(Box<PatternDesc>, Span),
     /// `1..3` / `1..=3`
     Range(Box<Expr>, Box<Expr>, bool, Span),
+    /// `forall <pred>` / `exists <pred>`: quantify the predicate over the
+    /// elements of the base container.
+    Quant(Quant, Box<PatternDesc>, Span),
 }
 
 impl SpanMut for PatternDesc {
@@ -522,6 +528,10 @@ impl SpanMut for PatternDesc {
                 b.span_mut(f);
                 f(s);
             }
+            PatternDesc::Quant(_, inner, s) => {
+                inner.span_mut(f);
+                f(s);
+            }
         }
     }
 }
@@ -535,7 +545,8 @@ impl PatternDesc {
             | PatternDesc::And(_, _, s)
             | PatternDesc::Or(_, _, s)
             | PatternDesc::Not(_, s)
-            | PatternDesc::Range(_, _, _, s) => *s,
+            | PatternDesc::Range(_, _, _, s)
+            | PatternDesc::Quant(_, _, s) => *s,
         }
     }
 }
@@ -624,6 +635,29 @@ pub enum ObjectProperty {
         Box<Expr>,
         Option<Box<Expr>>,
         #[nonvisiting] Option<TypeDesc>,
+    ),
+}
+
+#[derive(Debug, PartialEq, Clone, Visitor, VisitorMut, SpanMut, Serialize, Deserialize)]
+pub struct EnumDef {
+    #[nonvisiting]
+    pub global: bool,
+    #[nonvisiting]
+    pub attrs: Attrs,
+    #[nonvisiting]
+    pub name: Name,
+    #[nonvisiting]
+    pub type_params: Box<[TypeParam]>,
+    pub variants: Box<[EnumVariant]>,
+}
+
+#[derive(Debug, PartialEq, Clone, Visitor, VisitorMut, SpanMut, Serialize, Deserialize)]
+pub enum EnumVariant {
+    Field(#[nonvisiting] Name, Option<Box<Expr>>),
+    Function(
+        #[nonvisiting] Name,
+        #[nonvisiting] Box<[Param]>,
+        #[nonvisiting] bool,
     ),
 }
 
@@ -806,7 +840,10 @@ impl Param {
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, SpanMut)]
 pub enum TypeFnParam {
     Name(Name, Option<TypeDesc>),
-    Kinded(Name, Kind<NoExt>, Option<TypeDesc>),
+    /// A kind-annotated parameter. The `Kind` is the quick, context-free reading
+    /// (used for display); `source` is the written form the evaluator re-reads
+    /// so aliases resolve and type-function signatures survive.
+    Kinded(Name, Kind<NoExt>, Option<TypeDesc>, Box<TypeDesc>),
     Typed(Name, TypeDesc, Option<TypeDesc>),
     Var(Span, Option<Name>),
 }
@@ -815,7 +852,7 @@ impl TypeFnParam {
     pub fn name(&self) -> Option<&Name> {
         match self {
             TypeFnParam::Name(n, _)
-            | TypeFnParam::Kinded(n, _, _)
+            | TypeFnParam::Kinded(n, _, _, _)
             | TypeFnParam::Typed(n, _, _) => Some(n),
             TypeFnParam::Var(_, Some(n)) => Some(n),
             TypeFnParam::Var(_, None) => None,
@@ -824,7 +861,7 @@ impl TypeFnParam {
     pub fn default(&self) -> Option<&TypeDesc> {
         match self {
             TypeFnParam::Name(_, d)
-            | TypeFnParam::Kinded(_, _, d)
+            | TypeFnParam::Kinded(_, _, d, _)
             | TypeFnParam::Typed(_, _, d) => d.as_ref(),
             TypeFnParam::Var(..) => None,
         }
@@ -832,7 +869,7 @@ impl TypeFnParam {
     pub fn with_default(self, default: Option<TypeDesc>) -> Self {
         match self {
             TypeFnParam::Name(n, _) => TypeFnParam::Name(n, default),
-            TypeFnParam::Kinded(n, k, _) => TypeFnParam::Kinded(n, k, default),
+            TypeFnParam::Kinded(n, k, _, source) => TypeFnParam::Kinded(n, k, default, source),
             TypeFnParam::Typed(n, t, _) => TypeFnParam::Typed(n, t, default),
             other => other,
         }
@@ -840,8 +877,17 @@ impl TypeFnParam {
     pub fn lower(name: Name, desc: TypeDesc) -> Self {
         let lowered = desc.kind_of();
         match lowered {
-            Some(kind) => TypeFnParam::Kinded(name, kind, None),
+            Some(kind) => TypeFnParam::Kinded(name, kind, None, Box::new(desc)),
             None => TypeFnParam::Typed(name, desc, None),
+        }
+    }
+
+    /// The written type/kind description of this parameter, if it has one.
+    pub fn source(&self) -> Option<&TypeDesc> {
+        match self {
+            TypeFnParam::Kinded(_, _, _, source) => Some(source),
+            TypeFnParam::Typed(_, desc, _) => Some(desc),
+            _ => None,
         }
     }
 }
@@ -850,7 +896,7 @@ impl std::fmt::Display for TypeFnParam {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TypeFnParam::Name((name, _), _) => write!(f, "{name}"),
-            TypeFnParam::Kinded((name, _), kind, _) => write!(f, "{name}: {kind}"),
+            TypeFnParam::Kinded((name, _), kind, _, _) => write!(f, "{name}: {kind}"),
             TypeFnParam::Typed((name, _), ty, _) => write!(f, "{name}: {ty}"),
             TypeFnParam::Var(_, Some((name, _))) => write!(f, "...{name}"),
             TypeFnParam::Var(_, None) => write!(f, "..."),
@@ -1193,6 +1239,10 @@ pub enum TypeDesc {
     #[tag(pure)]
     Pure(Type),
     Named(Box<str>, Span),
+    /// `object A` / `enum A` or `enum(A<int>)`: name a type by the kind of
+    /// declaration that introduced it, for when both halves use the same name.
+    /// The args are the type arguments of a generic declaration.
+    Qualified(bool, Box<str>, Box<[TypeDesc]>, Span),
     Generic(Box<str>, Box<[TypeDesc]>, Span),
     TypeOf(Box<Expr>, Span),
     Array(Option<Box<TypeDesc>>),
@@ -1229,11 +1279,26 @@ impl Default for TypeDesc {
         Self::Pure(Default::default())
     }
 }
+fn fn_body_return(body: &FuncBody) -> Type {
+    body.4
+        .0
+        .first()
+        .and_then(|stmt| match &stmt.0 {
+            NodeKind::Return(vals, _) => vals.first().and_then(|v| match &v.0 {
+                NodeKind::TypeLit(t) => Some(t.as_type()),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .unwrap_or(Type::Any)
+}
+
 impl TypeDesc {
     /// Where the annotation was written.
     pub fn span(&self) -> Option<Span> {
         match self {
             TypeDesc::Named(_, span)
+            | TypeDesc::Qualified(_, _, _, span)
             | TypeDesc::Generic(_, _, span)
             | TypeDesc::TypeOf(_, span)
             | TypeDesc::Splice(_, span)
@@ -1264,7 +1329,38 @@ impl TypeDesc {
                 Self::Pure(ty) => Some(Kind::LiteralType(ty.clone())),
                 _ => None,
             },
-            Self::FnLit(..) => Some(Kind::TypeFn(None)),
+            Self::FnLit(params, body) => {
+                let param_kinds = params
+                    .iter()
+                    .map(|p| {
+                        p.source()
+                            .and_then(|s| s.kind_of())
+                            .unwrap_or(Kind::AnyType)
+                    })
+                    .collect();
+                let returns = body
+                    .2
+                    .as_ref()
+                    .map(|r| {
+                        r.tys
+                            .iter()
+                            .map(|t| t.kind_of().unwrap_or(Kind::OfType(t.as_type())))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|| {
+                        vec![body.4.0.first().map_or(Kind::AnyType, |stmt| match &stmt.0 {
+                            NodeKind::Return(vals, _) => vals.first().map_or(Kind::AnyType, |v| match &v.0 {
+                                NodeKind::TypeLit(t) => t.kind_of().unwrap_or(Kind::OfType(t.as_type())),
+                                _ => Kind::AnyType,
+                            }),
+                            _ => Kind::AnyType,
+                        })]
+                    });
+                Some(Kind::TypeFn(Some(Box::new(FunctionKind {
+                    params: param_kinds,
+                    returns: returns.into(),
+                }))))
+            }
             Self::ShapeTypeKind(ks, inner, _) => Some(Kind::Shape(
                 *ks,
                 inner
@@ -1498,6 +1594,7 @@ impl TypeDesc {
             TypeDesc::Rec(inner) => Type::Rec(Box::new(inner.as_type())),
             TypeDesc::SelfType(_) => Type::Param(self_marker()),
             TypeDesc::Named(..)
+            | TypeDesc::Qualified(..)
             | TypeDesc::Generic(..)
             | TypeDesc::TypeOf(..)
             | TypeDesc::Expr(_)
@@ -1521,6 +1618,7 @@ impl TypeDesc {
             TypeDesc::Splice(inner, _) => inner.contains_self_type(),
             TypeDesc::Array(Some(inner)) => inner.contains_self_type(),
             TypeDesc::Array(None) | TypeDesc::Pure(_) | TypeDesc::Named(..) => false,
+            TypeDesc::Qualified(_, _, args, _) => args.iter().any(TypeDesc::contains_self_type),
             TypeDesc::Table(k, v) => {
                 k.as_deref().is_some_and(TypeDesc::contains_self_type)
                     || v.as_deref().is_some_and(TypeDesc::contains_self_type)
@@ -1573,6 +1671,18 @@ impl Display for TypeDesc {
         match self {
             TypeDesc::Pure(t) => write!(f, "{t}"),
             TypeDesc::Named(name, _) => write!(f, "{name}"),
+            TypeDesc::Qualified(is_enum, name, args, _) => {
+                write!(
+                    f,
+                    "{} {}<{}>",
+                    if *is_enum { ctype::ENUM } else { ctype::OBJ },
+                    name,
+                    args.iter()
+                        .map(|a| a.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
             TypeDesc::Generic(name, args, _) => write!(
                 f,
                 "{name}<{}>",
@@ -1587,7 +1697,7 @@ impl Display for TypeDesc {
             // `F(a)` and `F(a) + 1` read back the same way whether or not the
             // second one needed a parser of its own.
             TypeDesc::Expr(expr) => write!(f, "{}", crate::analyzer::tcx::render(expr)),
-            TypeDesc::TypeOf(..) => write!(f, "type(...)"),
+            TypeDesc::TypeOf(..) => write!(f, "typeof(...)"),
             TypeDesc::Array(inner) => match inner {
                 Some(inner) => write!(f, "[{inner}]"),
                 None => write!(f, "[]"),
@@ -1595,7 +1705,7 @@ impl Display for TypeDesc {
             TypeDesc::Table(k, v) => {
                 let k = k.as_ref().map(ToString::to_string).unwrap_or_default();
                 let v = v.as_ref().map(ToString::to_string).unwrap_or_default();
-                write!(f, "table[{k}]({v})")
+                write!(f, "{}[{k}]({v})", ctype::TAB)
             }
             TypeDesc::Union(ts) => write!(
                 f,
@@ -1618,7 +1728,8 @@ impl Display for TypeDesc {
             TypeDesc::Splice(inner, _) => write!(f, "...{inner}"),
             TypeDesc::TypeTable(ts) => write!(
                 f,
-                "table[{}]",
+                "{}[{}]",
+                ctype::TAB,
                 ts.iter()
                     .map(|f| format!("{}: {}", f.key, f.ty))
                     .collect::<Vec<_>>()
@@ -1626,7 +1737,7 @@ impl Display for TypeDesc {
             ),
             TypeDesc::Function(ft) => match ft {
                 Some(ft) => write!(f, "{ft}"),
-                None => write!(f, "function"),
+                None => write!(f, "{}", ctype::FUN),
             },
             TypeDesc::FnLit(..) => write!(f, "type fn"),
             TypeDesc::AnyTypeKind(_) => write!(f, "type"),
@@ -1672,6 +1783,10 @@ impl Visit for TypeDesc {
     fn visit<V: Visitor>(&self, visitor: &mut V) {
         match self {
             TypeDesc::Named(name, span) => visitor.visit_type_name(name, span),
+            TypeDesc::Qualified(_, name, args, span) => {
+                visitor.visit_type_name(name, span);
+                args.visit(visitor);
+            }
             TypeDesc::Splice(inner, _) => inner.visit(visitor),
             TypeDesc::Generic(_, args, _) => args.visit(visitor),
             TypeDesc::TypeOf(expr, _) => expr.visit(visitor),
@@ -1722,6 +1837,10 @@ impl VisitMut for TypeDesc {
     fn visit_mut<V: VisitorMut>(&mut self, visitor: &mut V) {
         match self {
             TypeDesc::Named(name, span) => visitor.visit_type_name(name, span),
+            TypeDesc::Qualified(_, name, args, span) => {
+                visitor.visit_type_name(name, span);
+                args.visit_mut(visitor);
+            }
             TypeDesc::Splice(inner, _) => inner.visit_mut(visitor),
             TypeDesc::Generic(_, args, _) => args.visit_mut(visitor),
             TypeDesc::TypeOf(expr, _) => expr.visit_mut(visitor),

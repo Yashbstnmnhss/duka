@@ -16,7 +16,7 @@ use duka_shared::{
     errors::{DukaSemanticError, DukaSpannedError, Span},
     types::{BinOp, DukaAnalyzer, SourceInfo},
     utils::{SymbolTableViewer, SymbolType},
-    value::{ConstValue, DukaFloat, DukaInt},
+    value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt},
 };
 
 use crate::analyzer::CallResults;
@@ -28,11 +28,11 @@ use crate::analyzer::modules::{
 use crate::analyzer::tcx::TypeLevelGate;
 use crate::analyzer::typechecker::{substitute_back_edges, substitute_params};
 use crate::analyzer::tyval::{
-    TypeClosure, TypeValue, TypeValueExt, as_pattern, kind_accepts, lift, pattern_value, tagged, tv,
+    TypeClosure, TypeValue, TypeValueExt, as_pred, kind_accepts, lift, pred_value, tagged, tv,
 };
 use crate::parser::ast::{Field, PatternArrayTerm, PatternDesc, PatternOp};
 use crate::{
-    analyzer::{AnalyzerData, InlineTypeFn, ObjectType, TypeFn, Visit, Visitor},
+    analyzer::{AnalyzerData, EnumType, InlineTypeFn, ObjectType, TypeFn, Visit, Visitor},
     parser::ast::{
         DukaChunk, Expr, FuncBody, If, Match, Node, NodeKind, Param, Path, PathSuffix, PatternTerm,
         Stmt, TypeDesc, TypeFnParam,
@@ -73,6 +73,7 @@ impl DukaAnalyzer for TypeEval {
             type_fns: &analysis.type_fns,
             inline_type_fns: &analysis.inline_type_fns,
             objects: &analysis.objects,
+            enums: &analysis.enums,
             aliases: &analysis.aliases,
             type_values: &analysis.type_values,
             results: analysis.call_cache.clone(),
@@ -107,6 +108,7 @@ impl TypeEval {
             type_fns: &analysis.type_fns,
             inline_type_fns: &analysis.inline_type_fns,
             objects: &analysis.objects,
+            enums: &analysis.enums,
             aliases: &analysis.aliases,
             type_values: &analysis.type_values,
             results: analysis.call_cache.clone(),
@@ -139,6 +141,7 @@ pub(crate) struct EvalCtxInit<'a> {
     pub type_fns: &'a [TypeFn],
     pub inline_type_fns: &'a [InlineTypeFn],
     pub objects: &'a [ObjectType],
+    pub enums: &'a [EnumType],
     pub aliases: &'a [(Box<str>, TypeDesc)],
     /// The type functions and values a name in the type namespace starts with.
     pub type_values: &'a HashMap<Box<str>, TypeValue>,
@@ -165,6 +168,7 @@ pub(crate) struct EvalCtx<'a> {
     type_fns: &'a [TypeFn],
     inline_type_fns: &'a [InlineTypeFn],
     objects: &'a [ObjectType],
+    enums: &'a [EnumType],
     aliases: &'a [(Box<str>, TypeDesc)],
     /// The type functions and values a name in the type namespace starts with.
     type_values: &'a HashMap<Box<str>, TypeValue>,
@@ -252,24 +256,34 @@ fn num_pred(op: CmpOp, t: &Type) -> Pred {
 }
 
 fn range_pred(lo: Option<&Type>, hi: Option<&Type>, inclusive: bool) -> Pred {
-    let bound = |t: Option<&Type>| match t {
-        Some(Type::Literal(ConstValue::Int(i))) => Some((*i, true)),
-        Some(Type::Literal(ConstValue::Float(_))) => None,
+    let as_int = |t: Option<&Type>| match t {
+        Some(Type::Literal(ConstValue::Int(i))) => Some(*i),
         _ => None,
     };
-    match (bound(lo), bound(hi)) {
-        (Some((a, ai)), Some((b, bi))) => {
-            let p = if inclusive && ai && bi {
-                let mut n = NumPred::default();
-                n.include_closed(a, b);
-                n
-            } else {
-                NumPred::half_open(a, b)
-            };
-            Pred::Int(p)
+    let as_float = |t: Option<&Type>| match t {
+        Some(Type::Literal(ConstValue::Float(f))) => Some(DukaFloatWrapper(*f)),
+        Some(Type::Literal(ConstValue::Int(i))) => Some(DukaFloatWrapper(*i as DukaFloat)),
+        _ => None,
+    };
+    if let (Some(a), Some(b)) = (as_int(lo), as_int(hi)) {
+        let mut p = NumPred::default();
+        if inclusive {
+            p.include_closed(a, b);
+        } else {
+            p.include_half_open(a, b);
         }
-        _ => Pred::Int(NumPred::default()),
+        return Pred::Int(p);
     }
+    if let (Some(a), Some(b)) = (as_float(lo), as_float(hi)) {
+        let mut p = NumPred::default();
+        if inclusive {
+            p.include_closed(a, b);
+        } else {
+            p.include_half_open(a, b);
+        }
+        return Pred::Num(p);
+    }
+    Pred::Int(NumPred::default())
 }
 
 fn string_of(t: Option<&Type>) -> Box<str> {
@@ -302,6 +316,7 @@ impl<'a> EvalCtx<'a> {
             type_fns: init.type_fns,
             inline_type_fns: init.inline_type_fns,
             objects: init.objects,
+            enums: init.enums,
             aliases: init.aliases,
             type_values: init.type_values,
             frames: vec![HashMap::new()],
@@ -344,7 +359,15 @@ impl<'a> EvalCtx<'a> {
         self
     }
 
-    fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
+    fn display_fn_name(name: &str) -> &str {
+    if name.starts_with("__anon_") {
+        "<anonymous>"
+    } else {
+        name
+    }
+}
+
+fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         name.hash(&mut h);
         for a in args {
@@ -356,7 +379,7 @@ impl<'a> EvalCtx<'a> {
                     id.hash(&mut h);
                 }
                 closure!(c) => {
-                    c.name().hash(&mut h);
+                    c.hash_identity(&mut h);
                 }
                 constraints!(cs) => {
                     format!("{cs:?}").hash(&mut h);
@@ -373,6 +396,7 @@ impl<'a> EvalCtx<'a> {
 
     fn err(&mut self, name: &str, msg: impl Into<Box<str>>, span: Span) {
         let msg: Box<str> = msg.into();
+        let name = Self::display_fn_name(name);
         let report_span = self
             .call_span_stack
             .first()
@@ -389,6 +413,17 @@ impl<'a> EvalCtx<'a> {
             level: Default::default(),
             span: report_span,
             related,
+            source_info: self.source.clone(),
+        });
+    }
+
+    fn err_related(&mut self, fn_name: &str, msg: impl Into<Box<str>>, span: Span, related_span: Span, related_msg: &str) {
+        let name = Self::display_fn_name(fn_name);
+        self.errors.push(DukaSpannedError {
+            kind: DukaSemanticError::TypeFnError(name.into(), msg.into()).into(),
+            level: Default::default(),
+            span,
+            related: [(related_msg.into(), related_span)].into(),
             source_info: self.source.clone(),
         });
     }
@@ -425,6 +460,7 @@ impl<'a> EvalCtx<'a> {
             name,
             f.params.clone(),
             &f.ret_ty,
+            self.frames.clone(),
         ))))
     }
 
@@ -454,6 +490,7 @@ impl<'a> EvalCtx<'a> {
             type_fns: &module.analysis.type_fns,
             inline_type_fns: &module.analysis.inline_type_fns,
             objects: &module.analysis.objects,
+            enums: &module.analysis.enums,
             aliases: &module.analysis.aliases,
             type_values: self.type_values,
             results: self.results.clone(),
@@ -503,6 +540,19 @@ impl<'a> EvalCtx<'a> {
                         }))
                     })
                     .unwrap_or_else(|| tv!(Type::Any)),
+                ExportedTypeKind::Enum(id) => module
+                    .analysis
+                    .enums
+                    .get(*id)
+                    .map(|e| {
+                        tv!(sanitize_foreign(Type::Enum {
+                            id: *id,
+                            name: e.name.clone(),
+                            args: Box::new([]),
+                            module: Some(module.key.clone()),
+                        }))
+                    })
+                    .unwrap_or_else(|| tv!(Type::Any)),
                 ExportedTypeKind::Alias(id) => {
                     let Some((_, tv)) = module.analysis.aliases.get(*id) else {
                         continue;
@@ -528,7 +578,8 @@ impl<'a> EvalCtx<'a> {
                     Some(f) => closure!(Box::new(TypeClosure::inline(
                         &f.name,
                         f.params.clone(),
-                        &f.ret_ty
+                        &f.ret_ty,
+                        self.frames.clone(),
                     ))),
                     None => tv!(Type::Any),
                 },
@@ -998,6 +1049,7 @@ impl<'a> EvalCtx<'a> {
             PatternDesc::And(a, b, _) => Pred::and(self.build_pred(a), self.build_pred(b)),
             PatternDesc::Or(a, b, _) => Pred::or(self.build_pred(a), self.build_pred(b)),
             PatternDesc::Not(inner, _) => Pred::not(self.build_pred(inner)),
+            PatternDesc::Quant(q, inner, _) => Pred::Quant(*q, Box::new(self.build_pred(inner))),
             PatternDesc::Range(lo, hi, inclusive, _) => {
                 let a = eval_arg(lo);
                 let b = eval_arg(hi);
@@ -1045,15 +1097,9 @@ impl<'a> EvalCtx<'a> {
                 }
                 self.eval_expr_to_type("annotation", expr, expr.1).into()
             }
-            // A standalone pattern is a type-context userdata value. `&` later
-            // attaches it to a base type; on its own the base is `any`.
-            TypeDesc::Pattern(pred, _) => {
-                let pred = self.build_pred(pred);
-                pattern_value(Pattern {
-                    base: Type::Any,
-                    pred,
-                })
-            }
+            // A standalone pattern is a bare predicate userdata. `&` later
+            // attaches it to a base type and materializes `Type::Pattern`.
+            TypeDesc::Pattern(pred, _) => pred_value(self.build_pred(pred)),
             // `...Ts` read on its own is the pack that was collected into it
             TypeDesc::Splice(inner, _) => self.eval_type(inner),
             // `Self` was answered above, before the hook: reaching here means
@@ -1091,8 +1137,13 @@ impl<'a> EvalCtx<'a> {
                         let _ = self.eval_type(t);
                     }
                 }
+                let name = crate::analyzer::tyval::anon_closure_name(
+                    params,
+                    body,
+                    &self.frames,
+                );
                 closure!(Box::new(TypeClosure::duka(
-                    "__anon",
+                    &name,
                     params.clone(),
                     body.clone(),
                     self.frames.clone(),
@@ -1129,12 +1180,10 @@ impl<'a> EvalCtx<'a> {
                 None,
             ),
             TypeDesc::Union(ts) => {
-                let mut acc = Type::Never;
-                for t in ts.iter() {
-                    let t = self.eval_type(t);
-                    acc = acc | self.to_type(&t);
-                }
-                tv!(acc)
+                // Keep the members as `TypeValue`s: a member can be a type
+                // closure, and collapsing it here would turn it into an opaque
+                // `Function(None)` that can no longer be applied.
+                Ty::Union(ts.iter().map(|t| self.eval_type(t)).collect())
             }
             TypeDesc::Function(ft) => {
                 let ft = match ft.as_ref() {
@@ -1261,7 +1310,48 @@ impl<'a> EvalCtx<'a> {
                         mt: None,
                     });
                 }
+                if let Some(id) = self.enums.iter().position(|e| &*e.name == name.as_ref()) {
+                    let e = &self.enums[id];
+                    return tv!(Type::Enum {
+                        id,
+                        name: e.name.clone(),
+                        args: args.iter().map(|a| self.to_type(a)).collect(),
+                        module: self.module.clone(),
+                    });
+                }
                 tv!(Type::Any)
+            }
+            TypeDesc::Qualified(is_enum, name, args, _span) => {
+                let args: Box<[Type]> = args.iter().map(|a| self.eval_type(a).to_type()).collect();
+                if *is_enum {
+                    if let Some(id) = self.enums.iter().position(|e| &*e.name == name.as_ref()) {
+                        let e = &self.enums[id];
+                        let args = if args.is_empty() {
+                            vec![Type::Any; e.type_params.len()].into()
+                        } else {
+                            args
+                        };
+                        return tv!(Type::Enum {
+                            id,
+                            name: e.name.clone(),
+                            args,
+                            module: self.module.clone(),
+                        });
+                    }
+                } else if let Some(id) =
+                    self.objects.iter().position(|o| &*o.name == name.as_ref())
+                {
+                    let o = &self.objects[id];
+                    return tv!(Type::Object {
+                        id,
+                        name: o.name.clone(),
+                        base: o.base,
+                        args,
+                        module: self.module.clone(),
+                        mt: None,
+                    });
+                }
+                tv!(Type::Unknown)
             }
             TypeDesc::Named(name, span) => {
                 if let Some(t) = self.lookup_frame(name) {
@@ -1302,6 +1392,18 @@ impl<'a> EvalCtx<'a> {
                                     args: Box::new([]),
                                     module: self.module.clone(),
                                     mt: None,
+                                })
+                            } else {
+                                tv!(Type::Any)
+                            }
+                        }
+                        SymbolType::Enum(id) => {
+                            if let Some(e) = self.enums.get(id) {
+                                tv!(Type::Enum {
+                                    id,
+                                    name: e.name.clone(),
+                                    args: vec![Type::Any; e.type_params.len()].into(),
+                                    module: self.module.clone(),
                                 })
                             } else {
                                 tv!(Type::Any)
@@ -1415,14 +1517,32 @@ impl<'a> EvalCtx<'a> {
         marks: Option<Box<[Range<usize>]>>,
     ) -> TypeValue {
         let value = value.untag().clone();
-        match &value {
-            closure!(c) => {
-                if args.is_empty() && c.params().is_empty() {
-                    value
-                } else {
-                    self.apply_closure_with(c, args, span, marks)
+        let closures = self.closures_of_value(&value);
+        if matches!(value, Ty::Union(_)) && !closures.is_empty() && !args.is_empty() {
+            // A union that mixes type functions with other types: applying it
+            // applies each closure and keeps the other members in the answer.
+            let mut items: Vec<TypeValue> = vec![];
+            for c in closures {
+                let r = self.apply_closure_with(&c, args.clone(), span, marks.clone());
+                match r.untag().clone() {
+                    Ty::Union(inner) => items.extend(inner.into_vec()),
+                    other => items.push(other),
                 }
             }
+            if let Ty::Union(members) = &value {
+                for m in members {
+                    if self.closure_of_value(m).is_none() {
+                        items.push(m.clone());
+                    }
+                }
+            }
+            return Ty::Union(items.into());
+        }
+        match &value {
+            closure!(c) if !args.is_empty() || !c.params().is_empty() => {
+                self.apply_closure_with(c, args, span, marks)
+            }
+            closure!(_) => value,
             _ if args.is_empty() => value,
             _ => {
                 self.err(name, "not a callable type function", span);
@@ -1436,6 +1556,7 @@ impl<'a> EvalCtx<'a> {
         name: &str,
         params: &[TypeFnParam],
         ret: &TypeDesc,
+        captured: &[HashMap<Box<str>, (TypeValue, bool)>],
         args: Box<[TypeValue]>,
         span: Span,
     ) -> TypeValue {
@@ -1459,7 +1580,7 @@ impl<'a> EvalCtx<'a> {
         for (param, arg) in params.iter().zip(args.iter()) {
             let pname = match param {
                 TypeFnParam::Typed((n, _), _, _) => n,
-                TypeFnParam::Name(n, _) | TypeFnParam::Kinded(n, _, _) => &n.0,
+                TypeFnParam::Name(n, _) | TypeFnParam::Kinded(n, _, _, _) => &n.0,
                 TypeFnParam::Var(..) => continue,
             };
             frame.insert(pname.clone().into_boxed_str(), (arg.clone(), false));
@@ -1485,7 +1606,10 @@ impl<'a> EvalCtx<'a> {
                 .collect();
             frame.insert("...".into(), (tv!(Type::TypeTuple(left, None)), false));
         }
-        let saved_frames = std::mem::take(&mut self.frames);
+        let saved_len = self.frames.len();
+        for f in captured.iter() {
+            self.frames.push(f.clone());
+        }
         self.frames.push(frame);
         self.evaluating_inline.insert(name.into());
         self.depth += 1;
@@ -1509,7 +1633,7 @@ impl<'a> EvalCtx<'a> {
             rename_contributed(&mut c, start, &rename);
         }
         self.depth -= 1;
-        self.frames = saved_frames;
+        self.frames.truncate(saved_len);
         self.evaluating_inline.remove(name);
         if self.recursive_inline.as_deref() == Some(name) {
             self.recursive_inline = None;
@@ -1539,9 +1663,12 @@ impl<'a> EvalCtx<'a> {
     ) -> TypeValue {
         match c {
             TypeClosure::Rust { name, func } => self.call_rust(name, *func, args, span, marks),
-            TypeClosure::Inline { name, params, ret } => {
-                self.call_inline_closure(name, params, ret, args, span)
-            }
+            TypeClosure::Inline {
+                name,
+                params,
+                ret,
+                captured,
+            } => self.call_inline_closure(name, params, ret, captured, args, span),
             TypeClosure::Duka {
                 name,
                 params,
@@ -1899,6 +2026,30 @@ impl<'a> EvalCtx<'a> {
             TypeDesc::Union(members) => {
                 Kind::Either(members.iter().map(|m| self.eval_kind_kctx(m)).collect())
             }
+            TypeDesc::FnLit(params, body) => {
+                let param_kinds = params
+                    .iter()
+                    .map(|p| p.source().map(|s| self.eval_kind_kctx(s)).unwrap_or(Kind::AnyType))
+                    .collect();
+                let returns = body
+                    .2
+                    .as_ref()
+                    .map(|r| r.tys.iter().map(|t| self.eval_kind_kctx(t)).collect::<Vec<_>>())
+                    .unwrap_or_else(|| {
+                        let ty = body.4.0.first().map_or(Type::Any, |stmt| match &stmt.0 {
+                            NodeKind::Return(vals, _) => vals.first().map_or(Type::Any, |v| match &v.0 {
+                                NodeKind::TypeLit(t) => self.eval_type(t).to_type(),
+                                _ => Type::Any,
+                            }),
+                            _ => Type::Any,
+                        });
+                        vec![Kind::OfType(ty)]
+                    });
+                Kind::TypeFn(Some(Box::new(duka_shared::dtype::FunctionKind {
+                    params: param_kinds,
+                    returns: returns.into(),
+                })))
+            }
             TypeDesc::Function(Some(sig)) => {
                 let kind_members = sig
                     .params
@@ -1906,13 +2057,15 @@ impl<'a> EvalCtx<'a> {
                     .chain(sig.returns.iter())
                     .any(kind_spelling);
                 if kind_members {
-                    Kind::TypeFn(None)
+                    Kind::TypeFn(Some(Box::new(duka_shared::dtype::FunctionKind {
+                        params: sig.params.iter().map(|p| self.eval_kind_kctx(p)).collect(),
+                        returns: sig.returns.iter().map(|r| self.eval_kind_kctx(r)).collect(),
+                    })))
                 } else {
                     let ty = self.eval_type(desc).to_type();
                     self.kind_of_type_kctx(ty)
                 }
             }
-            TypeDesc::FnLit(..) => Kind::TypeFn(None),
             TypeDesc::Pure(ty) => self.kind_of_type_kctx(ty.clone()),
             _ => {
                 let ty = self.eval_type(desc).to_type();
@@ -1964,7 +2117,7 @@ impl<'a> EvalCtx<'a> {
                 frame.insert(name.0.clone().into_boxed_str(), (arg.clone(), false));
             }
         }
-        let saved = std::mem::take(&mut self.frames);
+        let saved_len = self.frames.len();
         self.frames.push(frame);
         let mut ok = true;
         for index in args.len()..fixed {
@@ -1981,7 +2134,7 @@ impl<'a> EvalCtx<'a> {
             }
             expanded.push(value);
         }
-        self.frames = saved;
+        self.frames.truncate(saved_len);
         if !ok {
             self.err(
                 fn_name,
@@ -2036,13 +2189,9 @@ impl<'a> EvalCtx<'a> {
         }
         self.frames.push(frame.clone());
         for (param, arg) in params.iter().zip(args.iter()) {
-            let verdict = match param {
-                TypeFnParam::Kinded(_, kind, _) => kind_accepts(kind, arg),
-                TypeFnParam::Typed(_, t, _) => {
-                    let kind = self.eval_kind_kctx(t);
-                    kind_accepts(&kind, arg)
-                }
-                _ => Ok(()),
+            let verdict = match param.source() {
+                Some(source) => kind_accepts(&self.eval_kind_kctx(source), arg),
+                None => Ok(()),
             };
             if let Err(msg) = verdict {
                 let name = param.name().map(|n| n.0.as_str()).unwrap_or("...");
@@ -2496,7 +2645,7 @@ impl<'a> EvalCtx<'a> {
     ) -> Option<Box<TypeClosure>> {
         if let Path::Base((name, _)) = path
             && let Some(found) = self.lookup_frame(name)
-            && let closure!(c) = found.without_tag()
+            && let Some(c) = self.closure_of_value(&found)
         {
             return Some(c);
         }
@@ -2923,15 +3072,16 @@ impl<'a> EvalCtx<'a> {
         op: &BinOp,
         span: Span,
     ) -> Option<TypeValue> {
-        // `base & where(...)` attaches the pattern userdata to the base type.
+        // `base & where(...)` attaches a bare predicate to the base type and
+        // materializes `Type::Pattern`.
         if matches!(op, BinOp::BitAnd) {
-            for (base, pat) in [(left, right), (right, left)] {
-                if let Some(p) = as_pattern(pat) {
+            for (base, pred) in [(left, right), (right, left)] {
+                if let Some(p) = as_pred(pred) {
                     let base_ty = base.to_type();
-                    return Some(pattern_value(Pattern {
+                    return Some(Ty::Pattern(Box::new(Pattern {
                         base: base_ty,
-                        pred: p.pred.clone(),
-                    }));
+                        pred: p.clone(),
+                    })));
                 }
             }
         }
@@ -2972,6 +3122,17 @@ impl<'a> EvalCtx<'a> {
         match value.untag() {
             Ty::Ext(crate::analyzer::tyval::TypeLeaf::Closure(c)) => Some(c.clone()),
             _ => None,
+        }
+    }
+
+    /// Every type closure inside a value, following unions. A value handed to a
+    /// type-function parameter can be a union that mixes closures with other
+    /// types; applying it means applying each closure it carries.
+    fn closures_of_value(&self, value: &TypeValue) -> Vec<Box<TypeClosure>> {
+        match value.untag() {
+            Ty::Ext(crate::analyzer::tyval::TypeLeaf::Closure(c)) => vec![c.clone()],
+            Ty::Union(items) => items.iter().filter_map(|v| self.closure_of_value(v)).collect(),
+            _ => vec![],
         }
     }
 
@@ -3085,6 +3246,12 @@ impl<'a> EvalCtx<'a> {
             },
             NodeKind::Unary(who, op) => {
                 let ty: TypeValue = self.eval_expr_to_type(fn_name, who, caller_span).into();
+                // A pattern (like unit) has its own unary algebra for `not`.
+                if let Ty::Ext(crate::analyzer::tyval::TypeLeaf::UserData(d)) = ty.untag()
+                    && let Some(v) = d.payload.unary(op.clone())
+                {
+                    return ExprReturn::Value(v);
+                }
                 match (ty.without_tag(), op) {
                     (tv!(Type::Literal(ConstValue::Int(n))), UnOp::BitNot) => {
                         tv!(Type::Literal(ConstValue::Int(!n)))
@@ -3152,6 +3319,15 @@ impl<'a> EvalCtx<'a> {
                 let path = match &callee.0 {
                     NodeKind::Access(path) => path.as_ref(),
                     _ => {
+                        // A callee that is not a path can still evaluate to a
+                        // closure: `Make()(x)` where Make returns a type fn.
+                        let value = self.eval_expr_to_type(fn_name, callee, caller_span);
+                        if let ExprReturn::Value(v) = value
+                            && let Some(c) = self.closure_of_value(&v)
+                        {
+                            self.arg_marks = Some(arg_marks.into_boxed_slice());
+                            return ExprReturn::Value(self.apply_closure(&c, args, caller_span));
+                        }
                         self.err(
                             fn_name,
                             "unsupported callee, only a type function name",
@@ -3171,6 +3347,17 @@ impl<'a> EvalCtx<'a> {
                 {
                     return ExprReturn::Value(tv!(Type::Any));
                 }
+                // A parenthesized expression callee can evaluate to a closure returned by
+                // another call, e.g. `(Make())(x)`. Read it before the general path walk.
+                if let Path::Expr(inner) = path {
+                    let value = self.eval_expr_to_type(fn_name, inner, caller_span);
+                    if let ExprReturn::Value(v) = value
+                        && let Some(c) = self.closure_of_value(&v)
+                    {
+                        self.arg_marks = Some(arg_marks.into_boxed_slice());
+                        return ExprReturn::Value(self.apply_closure(&c, args, caller_span));
+                    }
+                }
                 // A path applied to arguments is read with the arguments. This comes before the
                 // closure lookup on purpose: that lookup evaluates the path to see
                 // whether it reaches a closure, which is a different question, and
@@ -3187,6 +3374,18 @@ impl<'a> EvalCtx<'a> {
                         return ExprReturn::Value(v);
                     }
                     return ExprReturn::Value(tv!(Type::Any));
+                }
+                // A frame parameter can hold a union of type functions. That is
+                // applied value-wise (each closure contributes an answer) rather
+                // than through the single-closure path lookup below.
+                if let Path::Base((name, _)) = path
+                    && let Some(found) = self.lookup_frame(name)
+                    && matches!(found.untag(), Ty::Union(_))
+                    && !self.closures_of_value(&found).is_empty()
+                {
+                    let marks = Some(arg_marks.into_boxed_slice());
+                    self.arg_marks = marks.clone();
+                    return ExprReturn::Value(self.apply_value(name, found, args, caller_span, marks));
                 }
                 if let Some(c) = self.lookup_path_closure(fn_name, path, caller_span) {
                     self.arg_marks = Some(arg_marks.into_boxed_slice());
@@ -3219,6 +3418,12 @@ impl<'a> EvalCtx<'a> {
             // `false` itself.
             NodeKind::Binary(a, b, op @ (BinOp::And | BinOp::Or)) => {
                 let left: TypeValue = self.eval_expr_to_type(fn_name, a, a.1).into();
+                // A pattern (like unit) has its own algebra for `and`/`or`.
+                if let Ty::Ext(crate::analyzer::tyval::TypeLeaf::UserData(d)) = left.untag()
+                    && let Some(v) = d.payload.binary(op.clone(), &self.eval_expr_to_type(fn_name, b, b.1).into())
+                {
+                    return ExprReturn::Value(v);
+                }
                 let left = Self::truth(&left);
                 let short = match op {
                     BinOp::And => !left,
@@ -3260,8 +3465,19 @@ impl<'a> EvalCtx<'a> {
                 if let Some(v) = self.unit_binary(&left, &right, op, caller_span) {
                     return ExprReturn::Value(v);
                 }
+                let left_ok = matches!(left, tv!(Type::Literal(_)));
+                let right_ok = matches!(right, tv!(Type::Literal(_)));
+                if !left_ok || !right_ok {
+                    let (span, related, msg, note) = match (left_ok, right_ok) {
+                        (false, true) => (a.1, b.1, "the left operand is not a concrete type", "the right operand is written here"),
+                        (true, false) => (b.1, a.1, "the right operand is not a concrete type", "the left operand is written here"),
+                        _ => (a.1, b.1, "neither operand is a concrete type", "the other operand is written here"),
+                    };
+                    self.err_related(fn_name, msg, span, related, note);
+                    return ExprReturn::Value(tv!(Type::Any));
+                }
                 let (tv!(Type::Literal(a)), tv!(Type::Literal(b))) = (left, right) else {
-                    return ExprReturn::Value(self.unsupported(fn_name, caller_span));
+                    unreachable!()
                 };
                 // an integer operation that cannot hold its answer reports the
                 // failure instead of panicking on the way past it
@@ -3873,7 +4089,7 @@ fn rename_map(params: &[TypeFnParam], args: &[TypeValue]) -> RenameMap {
         .filter_map(|(i, p)| {
             let name = match p {
                 TypeFnParam::Typed((n, _), _, _) => n.clone().into_boxed_str(),
-                TypeFnParam::Name(n, _) | TypeFnParam::Kinded(n, _, _) => {
+                TypeFnParam::Name(n, _) | TypeFnParam::Kinded(n, _, _, _) => {
                     n.0.clone().into_boxed_str()
                 }
                 TypeFnParam::Var(..) => return None,

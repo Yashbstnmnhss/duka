@@ -1,13 +1,13 @@
 use duka_macros::duka_builtin_type_def;
-use duka_shared::dtype::{CmpOp, NumPred, Pattern, Pred, TextPred, Type};
+use duka_shared::dtype::{CmpOp, NumPred, Pattern, Pred, TextPred, Ty, Type};
 use duka_shared::value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt};
 
 use super::{TypeResult, plain, string_arg};
-use crate::analyzer::tyval::{TypeValue, TypeValueExt, pattern_value};
+use crate::analyzer::tyval::{TypeValue, TypeValueExt};
 
 #[inline(always)]
 fn pat_of(base: Type, pred: Pred) -> TypeResult {
-    plain(pattern_value(Pattern { base, pred }))
+    plain(Ty::Pattern(Box::new(Pattern { base, pred })))
 }
 
 enum Bound {
@@ -118,6 +118,7 @@ fn not_pat(v: Box<[TypeValue]>) -> TypeResult {
         Pred::Int(x) => Pred::Int(x.clone().not()),
         Pred::Num(x) => Pred::Num(x.clone().not()),
         Pred::Text(x) => Pred::Text(TextPred::Not(Box::new(x.clone()))),
+        Pred::Quant(q, x) => Pred::Quant(*q, Box::new(x.clone().not())),
     };
     pat_of(p.base.clone(), pred)
 }

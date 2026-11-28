@@ -119,7 +119,7 @@ fn type_fn_meta(name: String, params: &[TypeFnParam]) -> MetaInfo {
         .map(|p| {
             let (name, kind) = match p {
                 TypeFnParam::Name(n, _) => (n.0.clone(), "type".to_owned()),
-                TypeFnParam::Kinded(n, kind, _) => (n.0.clone(), kind.to_string()),
+                TypeFnParam::Kinded(n, kind, _, _) => (n.0.clone(), kind.to_string()),
                 TypeFnParam::Typed(n, ty, _) => (n.0.clone(), ty.to_string()),
                 TypeFnParam::Var(_, Some(n)) => (format!("...{}", n.0), "type".to_owned()),
                 TypeFnParam::Var(_, None) => ("...".to_owned(), "type".to_owned()),
@@ -391,6 +391,7 @@ fn resolve_named_type(analysis: &ScopeAnalysis, name: &str, args: &[Type]) -> Op
         type_fns: &analysis.type_fns,
         inline_type_fns: &analysis.inline_type_fns,
         objects: &analysis.objects,
+        enums: &analysis.enums,
         aliases: &analysis.aliases,
         type_values: &analysis.type_values,
         results: analysis.call_cache.clone(),

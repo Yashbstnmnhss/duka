@@ -2,14 +2,14 @@ use std::{collections::HashMap, fmt::Display};
 
 use duka_shared::{
     constants::ctype,
-    dtype::{Brand, Constraint, Kind, KindShape, NoExt, Pattern, Ty, Type, Units},
-    types::BinOp,
+    dtype::{Brand, Constraint, Kind, KindShape, NoExt, Pattern, Pred, Ty, Type, Units},
+    types::{BinOp, UnOp},
     value::ConstValue,
 };
 
 use crate::{
     analyzer::builtin::TypeFunctionBuiltin,
-    parser::ast::{FuncBody, ReturnAnnotation, TypeDesc, TypeFnParam},
+    parser::ast::{FuncBody, NodeKind, ReturnAnnotation, TypeDesc, TypeFnParam},
 };
 
 /// What the type context adds past the value context: the evaluator's
@@ -26,8 +26,12 @@ pub trait TypeUserDataPayload: std::fmt::Debug + Send + Sync {
     fn display(&self) -> String {
         self.as_type().to_string()
     }
-    /// The payload's algebra for `*` `/` `^`.
+    /// The payload's algebra for its own operators.
     fn binary(&self, _op: BinOp, _other: &TypeValue) -> Option<TypeValue> {
+        None
+    }
+    /// The payload's unary algebra, for `not`.
+    fn unary(&self, _op: UnOp) -> Option<TypeValue> {
         None
     }
 }
@@ -53,9 +57,11 @@ impl PartialEq for TypeUserData {
     }
 }
 
-impl TypeUserDataPayload for Pattern {
+/// A bare predicate as a type-context userdata, materialized into a `Type` only
+/// when `&` attaches a base to it. Like `Units`, it carries no base of its own.
+impl TypeUserDataPayload for Pred {
     fn type_name(&self) -> &'static str {
-        ctype::PATTERN_UD
+        ctype::PRED_UD
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -63,14 +69,32 @@ impl TypeUserDataPayload for Pattern {
     fn clone_box(&self) -> Box<dyn TypeUserDataPayload> {
         Box::new(self.clone())
     }
+    fn display(&self) -> String {
+        self.to_string()
+    }
     fn eq_box(&self, other: &dyn TypeUserDataPayload) -> bool {
         other
             .as_any()
-            .downcast_ref::<Pattern>()
+            .downcast_ref::<Pred>()
             .is_some_and(|p| p == self)
     }
     fn as_type(&self) -> Type {
-        Ty::Pattern(Box::new(self.clone()))
+        Ty::Pattern(Box::new(Pattern {
+            base: Type::Any,
+            pred: self.clone(),
+        }))
+    }
+    fn binary(&self, op: BinOp, other: &TypeValue) -> Option<TypeValue> {
+        let rhs = as_pred(other)?;
+        let pred = match op {
+            BinOp::And => self.clone().and(rhs.clone()),
+            BinOp::Or => self.clone().or(rhs.clone()),
+            _ => return None,
+        };
+        Some(pred_value(pred))
+    }
+    fn unary(&self, op: UnOp) -> Option<TypeValue> {
+        matches!(op, UnOp::Not).then(|| pred_value(self.clone().not()))
     }
 }
 
@@ -198,18 +222,25 @@ impl Default for TypeLeaf {
 pub fn as_pattern(value: &TypeValue) -> Option<&Pattern> {
     match value.untag() {
         Ty::Pattern(p) => Some(p),
-        Ty::Ext(TypeLeaf::UserData(d)) if &*d.name == ctype::PATTERN_UD => {
-            d.payload.as_any().downcast_ref::<Pattern>()
-        }
         _ => None,
     }
 }
 
-pub fn pattern_value(pattern: Pattern) -> TypeValue {
+pub fn pred_value(pred: Pred) -> TypeValue {
     Ty::Ext(TypeLeaf::UserData(TypeUserData {
-        name: ctype::PATTERN_UD.into(),
-        payload: Box::new(pattern),
+        name: ctype::PRED_UD.into(),
+        payload: Box::new(pred),
     }))
+}
+
+pub fn as_pred(value: &TypeValue) -> Option<&Pred> {
+    match value.untag() {
+        Ty::Pattern(p) => Some(&p.pred),
+        Ty::Ext(TypeLeaf::UserData(d)) if &*d.name == ctype::PRED_UD => {
+            d.payload.as_any().downcast_ref::<Pred>()
+        }
+        _ => None,
+    }
 }
 
 pub fn unit_value(units: Units) -> TypeValue {
@@ -268,6 +299,17 @@ pub fn to_type_lossy(value: &TypeContext) -> Type {
             args: args.iter().map(to_type_lossy).collect(),
             module: module.clone(),
             mt: mt.as_deref().map(|t| Box::new(to_type_lossy(t))),
+        },
+        Ty::Enum {
+            id,
+            name,
+            args,
+            module,
+        } => Ty::Enum {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(to_type_lossy).collect(),
+            module: module.clone(),
         },
         Ty::Any => Ty::Any,
         Ty::Unknown => Ty::Unknown,
@@ -345,10 +387,62 @@ fn explode(ty: &Type) -> TypeValue {
 }
 
 /// Whether a value is a type function, in any evaluator shape.
-pub fn is_typefn_value(value: &TypeValue) -> bool {
+pub fn has_typefn_value(value: &TypeValue) -> bool {
     match untag(value) {
         Ty::Ext(TypeLeaf::Closure(_)) => true,
-        Ty::Union(items) => items.iter().all(is_typefn_value),
+        Ty::Union(items) => items.iter().all(has_typefn_value),
+        _ => false,
+    }
+}
+
+pub fn closure_return(c: &TypeClosure) -> Vec<Type> {
+    if let Some(r) = c.return_annotation() {
+        return r.tys.iter().map(|t| t.as_type()).collect();
+    }
+    let TypeClosure::Duka { body, .. } = c else {
+        return vec![Type::Any];
+    };
+    vec![
+        body.4
+            .0
+            .first()
+            .and_then(|stmt| match &stmt.0 {
+                NodeKind::Return(vals, _) => vals.first().and_then(|v| match &v.0 {
+                    NodeKind::TypeLit(t) => Some(t.as_type()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .unwrap_or(Type::Any),
+    ]
+}
+
+/// Whether a value of kind `have` can stand where kind `want` is expected.
+/// Used to compare the parameter/return kinds of two type families, where both
+/// sides are kinds rather than values.
+fn kind_compatible(want: &Kind<NoExt>, have: &Kind<NoExt>) -> bool {
+    match (want, have) {
+        (Kind::AnyType, _) => true,
+        (_, Kind::AnyType) => true,
+        (Kind::OfType(a), Kind::OfType(b)) => a.accepts(b) || b.is_top(),
+        (Kind::LiteralType(a), Kind::LiteralType(b)) => a.accepts(b) || b.is_top(),
+        (Kind::Shape(a, x), Kind::Shape(b, y)) => {
+            a == b
+                && x.len() == y.len()
+                && x.iter().zip(y.iter()).all(|(p, q)| kind_compatible(p, q))
+        }
+        (Kind::TypeFn(a), Kind::TypeFn(b)) => match (a, b) {
+            (None, _) => true,
+            (_, None) => true,
+            (Some(x), Some(y)) => {
+                x.params.len() == y.params.len()
+                    && x.returns.len() == y.returns.len()
+                    && x.params.iter().zip(y.params.iter()).all(|(p, q)| kind_compatible(p, q))
+                    && x.returns.iter().zip(y.returns.iter()).all(|(p, q)| kind_compatible(p, q))
+            }
+        },
+        (Kind::Either(ws), h) => ws.iter().any(|w| kind_compatible(w, h)),
+        (w, Kind::Either(hs)) => hs.iter().any(|h| kind_compatible(w, h)),
         _ => false,
     }
 }
@@ -370,6 +464,9 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
     match kind {
         Kind::AnyType => Ok(()),
         Kind::OfType(bound) => {
+            if bound.is_top() {
+                return Ok(());
+            }
             if matches!(ty, Ty::Ext(TypeLeaf::Closure(_))) {
                 return Err(format!("expected {bound}, got a type function"));
             }
@@ -392,12 +489,48 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
             other => Err(format!("expected a literal type, got {other}")),
         },
         Kind::Shape(shape, args) => shape_accepts(*shape, args, value),
-        Kind::TypeFn(_) => {
-            if is_typefn_value(value) {
-                Ok(())
-            } else {
-                Err(format!("expected a type function, got {}", value.to_type()))
+        Kind::TypeFn(signature) => {
+            let Ty::Ext(TypeLeaf::Closure(c)) = value.untag() else {
+                return Err(format!("expected a type function, got {}", value.to_type()));
+            };
+            let Some(sig) = signature.as_deref() else {
+                return Ok(());
+            };
+            if !sig.params.is_empty() && c.params().len() != sig.params.len() {
+                return Err(format!(
+                    "expected a type function of {} argument(s), got {}",
+                    sig.params.len(),
+                    c.params().len()
+                ));
             }
+            for (want, param) in sig.params.iter().zip(c.params().iter()) {
+                let have = param
+                    .source()
+                    .and_then(|s| s.kind_of())
+                    .unwrap_or(Kind::AnyType);
+                if !kind_compatible(want, &have) {
+                    return Err(format!(
+                        "type function parameter kind mismatch, expected {want}, got {have}"
+                    ));
+                }
+            }
+            let have: Vec<Type> = closure_return(c);
+            if have.len() != sig.returns.len() {
+                return Err(format!(
+                    "expected a type function returning {} value(s), got {}",
+                    sig.returns.len(),
+                    have.len()
+                ));
+            }
+            for (want, have) in sig.returns.iter().zip(have.iter()) {
+                let have_kind = Kind::OfType(have.clone());
+                if !kind_compatible(want, &have_kind) {
+                    return Err(format!(
+                        "expected a type function returning {want}, got {have}"
+                    ));
+                }
+            }
+            Ok(())
         }
         Kind::Either(members) => {
             for member in members.iter() {
@@ -413,6 +546,7 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
 fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> Result<(), String> {
     let ty = untag(value);
     match (shape, ty) {
+        (KindShape::Enum, Ty::Enum { .. }) => Ok(()),
         (KindShape::Object, Ty::Object { args: slots, .. }) => {
             if args.is_empty() {
                 return Ok(());
@@ -429,11 +563,27 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
             }
             Ok(())
         }
-        (KindShape::Array, Ty::Array(inner)) => {
+        (KindShape::Array, _) => {
             if args.len() > 1 {
                 return Err("expected at most one kind argument for type array".to_owned());
             }
-            match (args.first(), inner.as_deref()) {
+            let element = match ty {
+                Ty::Array(inner) => inner.as_deref(),
+                // `[int]` is a tuple literal but is the array the same way
+                // `array<int>` is: check every element against the kind.
+                Ty::TypeTuple(items, rest) => {
+                    for item in items.iter().chain(rest.iter().map(|r| r.as_ref())) {
+                        if let Some(kind) = args.first() {
+                            kind_accepts(kind, item)?;
+                        }
+                    }
+                    None
+                }
+                _ => {
+                    return Err(format!("expected type array, got {}", ty.to_type()));
+                }
+            };
+            match (args.first(), element) {
                 (Some(kind), Some(inner)) => kind_accepts(kind, inner),
                 (Some(_), None) | (None, _) => Ok(()),
             }
@@ -454,7 +604,9 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
             }
             Ok(())
         }
-        (KindShape::Record, Ty::TypeTable(..)) => {
+        (KindShape::Record, Ty::TypeTable(..))
+        | (KindShape::Record, Ty::Object { .. })
+        | (KindShape::Record, Ty::Table(..)) => {
             if args.is_empty() {
                 Ok(())
             } else {
@@ -500,11 +652,7 @@ pub fn collapse(value: &TypeContext) -> Type {
     let leaf = |value: &TypeLeaf| match value {
         TypeLeaf::Final(ty) => ty.clone(),
         TypeLeaf::Tagged { ty, .. } => collapse(ty),
-        // A type function is a value, not a type. The pure `Type` cannot carry
-        // its body, so a closure that reaches here degrades to an unannotated
-        // function type: it still reads as callable, but it cannot stand in for
-        // a concrete type. Callers that need to apply it keep the `TypeContext`.
-        TypeLeaf::Closure(_) => Ty::Function(None),
+        TypeLeaf::Closure(_) => Ty::Function(None), // FIXME
         TypeLeaf::Constraints(_) => Ty::Any,
         TypeLeaf::UserData(d) => d.payload.as_type(),
     };
@@ -543,6 +691,17 @@ pub fn collapse(value: &TypeContext) -> Type {
             args: args.iter().map(collapse).collect(),
             module: module.clone(),
             mt: mt.as_deref().map(|x| Box::new(collapse(x))),
+        },
+        Ty::Enum {
+            id,
+            name,
+            args,
+            module,
+        } => Ty::Enum {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(collapse).collect(),
+            module: module.clone(),
         },
         Ty::Any => Ty::Any,
         Ty::Unknown => Ty::Unknown,
@@ -588,15 +747,36 @@ mod tests {
     }
 
     #[test]
-    fn a_pattern_value_is_userdata_and_materializes_back() {
+    fn anonymous_closure_names_include_captured_environment() {
+        use crate::parser::ast::{Block, TypeFnParam};
+        use duka_shared::value::ConstValue;
+
+        let body = FuncBody(
+            [].into(),
+            [].into(),
+            None,
+            [].into(),
+            Box::new(Block([].into())),
+        );
+        let params: Box<[TypeFnParam]> = [].into();
+        let mut cap1 = HashMap::new();
+        cap1.insert("n".into(), (tv!(Type::Literal(ConstValue::Int(1))), false));
+        let mut cap2 = HashMap::new();
+        cap2.insert("n".into(), (tv!(Type::Literal(ConstValue::Int(2))), false));
+        let a = anon_closure_name(&params, &body, &[cap1]);
+        let b = anon_closure_name(&params, &body, &[cap2]);
+        assert_ne!(a, b, "different captures must name different closures");
+    }
+
+    #[test]
+    fn a_pattern_is_a_materialized_type_not_userdata() {
         use duka_shared::dtype::{CmpOp, NumPred, Pred};
 
         let p = Pattern {
             base: Type::Int,
             pred: Pred::Int(NumPred::cmp(CmpOp::Gt, 0)),
         };
-        let value = pattern_value(p.clone());
-        assert!(matches!(value, Ty::Ext(TypeLeaf::UserData(_))));
+        let value = Ty::Pattern(Box::new(p.clone()));
         assert_eq!(value.to_type(), Ty::Pattern(Box::new(p.clone())));
         assert_eq!(as_pattern(&value), Some(&p));
     }
@@ -760,6 +940,7 @@ pub enum TypeClosure {
         name: Box<str>,
         params: Box<[TypeFnParam]>,
         ret: Box<TypeDesc>,
+        captured: Vec<HashMap<Box<str>, (TypeValue, bool)>>,
     },
     Rust {
         name: Box<str>,
@@ -785,19 +966,48 @@ impl PartialEq for TypeClosure {
                 },
             ) => name == name2 && params == params2 && body == body2 && captured == captured2,
             (
-                Inline { name, params, ret },
+                Inline {
+                    name,
+                    params,
+                    ret,
+                    captured,
+                },
                 Inline {
                     name: name2,
                     params: params2,
                     ret: ret2,
+                    captured: captured2,
                 },
-            ) => name == name2 && params == params2 && ret == ret2,
+            ) => name == name2 && params == params2 && ret == ret2 && captured == captured2,
             (Rust { name, .. }, Rust { name: name2, .. }) => {
                 name == name2 // Only check name, leave alone function pointer
             }
             _ => false,
         }
     }
+}
+
+/// A stable, distinct name for an anonymous closure literal, derived from its
+/// body and captured environment so two different literals never share one.
+pub fn anon_closure_name(
+    params: &[TypeFnParam],
+    body: &FuncBody,
+    captured: &[HashMap<Box<str>, (TypeValue, bool)>],
+) -> Box<str> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{params:?}").hash(&mut h);
+    format!("{body:?}").hash(&mut h);
+    for frame in captured {
+        let mut entries: Vec<_> = frame.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (key, (value, mutable)) in entries {
+            key.hash(&mut h);
+            format!("{value:?}").hash(&mut h);
+            mutable.hash(&mut h);
+        }
+    }
+    format!("__anon_{:016x}", h.finish()).into_boxed_str()
 }
 
 impl TypeClosure {
@@ -815,11 +1025,17 @@ impl TypeClosure {
         }
     }
 
-    pub fn inline(name: &str, params: Box<[TypeFnParam]>, ret: &TypeDesc) -> Self {
+    pub fn inline(
+        name: &str,
+        params: Box<[TypeFnParam]>,
+        ret: &TypeDesc,
+        captured: Vec<HashMap<Box<str>, (TypeValue, bool)>>,
+    ) -> Self {
         TypeClosure::Inline {
             name: name.into(),
             params,
             ret: Box::new(ret.clone()),
+            captured,
         }
     }
 
@@ -835,6 +1051,54 @@ impl TypeClosure {
             TypeClosure::Duka { name, .. }
             | TypeClosure::Inline { name, .. }
             | TypeClosure::Rust { name, .. } => name,
+        }
+    }
+
+    /// Hashes what makes a closure distinct: its body and the values it
+    /// captured. Captured frames are maps, so their entries are sorted before
+    /// hashing to keep the answer stable between calls.
+    pub fn hash_identity<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        match self {
+            TypeClosure::Duka {
+                name,
+                params,
+                body,
+                captured,
+            } => {
+                name.hash(h);
+                format!("{params:?}").hash(h);
+                format!("{body:?}").hash(h);
+                for frame in captured {
+                    let mut entries: Vec<_> = frame.iter().collect();
+                    entries.sort_by(|a, b| a.0.cmp(b.0));
+                    for (key, (value, mutable)) in entries {
+                        key.hash(h);
+                        format!("{value:?}").hash(h);
+                        mutable.hash(h);
+                    }
+                }
+            }
+            TypeClosure::Inline {
+                name,
+                params,
+                ret,
+                captured,
+            } => {
+                name.hash(h);
+                format!("{params:?}").hash(h);
+                format!("{ret:?}").hash(h);
+                for frame in captured {
+                    let mut entries: Vec<_> = frame.iter().collect();
+                    entries.sort_by(|a, b| a.0.cmp(b.0));
+                    for (key, (value, mutable)) in entries {
+                        key.hash(h);
+                        format!("{value:?}").hash(h);
+                        mutable.hash(h);
+                    }
+                }
+            }
+            TypeClosure::Rust { name, .. } => name.hash(h),
         }
     }
 

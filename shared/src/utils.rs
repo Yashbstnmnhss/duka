@@ -10,7 +10,7 @@ use unicode_ident::{is_xid_continue, is_xid_start};
 
 use crate::{
     attributes::Attributes,
-    dtype::{ObjectId, Type},
+    dtype::{EnumId, ObjectId, Type},
     errors::Span,
     value::ConstValue,
 };
@@ -399,6 +399,7 @@ pub enum SymbolType {
     Function,
     Constant(ConstValue),
     ObjectClass(ObjectId),
+    Enum(EnumId),
     TypeAlias(usize),
     /// 编译期类型函数, id 关联 analyzer 的 type_fns 集合
     TypeFunction(usize),
@@ -430,6 +431,10 @@ pub enum SymbolType {
 }
 
 impl SymbolType {
+    pub const fn is_enum(&self) -> bool {
+        matches!(self, Self::Enum(_))
+    }
+
     /// Whether this symbol lives in the type namespace rather than the value
     /// namespace. A single name may be declared in both, so each lookup knows
     /// which half of the symbol table to consult.
@@ -437,6 +442,7 @@ impl SymbolType {
         matches!(
             self,
             Self::ObjectClass(_)
+                | Self::Enum(_)
                 | Self::TypeAlias(_)
                 | Self::TypeFunction(_)
                 | Self::InlineTypeFunction(_)
@@ -776,6 +782,22 @@ impl SymbolTable {
         self.declare_with(
             key,
             SymbolType::ObjectClass(id),
+            span,
+            global,
+            None,
+            Attributes::default(),
+        )
+    }
+    pub fn declare_enum(
+        &mut self,
+        key: impl Into<Box<str>>,
+        span: Span,
+        global: bool,
+        id: EnumId,
+    ) -> usize {
+        self.declare_with(
+            key,
+            SymbolType::Enum(id),
             span,
             global,
             None,

@@ -41,6 +41,40 @@ end
 }
 
 #[test]
+fn a_branch_refinement_does_not_leak_past_the_join() {
+    // The `~= 1` in the `if` narrows only inside that branch. After the join the
+    // name is its declared type again -- not a union of that type and its own
+    // refinement, which used to poison every later use (and `asds - 2`).
+    simple_run(
+        r#"
+type UF = float & where(>= 1 and < 65536 and ~= 3 and ~= 4)
+local asds: UF = 65536 - 23232
+if asds ~= 1 then
+    local inner: float & where(>= 1 and < 65536) = asds
+end
+local after: UF = asds
+local minus: float & where(>= -1 and < 65534 and ~= 1 and ~= 2) = asds - 2
+while asds > 2 do
+    local body: UF = asds
+end
+"#,
+    )
+    .unwrap();
+    // the refinement is still gone after the join: it cannot be assigned back
+    assert!(
+        simple_run(
+            r#"
+type UF = float & where(>= 1 and < 65536 and ~= 3 and ~= 4)
+local asds: UF = 65536 - 23232
+if asds ~= 1 then end
+local after: float & where(~= 1 and ~= 3 and ~= 4 and >= 1 and < 65536) = asds
+"#,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn comparisons_narrow_unions_and_patterns() {
     // A union keeps only members that could satisfy the comparison.
     simple_run(
@@ -107,6 +141,74 @@ local s: Short = "a"
         )
         .is_err()
     );
+}
+
+#[test]
+fn patterns_check_values_inside_containers() {
+    // A pattern in an element/field slot checks the written literal there.
+    for src in [
+        "type Pos = int & where(> 0)\nlocal a: array<Pos> = [-1]\n",
+        "type Pos = int & where(> 0)\nlocal a: [Pos] = [-1]\n",
+        "type Pos = int & where(> 0)\nlocal a: { x: Pos } = { x = -1 }\n",
+    ] {
+        assert!(simple_run(src).is_err(), "{src}");
+    }
+    // Valid values pass.
+    simple_run("type Pos = int & where(> 0)\nlocal a: array<Pos> = [1, 2]\n").unwrap();
+    simple_run("type Pos = int & where(> 0)\nlocal a: { x: Pos } = { x = 3 }\n").unwrap();
+}
+
+#[test]
+fn quantifiers_check_container_elements() {
+    simple_run("type AllPos = array<int> & where(forall > 0)\nlocal a: AllPos = [1, 2, 3]\n").unwrap();
+    assert!(simple_run("type AllPos = array<int> & where(forall > 0)\nlocal a: AllPos = [1, -2, 3]\n").is_err());
+    simple_run("type HasBig = array<int> & where(exists > 100)\nlocal a: HasBig = [1, 200, 3]\n").unwrap();
+    assert!(simple_run("type HasBig = array<int> & where(exists > 100)\nlocal a: HasBig = [1, 2, 3]\n").is_err());
+    simple_run("type AllPos = array<int> & where(forall > 0)\nlocal a: AllPos = []\n").unwrap();
+    assert!(simple_run("type HasBig = array<int> & where(exists > 100)\nlocal a: HasBig = []\n").is_err());
+    simple_run("type Bounded = array<int> & where(forall (> 0 and < 10))\nlocal a: Bounded = [1, 2, 3]\n").unwrap();
+    assert!(simple_run("type Bounded = array<int> & where(forall (> 0 and < 10))\nlocal a: Bounded = [1, 20, 3]\n").is_err());
+    simple_run("type AllPos = [int] & where(forall > 0)\nlocal a: AllPos = [1, 2]\n").unwrap();
+}
+
+#[test]
+fn patterns_compose_like_unit_values() {
+    // A standalone pattern is a userdata (like a unit): `and`/`or`/`not` compose
+    // it before `&` attaches a base type.
+    simple_run(
+        r#"
+type P = where(> 1) and where(< 5)
+type X = int & P
+local a: X = 3
+"#,
+    )
+    .unwrap();
+    assert!(
+        simple_run(
+            r#"
+type P = where(> 1) and where(< 5)
+type X = int & P
+local a: X = 9
+"#,
+        )
+        .is_err()
+    );
+    simple_run(
+        r#"
+type P = where(< 1) or where(> 5)
+type X = int & P
+local a: X = 9
+"#,
+    )
+    .unwrap();
+    simple_run(
+        r#"
+type P = not where(< 1)
+type X = int & P
+local a: X = 3
+"#,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -204,6 +306,28 @@ return open({v})
     simple_run(&src(1)).unwrap();
     simple_run(&src(3)).unwrap();
     assert!(simple_run(&src(4)).is_err());
+}
+
+#[test]
+fn a_where_range_pattern_takes_float_bounds() {
+    let src = |v: &str, range: &str| format!("type R = float & where({range})\nlocal x: R = {v}\n");
+    simple_run(&src("2.0", "1.0..3.0")).unwrap();
+    assert!(simple_run(&src("3.0", "1.0..3.0")).is_err());
+    assert!(simple_run(&src("100.0", "1.0..3.0")).is_err());
+    simple_run(&src("3.0", "1.0..=3.0")).unwrap();
+    assert!(simple_run(&src("3.5", "1.0..=3.0")).is_err());
+    let mixed = |v: &str| format!("type R = num & where(1..3.5)\nlocal x: R = {v}\n");
+    simple_run(&mixed("2.5")).unwrap();
+    assert!(simple_run(&mixed("100.0")).is_err());
+}
+
+#[test]
+fn mixed_numeric_predicates_are_not_dropped() {
+    let src = |v: &str, pred: &str| format!("type R = num & where({pred})\nlocal x: R = {v}\n");
+    simple_run(&src("5.0", "> 0 and < 10.0")).unwrap();
+    assert!(simple_run(&src("100.0", "> 0 and < 10.0")).is_err());
+    simple_run(&src("20.5", "< 0 or > 10.0")).unwrap();
+    assert!(simple_run(&src("5.0", "< 0 or > 10.0")).is_err());
 }
 
 #[test]

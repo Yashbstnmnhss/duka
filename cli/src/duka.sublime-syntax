@@ -158,7 +158,7 @@ contexts:
           scope: keyword.function.duka
 
         # 模式匹配/SUGAR 关键字
-        - match: '\b(match|object|extends|export|provide|ensure)\b'
+        - match: '\b(match|object|enum|extends|export|provide|ensure)\b'
           scope: keyword.other.duka
 
     # 字面量
