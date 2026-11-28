@@ -76,7 +76,7 @@ pub enum Ty<L> {
     /// A userdata value: a payload the runtime owns.
     ///
     /// The name is what tells one userdata from another -- a file is not a
-    /// regular expression -- and an empty name is a userdata of any kind.
+    /// regular expression. An empty name means a userdata of any kind.
     UserData {
         name: Box<str>,
         mt: Option<Box<Ty<L>>>,

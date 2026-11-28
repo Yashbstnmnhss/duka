@@ -176,6 +176,20 @@ local x: A = SSS.Ok(1)
 }
 
 #[test]
+fn a_userdata_qualified_name_resolves() {
+    // `userdata` prefixes a name the way `enum` and `object` do, and accepts a
+    // dotted path so module-owned userdata can be named without promotion.
+    simple_run(
+        r#"
+local ok, f: userdata File = io.open("a.txt", "r")
+local ok2, g: userdata io.File = io.open("b.txt", "r")
+return 1
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
 fn an_enum_refuses_a_value_it_did_not_make() {
     assert!(simple_run(
         r#"

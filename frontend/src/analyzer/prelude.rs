@@ -392,6 +392,7 @@ fn resolve_named_type(analysis: &ScopeAnalysis, name: &str, args: &[Type]) -> Op
         inline_type_fns: &analysis.inline_type_fns,
         objects: &analysis.objects,
         enums: &analysis.enums,
+        userdata_types: &analysis.userdata_types,
         aliases: &analysis.aliases,
         type_values: &analysis.type_values,
         results: analysis.call_cache.clone(),

@@ -463,7 +463,15 @@ type function OnlyRecord(t: type record) return t end
 type function OnlyTuple(t: type tuple) return t end
 ```
 
-A shape may name the kinds of its slots, checked recursively: `type array<type fn>` is an array whose element type is a type function.
+A shape may name the kinds of its slots, checked recursively: `type array<type fn>` is an array whose element type is a type function. The element kinds are checked against every element of a tuple literal, so `type array<int>` accepts both `array<int>` and `[int]`. `type record` accepts records (`{ x: int }`), objects and tables alike -- all three carry fields.
+
+A type function kind carries its signature **in kinds**, so a type family can take and return other families:
+
+```duka
+type function Apply(f: type fn(int) int) return f(int) end
+local ok: Apply(type fn(x) x) = 1      -- Ok
+local bad: Apply(type fn(x) string) = 1 -- the return kind does not match
+```
 
 A bare type is a **subset bound**, not an equality: `t: int` takes `int`, an integer literal type, and anything else that is a subtype of `int`. It is the same rule a value annotation uses.
 
@@ -479,6 +487,14 @@ end
 
 local a: OnlyInt(3) = 3         -- Ok, a literal is a subtype of int
 local b: OnlyInt(string) = ""   -- TypeMismatchErr: argument `t` has invalid kind
+```
+
+Arithmetic inside a type function works on literal types. A parameter that will be used in arithmetic should be declared `const number` (or `const int`), so a caller passing a wide type is refused at the call rather than deep inside the body:
+
+```duka
+type function Inc(n: const number) return n + 1 end
+type A = Inc(3)    -- 4
+type B = Inc(int)  -- TypeMismatchErr: `int` is not a literal type
 ```
 
 ### Return kinds

@@ -117,14 +117,13 @@ use crate::{
     parser::ast::{
         Attrs, Block, DukaChunk, EnumDef, EnumVariant, Expr, FuncBody, If, IfClause, Match,
         MatchClause, Node, NodeKind, ObjectDef, ObjectProperty, Param, ParamMode, Path, PathSuffix,
-        Stmt, TypeDesc, TypeFnParam,
-        TypeParam, WhereClause, doc_text, has_attr,
+        Stmt, TypeDesc, TypeFnParam, TypeParam, WhereClause, doc_text, has_attr,
     },
 };
 
 pub use objects::{
-    DeclaredTypeParam, EnumType, EnumVariantInfo, MethodLink, ObjectMember, ObjectMethod, ObjectType,
-    declared_type_params,
+    DeclaredTypeParam, EnumType, EnumVariantInfo, MethodLink, ObjectMember, ObjectMethod,
+    ObjectType, declared_type_params,
 };
 
 pub trait Visit {
@@ -1374,7 +1373,7 @@ pub fn seed_enums(
             .declare_enum(name.clone(), ed.name.1, ed.global, id);
         analysis
             .symbols
-            .set_attributes(owner, attributes::from_attrs(&ed.attrs, AttrUsage::Object)?);
+            .set_attributes(owner, attributes::from_attrs(&ed.attrs, AttrUsage::Enum)?);
         let variants = ed
             .variants
             .iter()

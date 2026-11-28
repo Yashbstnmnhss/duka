@@ -1231,6 +1231,39 @@ impl TypeField {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, SpanMut)]
+pub enum QualKind {
+    Object,
+    Enum,
+    UserData,
+}
+
+/// The name a qualified type refers to, split into its optional module and the
+/// name itself. `io.File` is `module: Some("io"), name: "File"`; a bare `File`
+/// has no module. Kept structured rather than a dotted string so resolution
+/// never has to split and rejoin names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, SpanMut)]
+pub struct QualName {
+    pub module: Option<Box<str>>,
+    pub name: Box<str>,
+}
+impl QualName {
+    pub fn bare(name: Box<str>) -> Self {
+        Self { module: None, name }
+    }
+    pub fn local(&self) -> &str {
+        &self.name
+    }
+}
+impl std::fmt::Display for QualName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.module {
+            Some(m) => write!(f, "{m}.{}", self.name),
+            None => write!(f, "{}", self.name),
+        }
+    }
+}
+
 /// The derived visitor walks a type the way it walks anything else, which is what
 /// makes `F(a)` and `F<b>` reachable by the same code.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, SpanMut, Info)]
@@ -1239,10 +1272,11 @@ pub enum TypeDesc {
     #[tag(pure)]
     Pure(Type),
     Named(Box<str>, Span),
-    /// `object A` / `enum A` or `enum(A<int>)`: name a type by the kind of
-    /// declaration that introduced it, for when both halves use the same name.
+    /// `object A` / `enum A` / `userdata A`: name a type by the kind of
+    /// declaration that introduced it, for when names collide across kinds.
     /// The args are the type arguments of a generic declaration.
-    Qualified(bool, Box<str>, Box<[TypeDesc]>, Span),
+    Qualified(QualKind, QualName, Box<[TypeDesc]>, Span),
+
     Generic(Box<str>, Box<[TypeDesc]>, Span),
     TypeOf(Box<Expr>, Span),
     Array(Option<Box<TypeDesc>>),
@@ -1348,13 +1382,22 @@ impl TypeDesc {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_else(|| {
-                        vec![body.4.0.first().map_or(Kind::AnyType, |stmt| match &stmt.0 {
-                            NodeKind::Return(vals, _) => vals.first().map_or(Kind::AnyType, |v| match &v.0 {
-                                NodeKind::TypeLit(t) => t.kind_of().unwrap_or(Kind::OfType(t.as_type())),
-                                _ => Kind::AnyType,
-                            }),
-                            _ => Kind::AnyType,
-                        })]
+                        vec![
+                            body.4
+                                .0
+                                .first()
+                                .map_or(Kind::AnyType, |stmt| match &stmt.0 {
+                                    NodeKind::Return(vals, _) => {
+                                        vals.first().map_or(Kind::AnyType, |v| match &v.0 {
+                                            NodeKind::TypeLit(t) => {
+                                                t.kind_of().unwrap_or(Kind::OfType(t.as_type()))
+                                            }
+                                            _ => Kind::AnyType,
+                                        })
+                                    }
+                                    _ => Kind::AnyType,
+                                }),
+                        ]
                     });
                 Some(Kind::TypeFn(Some(Box::new(FunctionKind {
                     params: param_kinds,
@@ -1671,11 +1714,16 @@ impl Display for TypeDesc {
         match self {
             TypeDesc::Pure(t) => write!(f, "{t}"),
             TypeDesc::Named(name, _) => write!(f, "{name}"),
-            TypeDesc::Qualified(is_enum, name, args, _) => {
+            TypeDesc::Qualified(kind, name, args, _) => {
+                let prefix = match kind {
+                    QualKind::Object => ctype::OBJ,
+                    QualKind::Enum => ctype::ENUM,
+                    QualKind::UserData => ctype::USERDATA,
+                };
                 write!(
                     f,
                     "{} {}<{}>",
-                    if *is_enum { ctype::ENUM } else { ctype::OBJ },
+                    prefix,
                     name,
                     args.iter()
                         .map(|a| a.to_string())
@@ -1784,7 +1832,7 @@ impl Visit for TypeDesc {
         match self {
             TypeDesc::Named(name, span) => visitor.visit_type_name(name, span),
             TypeDesc::Qualified(_, name, args, span) => {
-                visitor.visit_type_name(name, span);
+                visitor.visit_type_name(&name.name, span);
                 args.visit(visitor);
             }
             TypeDesc::Splice(inner, _) => inner.visit(visitor),
@@ -1838,7 +1886,7 @@ impl VisitMut for TypeDesc {
         match self {
             TypeDesc::Named(name, span) => visitor.visit_type_name(name, span),
             TypeDesc::Qualified(_, name, args, span) => {
-                visitor.visit_type_name(name, span);
+                visitor.visit_type_name(&mut name.name, span);
                 args.visit_mut(visitor);
             }
             TypeDesc::Splice(inner, _) => inner.visit_mut(visitor),

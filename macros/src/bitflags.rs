@@ -72,6 +72,15 @@ pub fn generate_bitflags(input: TokenStream) -> TokenStream {
         }
     }
 
+    // `#[all_variant]` asks for an extra `ALL` variant holding every bit. It is
+    // a flag like any other (so `used_at(AttrUsage::ALL)` works) but is left out
+    // of `ALL_VARIANTS` and `iter()` so it does not show up as a member.
+    let all_variant = attrs.iter().any(|a| a.path().is_ident("all_variant"));
+    let enum_attrs: Vec<&Attribute> = attrs
+        .iter()
+        .filter(|a| !a.path().is_ident("all_variant"))
+        .collect();
+
     let variant_idents: Vec<&Ident> = input.variants.iter().map(|v| &v.ident).collect();
     let discriminants: Vec<TokenStream> = (0..input.variants.len())
         .map(|i| quote! { 1 << #i })
@@ -84,15 +93,29 @@ pub fn generate_bitflags(input: TokenStream) -> TokenStream {
 
     let flags_name = Ident::new(&format!("{}Flags", name), name.span());
 
+    let all_variant_decl = if all_variant {
+        // variants are 1<<0, 1<<1, ... so the OR of all of them is (1<<n)-1
+        let n = input.variants.len();
+        quote! { All = ((1 as #bits) << #n) - 1, }
+    } else {
+        quote! {}
+    };
+    let all_name_arm = if all_variant {
+        quote! { , Self::All => "all" }
+    } else {
+        quote! {}
+    };
+
     quote! {
-        #(#attrs)*
+        #(#enum_attrs)*
         #[repr(#bits)]
         #vis enum #name {
             #(#variant_idents = #discriminants,)*
+            #all_variant_decl
         }
 
         impl #name {
-            pub const ALL: #bits = #(Self::#variant_idents as #bits)|*;
+            pub const ALL: #bits = 0 #( | (Self::#variant_idents as #bits))*;
 
             pub const ALL_VARIANTS: &'static [Self] = &[#(Self::#variant_idents),*];
 
@@ -105,6 +128,7 @@ pub fn generate_bitflags(input: TokenStream) -> TokenStream {
             pub const fn name(self) -> &'static str {
                 match self {
                     #(Self::#variant_idents => #names),*
+                    #all_name_arm
                 }
             }
 
@@ -116,7 +140,7 @@ pub fn generate_bitflags(input: TokenStream) -> TokenStream {
             }
         }
 
-        #(#attrs)*
+        #(#enum_attrs)*
         #[repr(transparent)]
         #vis struct #flags_name(#bits);
 
@@ -139,7 +163,7 @@ pub fn generate_bitflags(input: TokenStream) -> TokenStream {
             }
 
             #[inline]
-            pub fn insert(&mut self, flag: #name) {
+            pub const fn insert(&mut self, flag: #name) {
                 self.0 |= flag.bit();
             }
 

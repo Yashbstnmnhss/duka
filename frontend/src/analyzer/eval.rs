@@ -19,6 +19,7 @@ use duka_shared::{
     value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt},
 };
 
+use crate::parser::ast::QualKind;
 use crate::analyzer::CallResults;
 use crate::analyzer::builtin::concept_holds;
 use crate::analyzer::modules::{
@@ -74,6 +75,7 @@ impl DukaAnalyzer for TypeEval {
             inline_type_fns: &analysis.inline_type_fns,
             objects: &analysis.objects,
             enums: &analysis.enums,
+            userdata_types: &analysis.userdata_types,
             aliases: &analysis.aliases,
             type_values: &analysis.type_values,
             results: analysis.call_cache.clone(),
@@ -109,6 +111,7 @@ impl TypeEval {
             inline_type_fns: &analysis.inline_type_fns,
             objects: &analysis.objects,
             enums: &analysis.enums,
+            userdata_types: &analysis.userdata_types,
             aliases: &analysis.aliases,
             type_values: &analysis.type_values,
             results: analysis.call_cache.clone(),
@@ -142,6 +145,7 @@ pub(crate) struct EvalCtxInit<'a> {
     pub inline_type_fns: &'a [InlineTypeFn],
     pub objects: &'a [ObjectType],
     pub enums: &'a [EnumType],
+    pub userdata_types: &'a HashMap<Box<str>, Box<[(Box<str>, Type, bool)]>>,
     pub aliases: &'a [(Box<str>, TypeDesc)],
     /// The type functions and values a name in the type namespace starts with.
     pub type_values: &'a HashMap<Box<str>, TypeValue>,
@@ -169,6 +173,7 @@ pub(crate) struct EvalCtx<'a> {
     inline_type_fns: &'a [InlineTypeFn],
     objects: &'a [ObjectType],
     enums: &'a [EnumType],
+    userdata_types: &'a HashMap<Box<str>, Box<[(Box<str>, Type, bool)]>>,
     aliases: &'a [(Box<str>, TypeDesc)],
     /// The type functions and values a name in the type namespace starts with.
     type_values: &'a HashMap<Box<str>, TypeValue>,
@@ -317,6 +322,7 @@ impl<'a> EvalCtx<'a> {
             inline_type_fns: init.inline_type_fns,
             objects: init.objects,
             enums: init.enums,
+            userdata_types: init.userdata_types,
             aliases: init.aliases,
             type_values: init.type_values,
             frames: vec![HashMap::new()],
@@ -491,6 +497,7 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
             inline_type_fns: &module.analysis.inline_type_fns,
             objects: &module.analysis.objects,
             enums: &module.analysis.enums,
+            userdata_types: &module.analysis.userdata_types,
             aliases: &module.analysis.aliases,
             type_values: self.type_values,
             results: self.results.clone(),
@@ -1321,35 +1328,49 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                 }
                 tv!(Type::Any)
             }
-            TypeDesc::Qualified(is_enum, name, args, _span) => {
+            TypeDesc::Qualified(kind, name, args, _span) => {
                 let args: Box<[Type]> = args.iter().map(|a| self.eval_type(a).to_type()).collect();
-                if *is_enum {
-                    if let Some(id) = self.enums.iter().position(|e| &*e.name == name.as_ref()) {
-                        let e = &self.enums[id];
-                        let args = if args.is_empty() {
-                            vec![Type::Any; e.type_params.len()].into()
-                        } else {
-                            args
-                        };
-                        return tv!(Type::Enum {
-                            id,
-                            name: e.name.clone(),
-                            args,
-                            module: self.module.clone(),
-                        });
+                match kind {
+                    QualKind::Enum => {
+                        if let Some(id) = self.enums.iter().position(|e| &*e.name == name.local()) {
+                            let e = &self.enums[id];
+                            let args = if args.is_empty() {
+                                vec![Type::Any; e.type_params.len()].into()
+                            } else {
+                                args
+                            };
+                            return tv!(Type::Enum {
+                                id,
+                                name: e.name.clone(),
+                                args,
+                                module: self.module.clone(),
+                            });
+                        }
                     }
-                } else if let Some(id) =
-                    self.objects.iter().position(|o| &*o.name == name.as_ref())
-                {
-                    let o = &self.objects[id];
-                    return tv!(Type::Object {
-                        id,
-                        name: o.name.clone(),
-                        base: o.base,
-                        args,
-                        module: self.module.clone(),
-                        mt: None,
-                    });
+                    QualKind::Object => {
+                        if let Some(id) =
+                            self.objects.iter().position(|o| &*o.name == name.local())
+                        {
+                            let o = &self.objects[id];
+                            return tv!(Type::Object {
+                                id,
+                                name: o.name.clone(),
+                                base: o.base,
+                                args,
+                                module: self.module.clone(),
+                                mt: None,
+                            });
+                        }
+                    }
+                    QualKind::UserData => {
+                        let local = name.local();
+                        if self.userdata_types.contains_key(local) {
+                            return tv!(Type::UserData {
+                                name: local.into(),
+                                mt: None,
+                            });
+                        }
+                    }
                 }
                 tv!(Type::Unknown)
             }

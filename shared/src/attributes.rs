@@ -1,5 +1,7 @@
 use std::{borrow::Cow, collections::HashMap, fmt::Display};
 
+use duka_macros::bitflags;
+
 use crate::{
     constants::catt,
     docs::{Doc, KeywordDoc, MetaInfoFlag},
@@ -319,34 +321,30 @@ pub struct AttrParam(
     pub Option<fn(&AttrValue) -> Option<&'static str>>,
 );
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[repr(u8)]
-pub enum AttrUsage {
-    Function = AttrDef::FUNCTION,
-    Object = AttrDef::OBJECT,
-    Variable = AttrDef::VARIABLES,
-    Type = AttrDef::TYPEDECL,
-
-    All = u8::MAX,
+bitflags! {
+    #[all_variant]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub enum AttrUsage : u8 {
+        Function,
+        Object,
+        Variable,
+        Type,
+        Enum
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct AttrDef {
-    usage: u8,
+    usage: AttrUsageFlags,
     repeatable: bool,
     params: Option<&'static [AttrParam]>,
     stage: AttrStage,
 }
 
 impl AttrDef {
-    pub const FUNCTION: u8 = 1 << 0;
-    pub const OBJECT: u8 = 1 << 1;
-    pub const VARIABLES: u8 = 1 << 2;
-    pub const TYPEDECL: u8 = 1 << 3;
-
     pub const fn all() -> Self {
         Self {
-            usage: u8::MAX,
+            usage: AttrUsageFlags::all(),
             repeatable: true,
             params: None,
             stage: AttrStage::Adapting,
@@ -356,7 +354,7 @@ impl AttrDef {
     pub const fn new() -> Self {
         Self {
             repeatable: true,
-            usage: 0,
+            usage: AttrUsageFlags::empty(),
             params: None,
             stage: AttrStage::Adapting,
         }
@@ -399,7 +397,11 @@ impl AttrDef {
         self.stage = stage;
         self
     }
-
+    #[inline]
+    pub const fn set_usage(mut self, at: AttrUsageFlags) -> Self {
+        self.usage = at;
+        self
+    }
     #[inline]
     pub const fn set_repeatable(mut self, val: bool) -> Self {
         self.repeatable = val;
@@ -411,11 +413,11 @@ impl AttrDef {
     }
     #[inline]
     pub const fn check(&self, at: AttrUsage) -> bool {
-        (self.usage & (at as u8)) != 0
+        self.usage.contains(at)
     }
     #[inline]
     pub const fn used_at(mut self, at: AttrUsage) -> Self {
-        self.usage |= at as u8;
+        self.usage.insert(at);
         self
     }
 }
@@ -430,7 +432,7 @@ macro_rules! attr {
         doc = $doc: literal
     ] => {
         ($name, AttrDef::new()
-            $(.used_at(AttrUsage::$ats))*
+            $(.used_at(attr!(#usage $ats)))*
             $(.set_stage(AttrStage::$stage))?
             $(.set_repeatable($r))?
             $(.params(attr!(#params $($p)*)))?,
@@ -465,6 +467,8 @@ macro_rules! attr {
     };
     (#option) => {None};
     (#option $($t: tt)+) => {Some($($t)+)};
+    (#usage All) => { AttrUsage::All };
+    (#usage $other: ident) => { AttrUsage::$other };
     (#params) => {
         &[]
     };
@@ -481,6 +485,11 @@ macro_rules! attr {
 }
 
 pub const ATTRIBUTES: &[(&str, AttrDef, &KeywordDoc)] = &[
+    attr!(
+        @(catt::FLAGS)()
+        for Enum in Adapting;
+        name = "flags", doc = "Make a bit flags based on this enum."
+    ),
     attr!(
         @(catt::DEPRECATED)(
             reason: String = AttrValue::Single(AttrConstValue::StaticString(Cow::Borrowed("This item has been deprecated"))),

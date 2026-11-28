@@ -56,6 +56,7 @@ pub mod catt {
     const_str!(MUST_USE = "must_use");
     const_str!(INLINE = "inline");
     const_str!(DATA = "data");
+    const_str!(FLAGS = "flags");
     const_str!(DECLARE = "declare");
     const_str!(KEYWORDISH = "keywordish");
     const_str!(RETURNS = "returns");

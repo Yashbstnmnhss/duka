@@ -6,7 +6,7 @@ use ast::{
     AttrTypedName, Attrs, BangCollected, Block, DukaChunk, EnumDef, EnumVariant, Expr, Field,
     FuncBody, FunctionSig, If, IfClause, Linq, LinqClause, Match, MatchClause, Name, Node,
     NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm, PatternDesc,
-    PatternFieldTerm, PatternTerm, ReturnAnnotation, Stmt, TypeDesc, TypeFnParam, get_binop_info,
+    PatternFieldTerm, PatternTerm, QualKind, QualName, ReturnAnnotation, Stmt, TypeDesc, TypeFnParam, get_binop_info,
     get_logicop_info, get_patop_info, has_attr,
 };
 use duka_shared::{
@@ -3764,25 +3764,47 @@ impl Parser<Token> {
             return self.finish_member(TypeDesc::FnLit(params, Box::new(body)));
         }
 
-        if self.config.type_annotations
-            && matches!(self.peek_token(0)?.0, TokenKind::Object | TokenKind::Enum)
-        {
-            let is_enum = matches!(self.peek_token(0)?.0, TokenKind::Enum);
-            self.next_token()?;
-
-            let (name, span) = self.must_ident()?;
-            let args = if self.peek_token(0)?.0 == TokenKind::Less {
-                self.next_token()?;
-                self.ty_par_list()?.into_boxed_slice()
-            } else {
-                [].into()
+        if self.config.type_annotations {
+            let qual_kind = match &self.peek_token(0)?.0 {
+                TokenKind::Object => Some(QualKind::Object),
+                TokenKind::Enum => Some(QualKind::Enum),
+                TokenKind::Ident(n) if n == ctype::USERDATA => {
+                    // `userdata` is an ordinary identifier; it is a qualifier only
+                    // when another name (or a dotted path) follows it.
+                    if matches!(
+                        self.peek_token(1)?.0,
+                        TokenKind::Ident(_) | TokenKind::Object | TokenKind::Enum
+                    ) {
+                        Some(QualKind::UserData)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             };
-            return self.finish_member(TypeDesc::Qualified(
-                is_enum,
-                name.into_boxed_str(),
-                args,
-                span,
-            ));
+            if let Some(kind) = qual_kind {
+                self.next_token()?;
+                let (first, span) = self.must_ident()?;
+                let mut module = None;
+                let mut name = first;
+                while self.then(TokenKind::Dot)? {
+                    module = Some(name.into_boxed_str());
+                    let (part, _) = self.must_ident()?;
+                    name = part;
+                }
+                let args = if self.peek_token(0)?.0 == TokenKind::Less {
+                    self.next_token()?;
+                    self.ty_par_list()?.into_boxed_slice()
+                } else {
+                    [].into()
+                };
+                return self.finish_member(TypeDesc::Qualified(
+                    kind,
+                    QualName { module, name: name.into_boxed_str() },
+                    args,
+                    span,
+                ));
+            }
         }
 
         // oneof
