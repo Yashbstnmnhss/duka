@@ -385,3 +385,17 @@ return describe({arg})
         assert_eq!(s(&src(arg)).unwrap(), want, "arg: {arg}");
     }
 }
+
+#[test]
+fn same_enum_variant_name_in_two_modules_has_distinct_runtime_tag() {
+    let _guard = serial();
+    let modules = HashMap::from([
+        ("a".to_string(), "export enum E Red end".to_string()),
+        ("b".to_string(), "export enum E Red end".to_string()),
+    ]);
+    let vm = install(loader(modules));
+    let ta = s_in(&vm, r#"return require("a").E.Red.tag"#).unwrap();
+    let tb = s_in(&vm, r#"return require("b").E.Red.tag"#).unwrap();
+    assert_ne!(ta, tb, "tags must carry their module");
+    assert!(ta.contains("E::Red") && tb.contains("E::Red"), "{ta} / {tb}");
+}

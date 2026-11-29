@@ -648,6 +648,10 @@ pub struct EnumDef {
     pub name: Name,
     #[nonvisiting]
     pub type_params: Box<[TypeParam]>,
+    #[nonvisiting]
+    pub repr: Option<TypeDesc>,
+    #[nonvisiting]
+    pub params: Box<[Param]>,
     pub variants: Box<[EnumVariant]>,
 }
 
@@ -659,6 +663,7 @@ pub enum EnumVariant {
         #[nonvisiting] Box<[Param]>,
         #[nonvisiting] bool,
     ),
+    Value(#[nonvisiting] Name, Box<[Expr]>),
 }
 
 #[derive(Debug, PartialEq, Clone, Visitor, VisitorMut, SpanMut, Serialize, Deserialize)]
@@ -738,10 +743,13 @@ pub type Name = Spanned<String>;
 pub type AttrTypedName = Spanned<(Name, Attrs, Option<TypeDesc>)>;
 pub type AttrName = Spanned<(Name, Attrs)>;
 
-pub fn get_attr(attrs: &Attrs, who: &str) -> Option<Box<[(Name, AttrValue)]>> {
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttrData(pub Span, pub Box<[(Name, AttrValue)]>);
+
+pub fn get_attr(attrs: &Attrs, who: &str) -> Option<AttrData> {
     attrs
         .iter()
-        .find_map(|i| (i.0.0 == who).then_some(i.1.clone()))
+        .find_map(|i| (i.0.0 == who).then_some(AttrData(i.0.1, i.1.clone())))
 }
 #[inline]
 pub fn has_attr(attrs: &Attrs, who: &str) -> bool {
@@ -1238,29 +1246,40 @@ pub enum QualKind {
     UserData,
 }
 
-/// The name a qualified type refers to, split into its optional module and the
-/// name itself. `io.File` is `module: Some("io"), name: "File"`; a bare `File`
-/// has no module. Kept structured rather than a dotted string so resolution
-/// never has to split and rejoin names.
+/// The name a qualified type refers to: a path of module segments followed by
+/// the final name. `io.File` is `modules: ["io"], name: "File"`; `a.b.c.File`
+/// is `modules: ["a", "b", "c"], name: "File"`. Kept structured rather than a
+/// dotted string so resolution never has to split and rejoin names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, SpanMut)]
 pub struct QualName {
-    pub module: Option<Box<str>>,
+    pub modules: Box<[Box<str>]>,
     pub name: Box<str>,
 }
 impl QualName {
     pub fn bare(name: Box<str>) -> Self {
-        Self { module: None, name }
+        Self {
+            modules: [].into(),
+            name,
+        }
     }
     pub fn local(&self) -> &str {
         &self.name
     }
+    /// The module path joined with dots, for lookups that take a single name.
+    pub fn module_path(&self) -> String {
+        self.modules
+            .iter()
+            .map(|s| &**s)
+            .collect::<Vec<_>>()
+            .join(".")
+    }
 }
 impl std::fmt::Display for QualName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.module {
-            Some(m) => write!(f, "{m}.{}", self.name),
-            None => write!(f, "{}", self.name),
+        for m in self.modules.iter() {
+            write!(f, "{m}.")?;
         }
+        write!(f, "{}", self.name)
     }
 }
 
@@ -1313,19 +1332,6 @@ impl Default for TypeDesc {
         Self::Pure(Default::default())
     }
 }
-fn fn_body_return(body: &FuncBody) -> Type {
-    body.4
-        .0
-        .first()
-        .and_then(|stmt| match &stmt.0 {
-            NodeKind::Return(vals, _) => vals.first().and_then(|v| match &v.0 {
-                NodeKind::TypeLit(t) => Some(t.as_type()),
-                _ => None,
-            }),
-            _ => None,
-        })
-        .unwrap_or(Type::Any)
-}
 
 impl TypeDesc {
     /// Where the annotation was written.
@@ -1345,10 +1351,16 @@ impl TypeDesc {
                 inner.span()
             }
             TypeDesc::Array(inner) => inner.as_deref().and_then(TypeDesc::span),
-            TypeDesc::Table(key, value) => key
-                .as_deref()
-                .and_then(TypeDesc::span)
-                .or_else(|| value.as_deref().and_then(TypeDesc::span)),
+            TypeDesc::Table(key, value) => {
+                match (
+                    key.as_deref().and_then(TypeDesc::span),
+                    value.as_deref().and_then(TypeDesc::span),
+                ) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (None, Some(s)) | (Some(s), None) => Some(s),
+                    _ => None,
+                }
+            }
             TypeDesc::Union(types) | TypeDesc::TypeTuple(types, _) => {
                 types.iter().find_map(TypeDesc::span)
             }
@@ -1476,10 +1488,11 @@ pub struct FunctionSig {
 }
 
 impl Display for FunctionSig {
+    // FIXME
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "type function({}) -> ({})",
+            "function({}) -> ({})",
             self.params
                 .iter()
                 .map(ToString::to_string)

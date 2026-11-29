@@ -386,6 +386,8 @@ pub struct ScopeAnalysis {
     /// keeps the shape a class has, and a document wants the attributes and
     /// the members beside it.
     pub object_defs: Vec<crate::parser::ast::ObjectDef>,
+    /// The enum declarations this file wrote, as written.
+    pub enum_defs: Vec<crate::parser::ast::EnumDef>,
     /// The declarations a rewrite saw, as written.
     ///
     /// `export` is sugar too: the rewrite turns it into a write into the module
@@ -1215,7 +1217,8 @@ impl AdaptedData {
         let attr = seed_objects(analysis, &self.objects)
             .err()
             .or_else(|| seed_enums(analysis, &self.enums).err());
-        analysis.object_defs = self.objects;
+        analysis.object_defs = self.objects.clone();
+        analysis.enum_defs = self.enums;
         // The classes that were just pushed carry the name they extend and not the
         // link to it: `seed_objects` only knows what the rewrite recorded. Without
         // this the table the type checker reads has `base: None` on every class,
@@ -1361,6 +1364,38 @@ pub fn seed_objects(
     Ok(())
 }
 
+fn expr_label(e: &crate::parser::ast::Expr) -> String {
+    use crate::parser::ast::{Field, NodeKind};
+    match &e.0 {
+        NodeKind::Literal(cv) => match cv {
+            duka_shared::value::ConstValue::String(s) => {
+                format!("\"{}\"", String::from_utf8_lossy(s))
+            }
+            other => other.to_string(),
+        },
+        NodeKind::Table(fields) => {
+            let inner = fields
+                .iter()
+                .map(|f| match f {
+                    Field::NameValue(n, v, _) => format!("{} = {}", n.0, expr_label(v)),
+                    Field::KeyValue(k, v, _) => format!("[{}] = {}", expr_label(k), expr_label(v)),
+                    Field::Value(v) => expr_label(v),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{{ {inner} }}")
+        }
+        NodeKind::Array(items) => format!(
+            "[{}]",
+            items.iter().map(expr_label).collect::<Vec<_>>().join(", ")
+        ),
+        NodeKind::Unary(v, op) => format!("{op}{}", expr_label(v)),
+        NodeKind::Binary(l, r, op) => format!("{} {op} {}", expr_label(l), expr_label(r)),
+        NodeKind::Access(p) => p.to_string(),
+        _ => "...".to_owned(),
+    }
+}
+
 pub fn seed_enums(
     analysis: &mut ScopeAnalysis,
     enums: &[EnumDef],
@@ -1374,12 +1409,22 @@ pub fn seed_enums(
         analysis
             .symbols
             .set_attributes(owner, attributes::from_attrs(&ed.attrs, AttrUsage::Enum)?);
+        let is_flags = crate::parser::ast::has_attr(&ed.attrs, catt::FLAGS);
         let variants = ed
             .variants
             .iter()
-            .map(|v| {
-                let (n, params) = match v {
-                    EnumVariant::Field(n, _) => (n, None),
+            .enumerate()
+            .map(|(idx, v)| {
+                let (n, params, param_names) = match v {
+                    EnumVariant::Field(n, _) => (n, None, vec![]),
+                    EnumVariant::Value(n, _) => (
+                        n,
+                        None,
+                        ed.params
+                            .iter()
+                            .filter_map(|p| p.name().map(|n| n.0.clone().into_boxed_str()))
+                            .collect::<Vec<_>>(),
+                    ),
                     EnumVariant::Function(n, ps, named) => {
                         let params = if *named {
                             let fields = ps
@@ -1406,16 +1451,71 @@ pub fn seed_enums(
                                 })
                                 .collect::<Vec<_>>()
                         };
-                        (n, Some(params.into_boxed_slice()))
+                        let names = ps
+                            .iter()
+                            .filter_map(|p| p.name().map(|n| n.0.clone().into_boxed_str()))
+                            .collect::<Vec<_>>();
+                        (n, Some(params.into_boxed_slice()), names)
+                    }
+                };
+                let value = if is_flags && matches!(v, EnumVariant::Field(_, None)) {
+                    Some(format!("{}", 1usize << idx).into_boxed_str())
+                } else {
+                    match v {
+                        EnumVariant::Field(_, Some(e)) => Some(expr_label(e).into_boxed_str()),
+                        EnumVariant::Value(_, args) if !args.is_empty() => Some(
+                            args.iter()
+                                .map(expr_label)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                                .into_boxed_str(),
+                        ),
+                        _ => None,
                     }
                 };
                 EnumVariantInfo {
                     name: n.0.clone().into_boxed_str(),
                     span: n.1,
                     params,
+                    param_names: param_names.into(),
+                    value,
                 }
             })
             .collect();
+        let object_id = if ed.params.is_empty() {
+            None
+        } else {
+            let id = analysis.objects.len();
+            let members = ed
+                .params
+                .iter()
+                .filter_map(|p| {
+                    let crate::parser::ast::Param::Named(n, ty, _) = p else {
+                        return None;
+                    };
+                    Some(ObjectMember {
+                        name: n.0.clone().into_boxed_str(),
+                        ty: ty.clone().unwrap_or(TypeDesc::Pure(Type::Any)),
+                        span: n.1,
+                    })
+                })
+                .collect::<Vec<_>>();
+            analysis.objects.push(ObjectType {
+                name: name.clone(),
+                global: ed.global,
+                base: None,
+                base_ref: None,
+                type_params: ed
+                    .type_params
+                    .iter()
+                    .map(|TypeParam((n, _), ..)| n.clone().into_boxed_str())
+                    .collect(),
+                members: members.into(),
+                methods: [].into(),
+                decl_span: ed.name.1,
+            });
+            Some(id)
+        };
         analysis.enums.push(EnumType {
             name,
             global: ed.global,
@@ -1424,6 +1524,10 @@ pub fn seed_enums(
                 .iter()
                 .map(|TypeParam((n, _), ..)| n.clone().into_boxed_str())
                 .collect(),
+            repr: ed.repr.clone(),
+            flags: crate::parser::ast::has_attr(&ed.attrs, catt::FLAGS),
+            params: ed.params.clone(),
+            object_id,
             variants,
             decl_span: ed.name.1,
         });

@@ -12,6 +12,7 @@ use crate::lexer::LexerWithMacro;
 use crate::{
     analyzer::{
         BuiltinRules, ScopeAnalysis, ScopeAnalyzer,
+        builtin::TYPE_BUILTINS_META,
         eval::{EvalCtx, EvalCtxInit},
         tyval::{TypeValue, TypeValueExt},
     },
@@ -196,6 +197,21 @@ pub fn inject_builtins(
             Attributes::default(),
         );
     }
+}
+
+/// Declares everything a file does not say itself, in one order: the type
+/// prelude, the type builtins, then the runtime's value builtins. Both the
+/// entry and a required module go through this, so a name like `as` has the
+/// same signature whichever way a file is analyzed.
+pub fn inject_all(
+    analysis: &mut ScopeAnalysis,
+    registrations: &[BuiltinInfo],
+    cfg: &DukaAnalyzerConfig,
+) -> Vec<DukaSpannedError> {
+    let errors = inject_type_prelude(analysis);
+    inject_type_builtins(analysis, &TYPE_BUILTINS_META, cfg);
+    inject_builtins(analysis, registrations, cfg);
+    errors
 }
 
 /// What every builtin says about its own call, keyed by the name it is called

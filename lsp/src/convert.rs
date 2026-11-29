@@ -37,6 +37,7 @@ pub const SEMANTIC_STRING: u32 = 10;
 pub const SEMANTIC_CONSTANT: u32 = 11;
 /// `...`, both the rest parameter and the spread in a call
 pub const SEMANTIC_VARARG: u32 = 12;
+pub const SEMANTIC_ENUM_MEMBER: u32 = 11;
 
 /// Byte offset of the first character of every line. `Span` columns are
 /// counted in characters while LSP wants UTF-16 code units, so every span
@@ -634,6 +635,7 @@ fn ident_semantic_type(
         Some(SymbolType::Function) => Some(SEMANTIC_FUNCTION),
         Some(SymbolType::Constant(_)) => Some(SEMANTIC_KEYWORD),
         Some(SymbolType::ObjectClass(_))
+        | Some(SymbolType::Enum(_))
         | Some(SymbolType::TypeAlias(_))
         | Some(SymbolType::TypeFunction(_))
         | Some(SymbolType::InlineTypeFunction(_))
@@ -797,9 +799,14 @@ pub fn semantic_tokens(
     tokens: &[duka_lib::duka_frontend::lexer::token::Token],
     table: &SymbolTable,
     roles: &HashMap<Span, Role>,
+    enums: &[duka_lib::duka_frontend::analyzer::EnumType],
 ) -> Vec<SemanticToken> {
     let mut data = Vec::with_capacity(tokens.len());
     let index = LineIndex::new(text);
+    let variant_spans: std::collections::HashSet<Span> = enums
+        .iter()
+        .flat_map(|en| en.variants.iter().map(|v| v.span))
+        .collect();
     // Same resolution order as `SymbolTable::lookup_named`, but paid once for
     // the whole file instead of walking every scope for every identifier.
     let mut names: HashMap<&str, SymbolType> = HashMap::new();
@@ -850,6 +857,7 @@ pub fn semantic_tokens(
                             Some(Role::MethodCall) => Some(SEMANTIC_FUNCTION),
                             Some(Role::FieldAccess) => Some(SEMANTIC_PROPERTY),
                             Some(Role::Concept) => Some(SEMANTIC_FUNCTION),
+                            None if variant_spans.contains(span) => Some(SEMANTIC_ENUM_MEMBER),
                             None => ident_semantic_type(&names, &keywordish, kind, prev),
                         }
                     }
@@ -924,7 +932,7 @@ mod tests {
             (TokenKind::Ident("alpha".into()), span(1, 1, 5)),
             (TokenKind::Ident("beta".into()), span(1, 7, 4)),
         ];
-        let data = semantic_tokens(text, &tokens, &SymbolTable::default(), &HashMap::new());
+        let data = semantic_tokens(text, &tokens, &SymbolTable::default(), &HashMap::new(), &[]);
         assert_eq!(data.len(), 3);
         let mut line = 0u32;
         let mut character = 0u32;
@@ -952,7 +960,7 @@ mod tests {
         use duka_lib::duka_shared::types::DukaLexer;
         let stream = lexer.tokenize().expect("tokens");
         let tokens = &stream.tokens;
-        let data = semantic_tokens(text, tokens, &SymbolTable::default(), &HashMap::new());
+        let data = semantic_tokens(text, tokens, &SymbolTable::default(), &HashMap::new(), &[]);
         let mut line = 0u32;
         let mut character = 0u32;
         let mut found = HashMap::new();

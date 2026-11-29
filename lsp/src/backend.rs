@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use duka_lib::duka_frontend::analyzer::{EnumType, ObjectType, objects::ObjectMethod};
+use duka_lib::duka_frontend::analyzer::{
+    EnumType, EnumVariantInfo, ObjectType, objects::ObjectMethod,
+};
 use duka_lib::duka_frontend::lexer::token::TokenKind;
 use duka_lib::duka_shared::constants::{ccallish, cgen, cpar, csugar, ctype};
 use duka_lib::duka_shared::{
@@ -25,6 +27,7 @@ use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinition
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
+use crate::hover::Card;
 use crate::{
     compile, convert, docs,
     workspace::{SharedWorkspace, Snapshot, Workspace, lock},
@@ -580,11 +583,19 @@ impl Backend {
             // parameter names off, its signature is where they live. A `@declare`
             // has one and it already names them, so the hint would repeat what is
             // written on the declaration a few lines away.
-            if in_a_declaration(text, *span) {
+            if in_a_declaration(text, *span)
+                || analysis
+                    .scope
+                    .enums
+                    .iter()
+                    .any(|en| en.decl_span == *span || en.variants.iter().any(|v| v.span == *span))
+            {
                 continue;
             }
-            let params =
-                docs::value_builtin_params(&member_or_name(analysis, *span)).or_else(|| {
+            let member = member_or_name(analysis, *span);
+            let params = enum_variant_param_names(analysis, &member)
+                .or_else(|| docs::value_builtin_params(&member))
+                .or_else(|| {
                     let decl = analysis
                         .scope
                         .links
@@ -1347,7 +1358,7 @@ impl Backend {
             return Ok(analysis.scope.chunk_doc.as_ref().map(|doc| Hover {
                 contents: HoverContents::Markup(MarkupContent {
                     kind: MarkupKind::Markdown,
-                    value: crate::hover::Card::new().prose(doc.as_ref()).render(),
+                    value: Card::new().prose(doc.as_ref()).render(),
                 }),
                 range: None,
             }));
@@ -1397,7 +1408,7 @@ impl Backend {
                 return Ok(Some(convert::to_markup_hover(
                     text,
                     token,
-                    &crate::hover::Card::new()
+                    &Card::new()
                         .signature(format!("{name}: {}", class.name))
                         .render(),
                 )));
@@ -1417,7 +1428,7 @@ impl Backend {
                 .lookup_type(name)
                 .map(|symbol| type_fn_signature(analysis, symbol, name))
                 .unwrap_or_else(|| format!("concept {name}"));
-            let card = crate::hover::Card::new()
+            let card = Card::new()
                 .signature(format!("(concept) {signature}"))
                 .render();
             return Ok(Some(convert::to_markup_hover(text, token, &card)));
@@ -1431,28 +1442,19 @@ impl Backend {
             )));
         }
 
-        if let Some((base, variant)) = member_base(analysis, *span)
+        if let Some((en, variant)) = member_base(analysis, *span)
             .zip(ident_name(kind))
             .and_then(|(base, v)| enum_named(analysis, &base).map(|en| (en, v)))
             .and_then(|(en, v)| {
                 en.variants
                     .iter()
                     .find(|variant| variant.name.as_ref() == v)
-                    .map(|variant| (en.name.clone(), variant))
+                    .map(|variant| (en, variant))
             })
         {
-            let detail = match &variant.params {
-                None => format!("enum {base}"),
-                Some(params) => format!(
-                    "function({}) -> {base}",
-                    params
-                        .iter()
-                        .map(|p| p.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            };
-            return Ok(Some(convert::to_member_hover(text, token, &base, &detail)));
+            let base = &*en.name;
+            let detail = variant_detail(en, variant);
+            return Ok(Some(convert::to_member_hover(text, token, base, &detail)));
         }
 
         if table_key_at(&analysis.tokens.tokens, idx) {
@@ -1527,13 +1529,32 @@ impl Backend {
         if let Some(ty) = analysis.scope.type_at_span.get(span) {
             let name = ident_name(kind).unwrap_or_default();
             if let Type::Enum { id, .. } = ty.as_ref() {
-                let card = enum_card(analysis.scope.enums.get(*id), &name);
+                if let Some((en, variant)) = member_base(analysis, *span)
+                    .and_then(|base| enum_named(analysis, &base))
+                    .and_then(|en| {
+                        en.variants
+                            .iter()
+                            .find(|v| v.name.as_ref() == name)
+                            .map(|v| (en, v))
+                    })
+                {
+                    let base = &*en.name;
+                    let detail = variant_detail(en, variant);
+                    return Ok(Some(convert::to_member_hover(text, token, base, &detail)));
+                }
+                let label = analysis
+                    .scope
+                    .enums
+                    .get(*id)
+                    .map(|en| en.name.to_string())
+                    .unwrap_or_else(|| name.to_string());
+                let card = enum_card(analysis.scope.enums.get(*id), &label);
                 return Ok(Some(convert::to_markup_hover(text, token, &card.render())));
             }
             return Ok(Some(convert::to_markup_hover(
                 text,
                 token,
-                &crate::hover::Card::new()
+                &Card::new()
                     .signature(format!("(type) {name}: {ty}"))
                     .render(),
             )));
@@ -1602,6 +1623,7 @@ impl Backend {
             &analysis.tokens.tokens,
             &analysis.scope.symbols,
             &analysis.roles,
+            &analysis.scope.enums,
         );
         Ok(Some(SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
@@ -1622,6 +1644,7 @@ impl Backend {
             &snap.analysis.tokens.tokens,
             &snap.analysis.scope.symbols,
             &snap.analysis.roles,
+            &snap.analysis.scope.enums,
         );
         Ok(Some(SemanticTokensRangeResult::Tokens(SemanticTokens {
             result_id: None,
@@ -3621,10 +3644,27 @@ async fn snapshot_of(client: &Client, workspace: &SharedWorkspace, uri: &Url) ->
             let _ = client
                 .log_message(
                     MessageType::WARNING,
-                    format!("analysis of {uri} kept losing to edits; no snapshot served"),
+                    format!("analysis of {uri} kept losing to edits; serving the last run"),
                 )
                 .await;
-            return None;
+            // A burst can consume every retry and leave no notification for a
+            // later round. Run once more on the newest text and serve that run
+            // even if it loses the race too, so the reader still gets a refresh.
+            let pending = lock(workspace).pending_analysis(uri)?;
+            let revision = pending.revision;
+            let text = Arc::clone(&pending.text);
+            let analysis = tokio::task::spawn_blocking(move || pending.run())
+                .await
+                .ok()?;
+            let (committed, analysis) = lock(workspace).commit(uri, revision, &text, analysis);
+            if committed {
+                return lock(workspace).snapshot(uri);
+            }
+            return Some(Snapshot {
+                text: Arc::clone(&text),
+                analysis,
+                line_index: Arc::new(crate::convert::LineIndex::new(&text)),
+            });
         }
     }
 }
@@ -4062,7 +4102,7 @@ fn new_hover(
         }
         None => vec![],
     };
-    let card = crate::hover::Card::new()
+    let card = Card::new()
         .signature(format!(
             "function {}:new({}) -> {}",
             class.name,
@@ -4248,7 +4288,7 @@ fn generic_binding_note(analysis: &compile::DocAnalysis, span: Span) -> Option<S
     // for any call. The list after the name is left out of both -- it holds the
     // same bound the `where` holds when it was written there, and saying it
     // twice would be two answers to one question.
-    let mut card = crate::hover::Card::new();
+    let mut card = Card::new();
     let filled: Vec<String> = bindings
         .iter()
         .filter(|b| b.kind == BindingKind::Parameter)
@@ -4383,7 +4423,11 @@ fn type_fn_signature(
     let found = match &symbol.symbol_type {
         SymbolType::TypeFunction(id) => analysis.scope.type_fns.get(*id).map(|f| {
             let names = type_param_names(&f.body);
-            (params(&f.params, &names), returns(f.body.2.as_ref(), &names), false)
+            (
+                params(&f.params, &names),
+                returns(f.body.2.as_ref(), &names),
+                false,
+            )
         }),
         SymbolType::InlineTypeFunction(id) => analysis.scope.inline_type_fns.get(*id).map(|f| {
             // the body is a single type, and a name inside it that the
@@ -4479,26 +4523,101 @@ fn type_label<'a>(name: &'a str, rendered: &'a str) -> Cow<'a, str> {
     }
 }
 
-fn enum_card(en: Option<&EnumType>, name: &str) -> crate::hover::Card {
-    let signature = match en {
-        Some(en) if !en.type_params.is_empty() => format!(
-            "enum {name}<{}>",
-            en.type_params
+fn enum_variant_param_names(analysis: &compile::DocAnalysis, member: &str) -> Option<Vec<String>> {
+    let (base, variant) = member.rsplit_once('.')?;
+    let en = enum_named(analysis, base)?;
+    let v = en.variants.iter().find(|v| v.name.as_ref() == variant)?;
+    Some(v.param_names.iter().map(|n| n.to_string()).collect())
+}
+
+fn param_label(p: &duka_lib::duka_frontend::parser::ast::Param) -> String {
+    use duka_lib::duka_frontend::parser::ast::Param;
+    match p {
+        Param::Named(n, ty, _) => match ty {
+            Some(ty) => format!("{}: {ty}", n.0),
+            None => n.0.to_string(),
+        },
+        Param::Var(..) | Param::Pack(..) => "...".to_owned(),
+    }
+}
+
+fn variant_detail(en: &EnumType, variant: &EnumVariantInfo) -> String {
+    let base = &*en.name;
+    match &variant.params {
+        Some(params) => format!(
+            "{}({}) -> {base}",
+            variant.name,
+            params
                 .iter()
-                .map(|p| &**p)
+                .map(|p| p.to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        _ => format!("enum {name}"),
+        None if !en.params.is_empty() => match &variant.value {
+            Some(value) => format!("{}({}) -> {base}", variant.name, value),
+            None => format!("{}() -> {base}", variant.name),
+        },
+        None => match &variant.value {
+            Some(value) if en.repr.is_some() && !en.flags => {
+                format!("{} = {}", variant.name, value)
+            }
+            Some(value) if en.flags => format!("{} = {} : {base}", variant.name, value),
+            Some(value) => format!("{}({}) -> {base}", variant.name, value),
+            None => format!("{}() -> {base}", variant.name),
+        },
+    }
+}
+
+fn enum_card(en: Option<&EnumType>, name: &str) -> Card {
+    let signature = match en {
+        Some(en) => {
+            let generics = if en.type_params.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<{}>",
+                    en.type_params
+                        .iter()
+                        .map(|p| &**p)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            let repr = en
+                .repr
+                .as_ref()
+                .map(|r| format!(": {r}"))
+                .unwrap_or_default();
+            let params = if en.params.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "({})",
+                    en.params
+                        .iter()
+                        .map(param_label)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            format!("enum {name}{generics}{repr}{params}")
+        }
+        None => format!("enum {name}"),
     };
-    let mut card = crate::hover::Card::new().signature(signature);
+
+    let mut card = Card::new().signature(signature);
+
     if let Some(en) = en {
         let variants = en
             .variants
             .iter()
             .filter(|v| !is_hidden_name(&v.name))
             .map(|v| match &v.params {
-                None => format!("- `{}`", v.name),
+                None => match &v.value {
+                    Some(value) if !en.params.is_empty() => format!("- `{}({})`", v.name, value),
+                    Some(value) => format!("- `{} = {}`", v.name, value),
+                    None => format!("- `{}`", v.name),
+                },
                 Some(params) => format!(
                     "- `{}({})`",
                     v.name,
@@ -4527,6 +4646,37 @@ fn symbol_hover(
     generic_note: Option<&str>,
     call_bindings: Option<&[duka_lib::duka_frontend::analyzer::GenericBinding]>,
 ) -> Option<Hover> {
+    // A variant written in its own declaration reaches here as the function
+    // the rewrite produced, whose display type says nothing about the enum.
+    if let Some((en, variant)) = analysis.scope.enums.iter().find_map(|en| {
+        en.variants
+            .iter()
+            .find(|v| v.span == token.1)
+            .map(|v| (en, v))
+    }) {
+        let base = &*en.name;
+        let detail = variant_detail(en, variant);
+        return Some(convert::to_member_hover(text, token, base, &detail));
+    }
+
+    // An enum variant read through its enum (`Color.Red`) reaches here as a
+    // symbol whose kind is whatever the lowered variant happens to be, so the
+    // name alone would render as a function or as the enum itself. Read it off
+    // the enum declaration instead.
+    if let Some((en, variant)) = member_base(analysis, token.1)
+        .and_then(|base| enum_named(analysis, &base))
+        .and_then(|en| {
+            en.variants
+                .iter()
+                .find(|v| v.name.as_ref() == name)
+                .map(|v| (en, v))
+        })
+    {
+        let base = &*en.name;
+        let detail = variant_detail(en, variant);
+        return Some(convert::to_member_hover(text, token, base, &detail));
+    }
+
     let mut hover = match &symbol.symbol_type {
         SymbolType::TypeFunction(_) | SymbolType::InlineTypeFunction(_) => {
             let mut view = docs::DocView {
@@ -4554,12 +4704,12 @@ fn symbol_hover(
             return Some(hover);
         }
         SymbolType::TypeParam { bound, default } => {
-            let mut card = crate::hover::Card::new().signature(format!("(type parameter) {name}"));
+            let mut card = Card::new().signature(format!("(type parameter) {name}"));
             if let Some(bound) = bound {
                 card = card.prose(format!("bound: `{bound}`"));
             }
             if let Some(default) = default {
-                card = card.prose(format!("default: `{default}`"));
+                card = card.prose(format!("`default = {default}`"));
             }
             convert::to_markup_hover(text, token, &card.render())
         }
@@ -4567,8 +4717,7 @@ fn symbol_hover(
             // Reads as a binding rather than a parameter: `where type V = E` is
             // not a slot with a bound and a default, it is a name standing for a
             // type that was written somewhere above.
-            let card = crate::hover::Card::new()
-                .signature(format!("(type binding) {name} -- from {source}"));
+            let card = Card::new().signature(format!("(type binding) {name} -- from {source}"));
             convert::to_markup_hover(text, token, &card.render())
         }
         SymbolType::Field(declared) => {
@@ -4658,7 +4807,7 @@ fn symbol_hover(
                 }
                 return Some(hover);
             }
-            let mut card = crate::hover::Card::new().signature(signature);
+            let mut card = Card::new().signature(signature);
             if let Some(where_list) = rendered_where(analysis, symbol) {
                 card = card.code("duka", format!("where {where_list}"));
             }
@@ -4691,7 +4840,7 @@ fn symbol_hover(
                 // it beats showing nothing
                 None => name.to_string(),
             };
-            let mut card = crate::hover::Card::new().signature(signature);
+            let mut card = Card::new().signature(signature);
             if let Some(ty @ Type::UserData { .. }) = symbol.ty.as_deref() {
                 let members = userdata_members(analysis, ty);
                 if !members.is_empty() {
@@ -4706,7 +4855,8 @@ fn symbol_hover(
             convert::to_markup_hover(text, token, &card.render())
         }
         SymbolType::Enum(id) => {
-            let card = enum_card(analysis.scope.enums.get(*id), name);
+            let actual = symbol_name(analysis, symbol);
+            let card = enum_card(analysis.scope.enums.get(*id), &actual);
             convert::to_markup_hover(text, token, &card.render())
         }
         _ => return None,
@@ -4717,7 +4867,7 @@ fn symbol_hover(
     // What the declaration had to say about itself, carried on the symbol so it
     // answers the same whether the cursor sits on the declaration or a use.
     if let Some(doc) = symbol.attributes.get_doc() {
-        let prose = crate::hover::Card::new().prose(doc.as_ref()).render();
+        let prose = Card::new().prose(doc.as_ref()).render();
         convert::append_markup(&mut hover, &format!("\n\n{prose}"));
     }
     if let Some(info) = symbol.attributes.deprecated() {
@@ -4812,7 +4962,7 @@ fn label_hover(
     token: &duka_lib::duka_frontend::lexer::token::Token,
 ) -> Option<Hover> {
     if let Some((name, spans)) = loop_label_spans(analysis, span) {
-        let card = crate::hover::Card::new()
+        let card = Card::new()
             .signature(format!("(loop label) {name}"))
             .prose("`break ::name::` / `continue ::name::`")
             .prose(format!(
@@ -4823,7 +4973,7 @@ fn label_hover(
     }
     let table = &analysis.scope.symbols;
     if let Some(name) = table.label_at(span) {
-        let card = crate::hover::Card::new()
+        let card = Card::new()
             .signature(format!("(label) {name}"))
             .prose("`label`")
             .prose(format!(
@@ -4837,7 +4987,7 @@ fn label_hover(
         Some(decl) => format!("Jumps to line {}.", decl.start.line),
         None => "No label of that name is in reach.".to_owned(),
     };
-    let card = crate::hover::Card::new()
+    let card = Card::new()
         .signature(format!("(goto) {name}"))
         .prose("`goto`")
         .prose(target);
@@ -5109,6 +5259,72 @@ mod tests {
     use crate::declared::SCHEME;
 
     use super::*;
+
+    #[test]
+    fn same_named_objects_and_enums_stay_distinct_across_modules() {
+        let dir = std::env::temp_dir().join("duka-lsp-collision-test");
+        let mut open = HashMap::new();
+        open.insert(
+            dir.join("modules").join("a.duka"),
+            Arc::new(
+                "export object Box x: int = 1 end\nexport enum E Red end\nexport function fa() return 1 end"
+                    .to_owned(),
+            ),
+        );
+        open.insert(
+            dir.join("modules").join("b.duka"),
+            Arc::new(
+                "export object Box y: string = \"s\" end\nexport enum E Red Ok(int) end\nexport function fb() return 2 end"
+                    .to_owned(),
+            ),
+        );
+        let mut cache = duka_lib::duka_frontend::analyzer::modules::ModuleBuildCache::default();
+        let text = r#"
+local a = require "a"
+local b = require "b"
+local x: object a.Box = a.Box.new()
+local y: object b.Box = b.Box.new()
+local r1: enum a.E = a.E.Red
+local r2: enum b.E = b.E.Red
+local o: enum b.E = b.E.Ok(1)
+return 1
+"#;
+        let analysis = compile::analyze(
+            text,
+            "main.duka",
+            Some(&dir.join("main.duka")),
+            &open,
+            &mut cache,
+        );
+        assert!(
+            analysis.errors.is_empty(),
+            "cross-module same names: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn a_required_module_does_not_get_a_phantom_type_fn_error() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("extension/test_workspace");
+        let a_src = std::fs::read_to_string(dir.join("a.duka")).unwrap();
+        let mut open = HashMap::new();
+        open.insert(dir.join("a.duka"), Arc::new(a_src));
+        let mut cache = duka_lib::duka_frontend::analyzer::modules::ModuleBuildCache::default();
+        let analysis = compile::analyze(
+            "local m = require \"./a\"\nreturn m\n",
+            "entry.duka",
+            Some(&dir.join("entry.duka")),
+            &open,
+            &mut cache,
+        );
+        let phantom = analysis.errors.iter().any(|e| {
+            format!("{:?}", e.kind()).contains("unsupported expression in type function body")
+        });
+        assert!(!phantom, "a required module got a phantom #T error");
+    }
 
     #[test]
     fn contained_keeps_a_panic_from_unwinding_the_server_loop() {
@@ -6544,6 +6760,7 @@ end
             &analysis.tokens.tokens,
             &analysis.scope.symbols,
             &analysis.roles,
+            &analysis.scope.enums,
         );
         let mut out = vec![];
         let mut line = 0u32;
@@ -6573,6 +6790,25 @@ end
             .filter(|(n, _)| n == name)
             .map(|(_, t)| *t)
             .collect()
+    }
+
+    #[test]
+    fn semantic_enum_tokens_match_objects() {
+        let text = "object A end\nenum E Red end\nlocal a: A = A.new()\nlocal e: E = E.Red\n";
+        let analysis = analyze(text);
+        let s = semantics(text, &analysis);
+        assert!(
+            types_of(&s, "A").contains(&convert::SEMANTIC_TYPE),
+            "object name: {s:?}"
+        );
+        assert!(
+            types_of(&s, "E").contains(&convert::SEMANTIC_TYPE),
+            "enum name should color like an object: {s:?}"
+        );
+        assert!(
+            types_of(&s, "Red").contains(&convert::SEMANTIC_ENUM_MEMBER),
+            "variant should color as an enum member: {s:?}"
+        );
     }
 
     #[test]
@@ -6848,7 +7084,6 @@ end
             .unwrap();
         assert!(!read.contains("userdata File"), "receiver stripped: {read}");
     }
-
 
     #[test]
     fn a_class_name_offers_its_factory_and_hides_private_members() {
@@ -7329,6 +7564,207 @@ local x: Result = Result.None
             &mut cache,
         )
     }
+    #[test]
+    fn a_const_enum_variant_has_the_repr_type() {
+        let analysis = analyze(
+            r#"
+enum Color: int
+    Red
+end
+local n: int = Color.Red
+return 1
+"#,
+        );
+        assert!(
+            analysis.errors.is_empty(),
+            "a const enum variant is its underlying type: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn const_enum_variants_use_the_repr_type_in_bitwise_ops() {
+        let analysis = analyze(
+            r#"
+enum Color: int
+    Red,
+    Green = 2
+end
+local c: int = Color.Red | Color.Green
+local d: int = ~Color.Red
+return 1
+"#,
+        );
+        assert!(
+            analysis.errors.is_empty(),
+            "const enum: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn a_flags_enum_has_bit_values_without_a_metamethod() {
+        let analysis = analyze(
+            r#"
+@flags
+enum Perm
+    Read, Write, Exec
+end
+local p: Perm = Perm.Read | Perm.Write
+return 1
+"#,
+        );
+        assert!(
+            analysis.errors.is_empty(),
+            "flags enum: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn an_object_enum_variant_field_has_its_declared_type() {
+        let analysis = analyze(
+            r#"
+enum Color(r: int, g: int, b: int)
+    Red(255, 0, 0)
+end
+local r: int = Color.Red.r
+return 1
+"#,
+        );
+        assert!(
+            analysis.errors.is_empty(),
+            "object enum field types: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn duplicate_enum_variants_are_reported() {
+        let analysis = analyze("enum E A, A end\nlocal x: E = E.A\nreturn 1\n");
+        assert!(
+            !analysis.errors.is_empty(),
+            "duplicate variants must be reported"
+        );
+    }
+
+    #[test]
+    fn an_object_enum_variant_is_the_enum_object_type() {
+        let src =
+            "enum Color(r: int)\n Red(255)\nend\nlocal background_color = Color.Red\nreturn 1\n";
+        let analysis = analyze(src);
+        let ty = path_type(&analysis, "Color").expect("a type for the enum");
+        assert!(
+            matches!(ty.as_ref(), Type::Object { name, .. } if name.as_ref() == "Color"),
+            "an object-style enum must be an object type, got {ty}"
+        );
+        let value = path_type(&analysis, "background_color").expect("the inferred type");
+        assert!(
+            matches!(value.as_ref(), Type::Object { name, .. } if name.as_ref() == "Color"),
+            "Color.Red must be Color, not a table: {value}"
+        );
+    }
+
+    #[test]
+    fn enum_hover_shows_its_kind_and_variant_values() {
+        let cases = [
+            (
+                "enum SSS<T>\n Ok(T),\n Err(string)\nend\nlocal x: SSS<int> = SSS.Ok(1)\n",
+                "Ok",
+                "Ok(T) -> SSS",
+            ),
+            (
+                "@flags\nenum FLAGS: int\n A,\n B,\n C\nend\nlocal f: FLAGS = FLAGS.A\n",
+                "A",
+                "A = 1 : FLAGS",
+            ),
+            (
+                "enum CONSTS: string\n TEXT = \"123\"\n CCC = \"21321\"\nend\nlocal c: CONSTS = CONSTS.TEXT\n",
+                "TEXT",
+                "TEXT = \"123\"",
+            ),
+            (
+                "enum Color(r: int, g: int, b: int)\n Red(255, 0, 0)\nend\nlocal c: Color = Color.Red\n",
+                "Red",
+                "Red(255, 0, 0) -> Color",
+            ),
+        ];
+        for (src, needle, expect) in cases {
+            let analysis = analyze(src);
+            let at = src.rfind(needle).unwrap();
+            let before = &src[..at];
+            let line = before.bytes().filter(|b| *b == b'\n').count() as u32;
+            let character = before.rsplit('\n').next().unwrap().chars().count() as u32;
+            let token =
+                convert::token_at(src, Position { line, character }, &analysis.tokens.tokens)
+                    .unwrap();
+            let symbol = symbol_of(src, &analysis, needle);
+            let hover = symbol_hover(&analysis, src, token, symbol, needle, None, None).unwrap();
+            let markup = match hover.contents {
+                HoverContents::Markup(m) => m.value,
+                _ => String::new(),
+            };
+            assert!(markup.contains(expect), "{expect} not in {markup}");
+        }
+    }
+
+    #[test]
+    fn enum_variant_inlay_uses_the_variant_parameter_names() {
+        let src =
+            "enum E<T>\n Ok(T),\n Err(string)\nend\nlocal x: E<int> = E.Err(\"hi\")\nreturn 1\n";
+        let analysis = analyze(src);
+        let range = Range {
+            start: Position::new(0, 0),
+            end: Position::new(100, 0),
+        };
+        let hints = Backend::inlay_hints_for(&analysis, src, range);
+        let labels: Vec<_> = hints
+            .iter()
+            .filter(|h| matches!(h.kind, Some(InlayHintKind::PARAMETER)))
+            .map(|h| match &h.label {
+                InlayHintLabel::String(s) => s.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(labels, vec!["_v0: "]);
+    }
+
+    #[test]
+    fn an_enum_variant_reads_as_its_enum_type() {
+        let analysis = analyze(
+            "enum Color\n Red\n Ok(int)\nend\nlocal r: Color = Color.Red\nlocal o: Color = Color.Ok(1)\nreturn 1\n",
+        );
+        assert!(
+            analysis.errors.is_empty(),
+            "enum variant types: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn a_qualified_name_resolves_through_nested_modules() {
+        let dir = std::env::temp_dir().join("duka-lsp-nested-mod-test");
+        let mut open = HashMap::new();
+        open.insert(
+            dir.join("modules").join("a").join("b").join("c.duka"),
+            Arc::new("export enum Color Red end\nexport object Box x: int = 1 end".to_owned()),
+        );
+        let mut cache = duka_lib::duka_frontend::analyzer::modules::ModuleBuildCache::default();
+        let text = "local m = require(\"a.b.c\")\nlocal c: enum a.b.c.Color = as.<enum a.b.c.Color>({ tag = \"Red\" })\nlocal b: object a.b.c.Box = m.Box.new()\nreturn 1\n";
+        let analysis = compile::analyze(
+            text,
+            "main.duka",
+            Some(&dir.join("main.duka")),
+            &open,
+            &mut cache,
+        );
+        assert!(
+            analysis.errors.is_empty(),
+            "nested module qualified types: {:?}",
+            analysis.errors
+        );
+    }
+
     #[test]
     fn require_bindings_pair_each_name_with_its_own_module() {
         let dir = std::env::temp_dir().join("duka-lsp-bind-test");

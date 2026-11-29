@@ -1,5 +1,6 @@
 use duka_shared::attributes::Attributes;
 use duka_shared::constants::{cpar, ctype};
+use duka_shared::docs::BuiltinInfo;
 use duka_shared::types::SourceName;
 use duka_shared::{
     config::{DukaAnalyzerConfig, DukaLexerConfig, DukaParserConfig},
@@ -15,8 +16,7 @@ use std::path::Path as SourcePath;
 use std::sync::Arc;
 
 use crate::{
-    analyzer::builtin::TYPE_BUILTINS_META,
-    analyzer::prelude::{inject_type_builtins, inject_type_prelude},
+    analyzer::prelude::inject_all,
     analyzer::typechecker::ModuleValue,
     analyzer::{AnalyzerData, ScopeAnalysis, ScopeAnalyzer, TypeChecker, TypeEval, Visit, Visitor},
     lexer::LexerWithMacro,
@@ -125,10 +125,11 @@ pub fn build_module_types(
     lexer_cfg: DukaLexerConfig,
     parser_cfg: DukaParserConfig,
     provider: &dyn DukaSourceProvider,
+    builtins: &[BuiltinInfo],
 ) -> ModuleBuild {
     let mut cache = ModuleBuildCache::default();
     build_module_types_cached(
-        entry, entry_data, config, lexer_cfg, parser_cfg, provider, &mut cache,
+        entry, entry_data, config, lexer_cfg, parser_cfg, provider, &mut cache, builtins,
     )
 }
 
@@ -200,6 +201,7 @@ pub fn build_module_types_cached(
     parser_cfg: DukaParserConfig,
     provider: &dyn DukaSourceProvider,
     cache: &mut ModuleBuildCache,
+    builtins: &[BuiltinInfo],
 ) -> ModuleBuild {
     let entry_key: Box<str> = entry.source_info.name.to_string().into_boxed_str();
     let entry_refs = collect_refs(entry);
@@ -271,6 +273,7 @@ pub fn build_module_types_cached(
             &mut loading,
             &mut errors,
             &mut refs,
+            builtins,
         );
     }
 
@@ -312,6 +315,7 @@ fn collect_module(
     loading: &mut HashSet<Box<str>>,
     errors: &mut Vec<DukaSpannedError>,
     refs: &mut HashMap<Box<str>, Vec<(String, Span)>>,
+    builtins: &[BuiltinInfo],
 ) {
     let Some(DukaSource {
         name: key,
@@ -369,8 +373,23 @@ fn collect_module(
             return;
         }
     };
-    let (data, errs) = ScopeAnalyzer.analyze(&chunk, config.clone());
+    let (mut data, errs) = ScopeAnalyzer.analyze(&chunk, config.clone());
     errors.extend(errs);
+    // Enum declarations are registered by the adapter's seed in the entry
+    // pipeline, which a dependency does not go through. Seed them here too so
+    // their symbols exist for export collection and type checking.
+    let mut enum_defs = vec![];
+    chunk.visit(&mut EnumCollector { out: &mut enum_defs });
+    data.1.enum_defs = enum_defs.clone();
+    if let Err((kind, span, msg)) = crate::analyzer::seed_enums(&mut data.1, &enum_defs) {
+        errors.push(DukaSpannedError {
+            kind: DukaSemanticError::from_attr_error(kind, msg).into(),
+            span,
+            level: Default::default(),
+            source_info: Arc::new(chunk.source_info.clone()),
+            related: [].into(),
+        });
+    }
     refs.insert(key.clone(), collect_refs(&chunk));
     for (n, s) in collect_refs(&chunk) {
         collect_module(
@@ -385,6 +404,7 @@ fn collect_module(
             loading,
             errors,
             refs,
+            builtins,
         );
     }
     let exported = collect_exports(&chunk, &data.1);
@@ -395,8 +415,7 @@ fn collect_module(
         modules: modules.clone(),
         ..analysis
     };
-    errors.extend(inject_type_prelude(&mut full));
-    inject_type_builtins(&mut full, &TYPE_BUILTINS_META, &config);
+    errors.extend(inject_all(&mut full, builtins, &config));
     let (typed, eval_errs) =
         TypeEval.analyze_with_provider(&chunk, (config.clone(), full), Some(provider));
     errors.extend(eval_errs);
@@ -419,6 +438,18 @@ fn collect_refs(chunk: &DukaChunk) -> Vec<(String, Span)> {
     let mut walker = RefWalker { out: &mut out };
     chunk.visit(&mut walker);
     out
+}
+
+struct EnumCollector<'a> {
+    out: &'a mut Vec<crate::parser::ast::EnumDef>,
+}
+
+impl Visitor for EnumCollector<'_> {
+    fn visit_node(&mut self, stmt: &Stmt) {
+        if let NodeKind::Enum(ed) = &stmt.0 {
+            self.out.push((**ed).clone());
+        }
+    }
 }
 
 struct RefWalker<'a> {
@@ -982,6 +1013,7 @@ mod tests {
             DukaLexerConfig::default(),
             DukaParserConfig::default(),
             provider,
+            &[],
         )
         .modules
     }
@@ -1002,6 +1034,7 @@ mod tests {
             DukaLexerConfig::default(),
             DukaParserConfig::default(),
             provider,
+            &[],
         );
         let mut data = build.data;
         data.1.modules = build.modules;
@@ -1072,6 +1105,7 @@ mod tests {
             DukaLexerConfig::default(),
             DukaParserConfig::default(),
             provider,
+            &[],
         );
         let mut data = build.data;
         data.1.modules = build.modules;

@@ -309,6 +309,8 @@ pub enum DukaSemanticError {
     DeprecatedUse(DeprecatedUseLint),
     #[error("{0}")]
     MustUseDiscarded(MustUseLint),
+    #[error("\"{}\" is invalid for this enum: \"{}\"")]
+    InvalidEnumVariant(Box<str>, String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -353,6 +355,9 @@ impl DukaSemanticError {
 
     pub fn get_help(&self) -> String {
         match self {
+            DukaSemanticError::InvalidEnumVariant(who, reason) => {
+                format!("Variant \"{who}\" is invalid for \"{reason}\"")
+            }
             DukaSemanticError::AssignReadonlyValue(who) => {
                 format!("\"{who}\" is immutable here (\"{who}\" is a constant or something immutable), remove this assignment")
             }

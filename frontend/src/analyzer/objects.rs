@@ -4,7 +4,9 @@ use duka_shared::{
     value::ConstValue,
 };
 
-use crate::parser::ast::{FuncBody, ObjectDef, ObjectProperty, ParamMode, TypeDesc, TypeParam};
+use crate::parser::ast::{
+    FuncBody, ObjectDef, ObjectProperty, Param, ParamMode, TypeDesc, TypeParam,
+};
 
 /// object中的成员(properties)
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +52,8 @@ pub struct EnumVariantInfo {
     pub name: Box<str>,
     pub span: Span,
     pub params: Option<Box<[TypeDesc]>>,
+    pub param_names: Box<[Box<str>]>,
+    pub value: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +61,10 @@ pub struct EnumType {
     pub name: Box<str>,
     pub global: bool,
     pub type_params: Box<[Box<str>]>,
+    pub repr: Option<TypeDesc>,
+    pub flags: bool,
+    pub params: Box<[Param]>,
+    pub object_id: Option<ObjectId>,
     pub variants: Box<[EnumVariantInfo]>,
     pub decl_span: Span,
 }

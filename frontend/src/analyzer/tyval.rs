@@ -496,7 +496,7 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
             let Some(sig) = signature.as_deref() else {
                 return Ok(());
             };
-            if !sig.params.is_empty() && c.params().len() != sig.params.len() {
+            if c.params().len() != sig.params.len() {
                 return Err(format!(
                     "expected a type function of {} argument(s), got {}",
                     sig.params.len(),
@@ -891,10 +891,11 @@ pub trait TypeValueExt {
 impl TypeValueExt for TypeValue {
     #[inline]
     fn accepts(&self, other: &TypeValue) -> bool {
-        match (self.as_type(), other.as_type()) {
-            (Some(a), Some(b)) => a.accepts(b),
-            _ => true,
-        }
+        // A TypeValue is the same skeleton as Type with evaluator-only leaves in
+        // `Ext`. The final forms (Pattern, Int, Array, ...) live directly in Ty,
+        // so `as_type` misses them; `to_type_lossy` maps every form to a pure Type
+        // (closures become `any`), which is what `accepts` has to compare.
+        to_type_lossy(self).accepts(&to_type_lossy(other))
     }
     #[inline]
     fn without_tag(self) -> Self {

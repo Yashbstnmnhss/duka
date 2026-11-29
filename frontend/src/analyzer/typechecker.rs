@@ -508,6 +508,22 @@ fn enum_named(checker: &mut TypeCheckerCtx<'_>, name: &str) -> Option<Type> {
         .iter()
         .map(|v| {
             let ty = match &v.params {
+                None if !e.params.is_empty() => Type::Object {
+                    id: e.object_id.unwrap_or(0),
+                    name: e.name.clone(),
+                    base: None,
+                    args: match &value {
+                        Type::Enum { args, .. } => args.clone(),
+                        _ => vec![Type::Any; e.type_params.len()].into(),
+                    },
+                    module: checker.env.module.clone(),
+                    mt: None,
+                },
+                None if e.repr.is_some() && !e.flags => {
+                    let repr = e.repr.as_ref().unwrap();
+                    let repr = normalize_generic_names(repr, &names);
+                    checker.resolve_type_quiet(&repr)
+                }
                 None => Type::Enum {
                     id,
                     name: e.name.clone(),
@@ -3522,7 +3538,8 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 for (name, _) in exported_names(&inner.0) {
                     let ty = self
                         .lookup_type(&name)
-                        .or_else(|| self.object_id_of(&name).map(|id| self.object_of(id)));
+                        .or_else(|| self.object_id_of(&name).map(|id| self.object_of(id)))
+                        .or_else(|| enum_named(self, &name));
                     if let Some(ty) = ty {
                         if let Some(attribute) = self
                             .env
@@ -3919,6 +3936,7 @@ impl TypeCheckerCtx<'_> {
                     },
                     UnOp::BitNot => match &ty {
                         Type::Int | Type::Bool => ty,
+                        Type::Enum { .. } if self.is_flags_enum(&ty) => ty,
                         Type::Unknown => Type::Unknown,
                         other => self
                             .meta_result(other, MetaMethod::BNot.name(), span)
@@ -3942,6 +3960,11 @@ impl TypeCheckerCtx<'_> {
                     match (&lt, &rt) {
                         (Type::Int, Type::Int) => Type::Int,
                         (Type::Bool, Type::Bool) => Type::Bool,
+                        (Type::Enum { .. }, Type::Enum { .. })
+                            if self.is_flags_enum(&lt) && self.is_flags_enum(&rt) =>
+                        {
+                            lt.clone()
+                        }
                         // a bit operator cannot read bits off `unknown`
                         (Type::Unknown, _) | (_, Type::Unknown) => Type::Unknown,
                         _ => self
@@ -4329,6 +4352,65 @@ impl TypeCheckerCtx<'_> {
         }
     }
 
+    fn is_flags_enum(&self, ty: &Type) -> bool {
+        let Type::Enum { id, module, .. } = ty else {
+            return false;
+        };
+        let found = match module {
+            Some(mkey) => self
+                .env
+                .modules
+                .get(mkey.as_ref())
+                .and_then(|m| m.analysis.enums.get(*id)),
+            None => self.env.enums.get(*id),
+        };
+        found.is_some_and(|en| en.flags)
+    }
+
+    /// The type of a variant read off an enum value table (`Color.Red`). The
+    /// enum may live in another module (`require("m").Color.Red`), in which case
+    /// its variants come from the declaring module's table.
+    fn enum_variant_type(&mut self, id: usize, module: Option<&Box<str>>, name: &str, value: &Type, arity: usize) -> Option<Type> {
+        let params = {
+            let en = match module {
+                Some(mkey) => self.env.modules.get(mkey as &str)?.analysis.enums.get(id),
+                None => self.env.enums.get(id),
+            }?;
+            let variant = en.variants.iter().find(|v| v.name.as_ref() == name)?;
+            match &variant.params {
+                None => {
+                    return Some(match &en.repr {
+                        Some(repr) if !en.flags => self.resolve_type_quiet(repr),
+                        _ if en.object_id.is_some() => Type::Object {
+                            id: en.object_id.unwrap(),
+                            name: en.name.clone(),
+                            base: None,
+                            args: match value {
+                                Type::Enum { args, .. } => args.clone(),
+                                _ => [].into(),
+                            },
+                            module: module.map(|m| (*m).clone()).or_else(|| self.env.module.clone()),
+                            mt: None,
+                        },
+                        _ => value.clone(),
+                    });
+                }
+                Some(p) => p.clone(),
+            }
+        };
+        let mut vars = vec![Type::Any; arity];
+        for (i, p) in params.iter().enumerate() {
+            if let Some(v) = vars.get_mut(i) {
+                *v = self.resolve_type_quiet(p);
+            }
+        }
+        Some(Type::Function(Some(FunctionType {
+            params: vars.into(),
+            returns: [value.clone()].into(),
+            ..Default::default()
+        })))
+    }
+
     fn member_type(&mut self, recv: &Type, name: &str) -> Type {
         match recv {
             // A recursive table is the table inside, with `Self` standing for
@@ -4345,12 +4427,26 @@ impl TypeCheckerCtx<'_> {
                 Some(bound) => self.member_type(&bound, name),
                 None => Type::Any,
             },
-            Type::Object { .. } => {
+            Type::Object { id, .. } => {
                 if let Some((ty, owner)) = self.class_member_owner(recv, name) {
                     return self.member_type_of(recv, &ty, Some(&owner));
                 }
                 if let Some(m) = self.find_method(recv, name) {
                     return Type::Function(Some(m.sig));
+                }
+                // an object-style enum is a class whose variants are its
+                // declared instances; they are not fields of the class table
+                if let Some(en) = self.env.enums.iter().find(|en| en.object_id == Some(*id))
+                    && let Some(_variant) = en.variants.iter().find(|v| v.name.as_ref() == name)
+                {
+                    return Type::Object {
+                        id: *id,
+                        name: en.name.clone(),
+                        base: None,
+                        args: [].into(),
+                        module: self.env.module.clone(),
+                        mt: None,
+                    };
                 }
                 match recv {
                     Type::Object { mt: Some(mt), .. } => self.mt_index_type(mt, name),
@@ -4392,6 +4488,9 @@ impl TypeCheckerCtx<'_> {
                 .iter()
                 .map(|t| self.member_type(t, name))
                 .find(|t| *t != Type::Any)
+                .unwrap_or(Type::Any),
+            ty @ Type::Enum { id, module, args, .. } => self
+                .enum_variant_type(*id, module.as_ref(), name, ty, args.len())
                 .unwrap_or(Type::Any),
             _ => Type::Any,
         }
@@ -6847,6 +6946,9 @@ fn exported_names(stmt: &NodeKind) -> Vec<(Box<str>, Span)> {
         // all rather than as a class.
         NodeKind::Object(obj) => {
             vec![(obj.name.0.clone().into_boxed_str(), obj.name.1)]
+        }
+        NodeKind::Enum(en) => {
+            vec![(en.name.0.clone().into_boxed_str(), en.name.1)]
         }
         NodeKind::Assign(targets, _) => targets
             .iter()
@@ -11431,7 +11533,7 @@ local bad_return: Apply(type fn() string) = 1
 local bad_arity: Apply(type fn(x) int) = 1
 "#,
         );
-        assert!(message_contains(&errors, "returning int"), "{errors:?}");
+        assert!(message_contains(&errors, "returning type int"), "{errors:?}");
         assert!(message_contains(&errors, "0 argument(s)"), "{errors:?}");
     }
 

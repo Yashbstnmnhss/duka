@@ -147,6 +147,7 @@ pub fn adapt_analyze_check(
     let pipeline = ScopeAnalyzer.chain(BasicAnalyzer);
     let (mut data, errs1) = pipeline.analyze(chunk, config.analyzer.clone());
     let err2 = adapted.seed(&mut data.1, Arc::new(chunk.source_info.clone()));
+    let builtins = duka_backend::builtin::all_builtin_registrations();
     let build = match build_cache {
         Some(cache) => build_module_types_cached(
             chunk,
@@ -156,6 +157,7 @@ pub fn adapt_analyze_check(
             config.parser.clone(),
             provider,
             cache,
+            &builtins,
         ),
         None => build_module_types(
             chunk,
@@ -164,6 +166,7 @@ pub fn adapt_analyze_check(
             config.lexer.clone(),
             config.parser.clone(),
             provider,
+            &builtins,
         ),
     };
     let (mut data, errs3) = (build.data, build.errors);

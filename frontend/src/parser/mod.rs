@@ -1564,18 +1564,27 @@ impl Parser<Token> {
 
         let type_params = self.opt_ty_par_def_list()?;
 
-        let mut variants = between!(self:
-            try[vec![]] opt(self.enum_variant_list())[vec![]]
+        let mut repr = opt![
+            self then Colon: { Some(self.parse_annotated(0)?) } else: None
+        ];
+        if repr.is_none() && has_attr(&attrs, catt::FLAGS) {
+            repr = Some(TypeDesc::Pure(Type::Int));
+        }
+
+        let params = between!(self:
+            try[vec![]] opt(self.par_list(false, true))[vec![]]
             in LParen, RParen
         );
+        let object_like = !params.is_empty();
 
+        let mut variants = vec![];
         loop {
             match self.peek_token(0)?.0 {
                 TokenKind::End => break,
                 TokenKind::Comma | TokenKind::SemiColon => {
                     self.next_token()?;
                 }
-                _ => variants.push(self.enum_variant()?),
+                _ => variants.push(self.enum_variant(object_like)?),
             }
         }
         self.must_token(TokenKind::End)?;
@@ -1585,14 +1594,19 @@ impl Parser<Token> {
             attrs,
             name,
             type_params: type_params.into(),
+            repr,
+            params: params.into(),
             variants: variants.into(),
         })
     }
 
-    fn enum_variant_list(&mut self) -> Result<Vec<EnumVariant>, DukaSpannedError> {
-        let mut res = vec![self.enum_variant()?];
+    fn enum_variant_list(
+        &mut self,
+        object_like: bool,
+    ) -> Result<Vec<EnumVariant>, DukaSpannedError> {
+        let mut res = vec![self.enum_variant(object_like)?];
         while self.then(TokenKind::Comma)? {
-            res.push(self.enum_variant()?);
+            res.push(self.enum_variant(object_like)?);
         }
         Ok(res)
     }
@@ -1632,8 +1646,13 @@ impl Parser<Token> {
         Ok(res)
     }
 
-    fn enum_variant(&mut self) -> Result<EnumVariant, DukaSpannedError> {
+    fn enum_variant(&mut self, object_like: bool) -> Result<EnumVariant, DukaSpannedError> {
         let name = self.must_ident()?;
+        if object_like
+            && let Some(args) = self.args()?
+        {
+            return Ok(EnumVariant::Value(name, args.into()));
+        }
         let (params, named) = match self.peek_token(0)?.0 {
             TokenKind::LParen => (
                 between!(self:
@@ -3785,10 +3804,10 @@ impl Parser<Token> {
             if let Some(kind) = qual_kind {
                 self.next_token()?;
                 let (first, span) = self.must_ident()?;
-                let mut module = None;
+                let mut modules = vec![];
                 let mut name = first;
                 while self.then(TokenKind::Dot)? {
-                    module = Some(name.into_boxed_str());
+                    modules.push(name.into_boxed_str());
                     let (part, _) = self.must_ident()?;
                     name = part;
                 }
@@ -3800,7 +3819,7 @@ impl Parser<Token> {
                 };
                 return self.finish_member(TypeDesc::Qualified(
                     kind,
-                    QualName { module, name: name.into_boxed_str() },
+                    QualName { modules: modules.into(), name: name.into_boxed_str() },
                     args,
                     span,
                 ));

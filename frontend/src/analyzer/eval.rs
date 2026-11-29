@@ -365,7 +365,15 @@ impl<'a> EvalCtx<'a> {
         self
     }
 
-    fn display_fn_name(name: &str) -> &str {
+    fn kind_name(kind: QualKind) -> &'static str {
+    match kind {
+        QualKind::Object => "object",
+        QualKind::Enum => "enum",
+        QualKind::UserData => "userdata",
+    }
+}
+
+fn display_fn_name(name: &str) -> &str {
     if name.starts_with("__anon_") {
         "<anonymous>"
     } else {
@@ -957,6 +965,33 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
             (Type::Array(Some(inner)), Type::Literal(ConstValue::Int(_))) => {
                 Some(tv!(*inner.clone()))
             }
+            (ty @ Type::Enum { id, name: ename, args, module }, Type::Literal(ConstValue::String(key))) => {
+                // An enum value table's variants. The enum's `module` says which
+                // analysis owns `id`, so a variant reached through `require` reads
+                // the declaring module's variant table, not the importer's.
+                let en = match module {
+                    Some(mkey) => ctx
+                        .modules
+                        .and_then(|ms| ms.get(mkey))
+                        .and_then(|m| m.analysis.enums.get(*id)),
+                    None => ctx.enums.get(*id),
+                }?;
+                let variant = en.variants.iter().find(|v| v.name.as_bytes() == &**key)?;
+                let value = Type::Enum {
+                    id: *id,
+                    name: ename.clone(),
+                    args: args.clone(),
+                    module: module.clone(),
+                };
+                match &variant.params {
+                    None => Some(tv!(value)),
+                    Some(params) => Some(tv!(Type::Function(Some(FunctionType {
+                        params: params.iter().map(|p| ctx.eval_type(p).to_type()).collect(),
+                        returns: [value].into(),
+                        ..Default::default()
+                    })))),
+                }
+            }
             (ty @ Type::Object { .. }, Type::Literal(ConstValue::String(key))) => {
                 let members: Vec<_> = ctx.object_class(ty)?.members.to_vec();
                 let methods: Vec<_> = ctx.object_class(ty)?.methods.to_vec();
@@ -1062,6 +1097,30 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                 let b = eval_arg(hi);
                 range_pred(Some(&a), Some(&b), *inclusive)
             }
+        }
+    }
+
+    fn qualified_local(&self, kind: QualKind, local: &str, args: &[Type]) -> Option<TypeValue> {
+        match kind {
+            QualKind::Enum => self.enums.iter().position(|e| &*e.name == local).map(|id| {
+                let e = &self.enums[id];
+                let a = if args.is_empty() {
+                    vec![Type::Any; e.type_params.len()].into()
+                } else {
+                    args.into()
+                };
+                tv!(Type::Enum { id, name: e.name.clone(), args: a, module: self.module.clone() })
+            }),
+            QualKind::Object => self.objects.iter().position(|o| &*o.name == local).map(|id| {
+                let o = &self.objects[id];
+                tv!(Type::Object {
+                    id, name: o.name.clone(), base: o.base,
+                    args: args.into(), module: self.module.clone(), mt: None,
+                })
+            }),
+            QualKind::UserData => self.userdata_types.contains_key(local).then(|| {
+                tv!(Type::UserData { name: local.into(), mt: None })
+            }),
         }
     }
 
@@ -1328,51 +1387,36 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                 }
                 tv!(Type::Any)
             }
-            TypeDesc::Qualified(kind, name, args, _span) => {
+            TypeDesc::Qualified(kind, name, args, span) => {
                 let args: Box<[Type]> = args.iter().map(|a| self.eval_type(a).to_type()).collect();
-                match kind {
-                    QualKind::Enum => {
-                        if let Some(id) = self.enums.iter().position(|e| &*e.name == name.local()) {
-                            let e = &self.enums[id];
-                            let args = if args.is_empty() {
-                                vec![Type::Any; e.type_params.len()].into()
-                            } else {
-                                args
-                            };
-                            return tv!(Type::Enum {
-                                id,
-                                name: e.name.clone(),
-                                args,
-                                module: self.module.clone(),
-                            });
+                let found = if name.modules.is_empty() {
+                    self.qualified_local(*kind, name.local(), &args)
+                } else {
+                    let module_path = name.module_path();
+                    let key = self.modules.and_then(|ms| {
+                        let caller = self.source.name.path();
+                        resolve_module_type(ms, &module_path, caller, self.provider?)
+                            .map(|m| m.key.clone())
+                    });
+                    key.and_then(|k| {
+                        let table = self.module_table(self.modules?.get(&k)?, *span);
+                        let field = ConstValue::String(name.local().as_bytes().to_vec().into());
+                        match table {
+                            Ty::TypeTable(fields, _) => fields
+                                .into_iter()
+                                .find(|(fk, _)| *fk == field)
+                                .map(|(_, v)| *v),
+                            _ => None,
                         }
-                    }
-                    QualKind::Object => {
-                        if let Some(id) =
-                            self.objects.iter().position(|o| &*o.name == name.local())
-                        {
-                            let o = &self.objects[id];
-                            return tv!(Type::Object {
-                                id,
-                                name: o.name.clone(),
-                                base: o.base,
-                                args,
-                                module: self.module.clone(),
-                                mt: None,
-                            });
-                        }
-                    }
-                    QualKind::UserData => {
-                        let local = name.local();
-                        if self.userdata_types.contains_key(local) {
-                            return tv!(Type::UserData {
-                                name: local.into(),
-                                mt: None,
-                            });
-                        }
+                    })
+                };
+                match found {
+                    Some(value) => value,
+                    None => {
+                        self.err("annotation", format!("unknown {} '{}'", Self::kind_name(*kind), name), *span);
+                        tv!(Type::Any)
                     }
                 }
-                tv!(Type::Unknown)
             }
             TypeDesc::Named(name, span) => {
                 if let Some(t) = self.lookup_frame(name) {

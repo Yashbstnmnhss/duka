@@ -3,6 +3,43 @@
 use duka_lib::harness::simple_run;
 
 #[test]
+fn is_sub_type_yields_a_literal_truth_value() {
+    // IsSubType returns a literal `true`/`false` type, so it can act as a
+    // compile-time proposition: a refined type really accepts its supertype,
+    // but not a narrower one, and the truth value is enforced at assignment.
+    simple_run(
+        r#"
+type Narrow = int & where(> 5)
+type Wide = int & where(> 0)
+type Proof = IsSubType(Narrow, Wide)
+local p: Proof = true
+return p
+"#,
+    )
+    .unwrap();
+    assert!(simple_run(
+        r#"
+type Wide = int & where(> 0)
+type Narrow = int & where(> 5)
+type Proof = IsSubType(Wide, Narrow)
+local p: Proof = true
+return p
+"#,
+    )
+    .is_err());
+    assert!(simple_run(
+        r#"
+type Narrow = int & where(> 5)
+type Wide = int & where(> 0)
+type Proof = IsSubType(Narrow, Wide)
+local p: Proof = false
+return p
+"#,
+    )
+    .is_err());
+}
+
+#[test]
 fn a_standalone_pattern_attaches_with_and() {
     // `where(...)` is a pattern value on its own; `&` attaches it to a base.
     simple_run(

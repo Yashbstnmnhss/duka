@@ -5,13 +5,13 @@ macro_rules! const_str {
         pub const $n: &'static str = $c;
     };
     (sugar $n: ident = $c: literal) => {
-        pub const $n: &'static str = concat!("_s_", $c);
+        pub const $n: &'static str = concat!("$_s_", $c);
     };
     (type sugar $n: ident = $c: literal) => {
-        pub const $n: &'static str = concat!("$", $c);
+        pub const $n: &'static str = concat!("$_ts_", $c);
     };
     (priv builtin $n: ident = $c: literal) => {
-        pub const $n: &'static str = concat!("_b_", $c);
+        pub const $n: &'static str = concat!("$_b_", $c);
     };
     ([$name:ident; $count: literal] $($n: ident = $c: literal),*) => {
         $(const_str!($n = $c);)*
@@ -181,6 +181,10 @@ pub mod csugar {
 
     const_str!(INIT_FUNC = "init");
     const_str!(NEW_FUNC = "new");
+
+    const_str!(ENUM_TAG = "tag");
+    const_str!(ENUM_VAUE = "value");
+
     // The receiver the generated `new` binds. It is `self` under a generated
     // name, because `self` itself is reserved and the scope pass reads this
     // tree after the desugarer has written into it.
@@ -193,6 +197,7 @@ pub mod csugar {
     const_str!(sugar LINQ_TABLE = "リスト");
     const_str!(sugar LINQ_INDEX = "イダス");
     const_str!(sugar OBJECT_TABLE = "オジェト");
+    const_str!(sugar ENUM_TABLE = "イナム");
     const_str!(sugar MATCHEE = "お早う对");
     const_str!(sugar MATCH_PIPELINE = "返之反");
     const_str!(sugar EXPORT_TABLE = "导导导");

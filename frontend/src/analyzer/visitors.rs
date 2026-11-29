@@ -1,11 +1,11 @@
 use super::AnalyzerData;
 use crate::analyzer::{VisitMut, Visitor, VisitorMut};
 use crate::parser::ast::{
-    AttrTypedName, BangDoNode, Block, DestructingTableTerm, DestructingTerm, Destructuring,
-    DukaChunk, EnumDef, EnumVariant, Expr, Field, FuncBody, If, IfClause, Linq, LinqClause, Match,
-    MatchClause, Name, Node, NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm,
-    PatternFieldTerm, PatternOp, PatternTerm, ReturnAnnotation, Stmt, TypeDesc, TypeField, get_attr,
-    has_attr,
+    AttrData, AttrTypedName, BangDoNode, Block, DestructingTableTerm, DestructingTerm,
+    Destructuring, DukaChunk, EnumDef, EnumVariant, Expr, Field, FuncBody, If, IfClause, Linq,
+    LinqClause, Match, MatchClause, Name, Node, NodeKind, ObjectDef, ObjectProperty, Param, Path,
+    PathSuffix, PatternArrayTerm, PatternFieldTerm, PatternOp, PatternTerm, ReturnAnnotation, Stmt,
+    TypeDesc, TypeField, get_attr, has_attr,
 };
 use duka_shared::constants::{MetaMethod, catt};
 use duka_shared::dtype::Type;
@@ -88,6 +88,9 @@ macro_rules! transformer {
         }
         impl VisitorMut for $name {
             $($visitor)+
+            fn report(&self) -> impl Iterator<Item = DukaSpannedError> {
+                self.errors.iter().cloned().into_iter()
+            }
         }
     };
 }
@@ -1677,8 +1680,14 @@ impl DesugarTransformer {
         }
     }
 
-    fn as_enum(&self, name: &Name, type_params: &[crate::parser::ast::TypeParam], value: Expr, span: Span) -> Expr {
-        let path = Path::Base(name!("as", span))
+    fn as_enum(
+        &self,
+        name: &Name,
+        type_params: &[crate::parser::ast::TypeParam],
+        value: Expr,
+        span: Span,
+    ) -> Expr {
+        let path = Path::Base(name!(cpar::AS, span))
             + PathSuffix::TypeArgs([self.enum_ty_desc(name, type_params)].into(), span);
         Node(
             NodeKind::Call(
@@ -1689,36 +1698,125 @@ impl DesugarTransformer {
         )
     }
 
-    fn enum_payload(&self, tag: &Name, value: Option<Expr>, span: Span) -> Expr {
+    fn enum_payload(&self, tag: &Name, prefix: &str, value: Option<Expr>, span: Span) -> Expr {
+        let qualified = if prefix.is_empty() {
+            tag.0.to_string()
+        } else {
+            format!("{prefix}::{}", tag.0)
+        };
         let mut fields = vec![Field::NameValue(
-            name!("tag", span),
-            span * NodeKind::Literal(ConstValue::String(tag.0.as_bytes().to_vec().into())),
+            name!(csugar::ENUM_TAG, span),
+            span * NodeKind::Literal(ConstValue::String(qualified.into_bytes().into())),
             None,
         )];
         if let Some(value) = value {
-            fields.push(Field::NameValue(name!("value", span), value, None));
+            fields.push(Field::NameValue(
+                name!(csugar::ENUM_VAUE, span),
+                value,
+                None,
+            ));
         }
         span * NodeKind::Table(fields.into())
     }
 
-    fn desugar_enum(&self, r#enum: EnumDef, span: Span) -> NodeKind {
+    fn desugar_enum(&mut self, r#enum: EnumDef, span: Span) -> NodeKind {
         let EnumDef {
             global,
             name,
             type_params,
+            repr,
+            params,
             variants,
-            ..
+            attrs,
         } = r#enum;
-        let table = attrname!(csugar::OBJECT_TABLE, span);
+        let object_like = !params.is_empty();
+
+        let mut seen: std::collections::HashMap<Box<str>, Span> = std::collections::HashMap::new();
+        for variant in variants.iter() {
+            let (vname, vspan) = match variant {
+                EnumVariant::Field(n, _) | EnumVariant::Function(n, _, _) | EnumVariant::Value(n, _) => (n, n.1),
+            };
+            if let Some(first) = seen.insert(vname.0.clone().into_boxed_str(), vspan) {
+                self.error(
+                    DukaSemanticError::DuplicatedItem(
+                        "variant".into(),
+                        vname.0.clone().into_boxed_str(),
+                    ),
+                    vspan,
+                    [("already declared here".into(), first)],
+                );
+            }
+        }
+
+        let flags_attr = get_attr(&attrs, catt::FLAGS);
+        let module_id = match &self.source_info.name {
+            duka_shared::types::SourceName::File(_, path) => {
+                path.to_string_lossy().replace('\\', "/")
+            }
+            duka_shared::types::SourceName::Virtual(name) => name.to_string(),
+            duka_shared::types::SourceName::Unnamed => String::new(),
+        };
+        let tag_prefix = if module_id.is_empty() {
+            name.0.to_string()
+        } else {
+            format!("{module_id}::{}", name.0)
+        };
+
+        let table = attrname!(csugar::ENUM_TABLE, span);
         let table_path = table.0.0.clone();
-        let mut stmts: Vec<Stmt> = vec![span
-            * define!(local {table.clone()} = { span * NodeKind::Table([].into()) })];
+        let mut stmts: Vec<Stmt> =
+            vec![span * define!(local {table.clone()} = { span * NodeKind::Table([].into()) })];
 
         for (idx, variant) in variants.into_vec().into_iter().enumerate() {
             match variant {
                 EnumVariant::Field(vname, value) => {
-                    let payload = self.enum_payload(&vname, value.map(|v| *v), span);
+                    if object_like {
+                        self.error(
+                            DukaSemanticError::InvalidEnumVariant(
+                                vname.0.into_boxed_str(),
+                                "an enum with fields needs a value for every variant".to_owned(),
+                            ),
+                            vname.1,
+                            [].into(),
+                        );
+                        continue;
+                    }
+                    if repr.is_some() {
+                        if let Some(AttrData(related, _)) = flags_attr
+                            && value.is_some()
+                        {
+                            self.error(
+                                DukaSemanticError::InvalidEnumVariant(
+                                    vname.0.into_boxed_str(),
+                                    format!(
+                                        "attribute @{} can only accept variants without predefined values",
+                                        catt::FLAGS
+                                    ),
+                                ),
+                                vname.1,
+                                [("For this attribute".to_owned().into_boxed_str(), related)],
+                            );
+                            continue;
+                        }
+                        let value = value.map(|v| *v).unwrap_or_else(|| {
+                            let n = if flags_attr.is_some() {
+                                1 << (idx as DukaInt)
+                            } else {
+                                idx as DukaInt
+                            };
+                            span * NodeKind::Literal(ConstValue::Int(n))
+                        });
+                        let cast = self.as_enum(&name, &type_params, value, span);
+                        stmts.push(assign!(
+                            { Path::Base(table_path.clone()) + PathSuffix::Dot(vname) } = { cast },
+                            span
+                        ));
+                        continue;
+                    }
+
+                    let payload = self.enum_payload(&vname, &tag_prefix, value.map(|v| *v), span);
                     let cast = self.as_enum(&name, &type_params, payload, span);
+
                     let local_name: AttrTypedName = attrname!(format!("_ev{idx}"), span);
                     let local_path = local_name.0.0.clone();
                     let call_body = FuncBody(
@@ -1739,14 +1837,15 @@ impl DesugarTransformer {
                             .into(),
                         )),
                     );
-                    let meta = span * NodeKind::Table(
-                        [Field::NameValue(
-                            name!(MetaMethod::Call.name(), span),
-                            span * NodeKind::Function(call_body, [].into()),
-                            None,
-                        )]
-                        .into(),
-                    );
+                    let meta = span
+                        * NodeKind::Table(
+                            [Field::NameValue(
+                                name!(MetaMethod::Call.name(), span),
+                                span * NodeKind::Function(call_body, [].into()),
+                                None,
+                            )]
+                            .into(),
+                        );
                     stmts.push(span * define!(local {local_name.clone()} = {cast}));
                     stmts.push(Node(
                         NodeKind::Call(
@@ -1754,22 +1853,84 @@ impl DesugarTransformer {
                                 boxed!(Path::Base(name!("set_metatable", span))),
                                 span
                             )),
-                            [
-                                access!(boxed!(Path::Base(local_path.clone())), span),
-                                meta,
-                            ]
-                            .into(),
+                            [access!(boxed!(Path::Base(local_path.clone())), span), meta].into(),
                         ),
                         span,
                     ));
                     stmts.push(assign!(
-                        { Path::Base(table_path.clone()) + PathSuffix::Dot(vname) } = {
-                            access!(boxed!(Path::Base(local_path)), span)
-                        },
+                        { Path::Base(table_path.clone()) + PathSuffix::Dot(vname) } =
+                            { access!(boxed!(Path::Base(local_path)), span) },
+                        span
+                    ));
+                }
+                EnumVariant::Value(vname, args) => {
+                    if !object_like {
+                        self.error(
+                            DukaSemanticError::InvalidEnumVariant(
+                                vname.0.into_boxed_str(),
+                                "a value needs an enum declared with fields".to_owned(),
+                            ),
+                            vname.1,
+                            [].into(),
+                        );
+                        continue;
+                    }
+                    let mut args = args.into_vec();
+                    if args.len() == 1
+                        && let NodeKind::Array(items) = &args[0].0
+                    {
+                        args = items.to_vec();
+                    }
+                    let value = if args.len() == 1 && matches!(args[0].0, NodeKind::Table(_)) {
+                        args.into_iter().next().unwrap()
+                    } else {
+                        let fields = params
+                            .iter()
+                            .zip(args.into_iter())
+                            .filter_map(|(p, v)| {
+                                p.name().map(|n| {
+                                    Field::NameValue(name!(n.0.clone(), n.1), v, None)
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        span * NodeKind::Table(fields.into())
+                    };
+                    let cast = self.as_enum(&name, &type_params, value, span);
+                    stmts.push(assign!(
+                        { Path::Base(table_path.clone()) + PathSuffix::Dot(vname) } = { cast },
                         span
                     ));
                 }
                 EnumVariant::Function(vname, params, named) => {
+                    if repr.is_some() {
+                        self.error(
+                            DukaSemanticError::InvalidEnumVariant(
+                                vname.0.into_boxed_str(),
+                                format!("a constant enum cannot have a variant with a payload"),
+                            ),
+                            vname.1,
+                            [(
+                                "For this enum's representation".to_owned().into_boxed_str(),
+                                vname.1,
+                            )],
+                        );
+                        continue;
+                    }
+                    if let Some(AttrData(related, _)) = flags_attr {
+                        self.error(
+                            DukaSemanticError::InvalidEnumVariant(
+                                vname.0.into_boxed_str(),
+                                format!(
+                                    "attribute @{} can only be applied on simple enum with variants like `A, B, C` without values",
+                                    catt::FLAGS
+                                ),
+                            ),
+                            span,
+                            [("For this attribute".to_owned().into_boxed_str(), related)],
+                        );
+                        continue;
+                    }
+
                     let params = params.into_vec();
                     let (fn_params, value) = if named {
                         let fields = params
@@ -1784,7 +1945,7 @@ impl DesugarTransformer {
                             })
                             .collect::<Vec<_>>();
                         let ty = TypeDesc::TypeTable(fields.into());
-                        let arg: Name = name!("value", span);
+                        let arg: Name = name!(csugar::ENUM_VAUE, span);
                         (
                             vec![Param::Named(arg.clone(), Some(ty), None)],
                             Some(access!(boxed!(Path::Base(arg)), span)),
@@ -1802,7 +1963,7 @@ impl DesugarTransformer {
                         };
                         (params, Some(arr))
                     };
-                    let payload = self.enum_payload(&vname, value, span);
+                    let payload = self.enum_payload(&vname, &tag_prefix, value, span);
                     let cast = self.as_enum(&name, &type_params, payload, span);
                     let ret = ReturnAnnotation {
                         tys: [self.enum_ty_desc(&name, &type_params)].into(),
@@ -1829,6 +1990,41 @@ impl DesugarTransformer {
                     ));
                 }
             }
+        }
+
+        if flags_attr.is_some() {
+            let self_name: Name = name!("self", span);
+            let flag_name: Name = name!("flag", span);
+            let self_ref = access!(boxed!(Path::Base(name!(self_name.0.clone(), span))), span);
+            let flag_ref = access!(boxed!(Path::Base(name!(flag_name.0.clone(), span))), span);
+            let both = Node(
+                NodeKind::Binary(boxed!(self_ref), boxed!(flag_ref.clone()), BinOp::BitAnd),
+                span,
+            );
+            let holds = Node(
+                NodeKind::Binary(boxed!(both), boxed!(flag_ref), BinOp::Equal),
+                span,
+            );
+            let body = FuncBody(
+                [
+                    Param::Named(self_name, None, None),
+                    Param::Named(flag_name, None, None),
+                ]
+                .into(),
+                [].into(),
+                None,
+                [].into(),
+                Box::new(Block([return_!([holds].into(), span)].into())),
+            );
+            stmts.push(Node(
+                NodeKind::FunctionDecl(
+                    Path::Base(table_path.clone()) + PathSuffix::Dot(name!("has", span)),
+                    [].into(),
+                    Box::new(body),
+                    false,
+                ),
+                span,
+            ));
         }
 
         let block = Block(
@@ -1888,7 +2084,7 @@ impl DesugarTransformer {
         let data_attr = get_attr(&attrs, catt::DATA);
         let is_data_object = data_attr.is_some();
         let is_data_object_frozen =
-            data_attr.is_some_and(|i| i.iter().any(|v| v.0.0 == "frozen" && v.1.eval_to_bool()));
+            data_attr.is_some_and(|i| i.1.iter().any(|v| v.0.0 == "frozen" && v.1.eval_to_bool()));
         let base_super = base.as_ref().map(|(n, _)| n.clone());
 
         /*
@@ -2034,7 +2230,7 @@ impl DesugarTransformer {
                     *base_span,
                 ));
             }
-            let (params, mut body_stmts): (Vec<Param>, Vec<Stmt>) = if is_data_object {
+            let (params, mut body_stmts): (Vec<Param>, Vec<Stmt>) = if !props.is_empty() {
                 let params = props
                     .iter()
                     .filter_map(|(name, _, _, ty, _)| {
@@ -2068,7 +2264,7 @@ impl DesugarTransformer {
             }
             let body = FuncBody(
                 params.into(),
-                [].into(),
+                type_params.clone(),
                 None,
                 [].into(),
                 Box::new(Block(body_stmts.into())),
@@ -2838,6 +3034,12 @@ impl ExportDesugarer {
                         for name in names.iter() {
                             collected.push((name.to_string(), name.get_span()));
                         }
+                    }
+                    NodeKind::Object(obj) => {
+                        collected.push((obj.name.0.clone(), obj.name.1));
+                    }
+                    NodeKind::Enum(en) => {
+                        collected.push((en.name.0.clone(), en.name.1));
                     }
                     _ => (), // ignored,
                 }
