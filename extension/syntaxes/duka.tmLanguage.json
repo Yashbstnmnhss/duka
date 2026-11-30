@@ -29,7 +29,7 @@
         },
         "storage": {
             "name": "storage.modifier.duka",
-            "match": "\\b(type|const)\\b"
+            "match": "\\b(type|const|readonly)\\b"
         },
         "others": {
             "name": "keyword.other.duka",

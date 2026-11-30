@@ -6,17 +6,17 @@ use ast::{
     AttrTypedName, Attrs, BangCollected, Block, DukaChunk, EnumDef, EnumVariant, Expr, Field,
     FuncBody, FunctionSig, If, IfClause, Linq, LinqClause, Match, MatchClause, Name, Node,
     NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm, PatternDesc,
-    PatternFieldTerm, PatternTerm, QualKind, QualName, ReturnAnnotation, Stmt, TypeDesc, TypeFnParam, get_binop_info,
-    get_logicop_info, get_patop_info, has_attr,
+    PatternFieldTerm, PatternTerm, QualKind, QualName, ReturnAnnotation, Stmt, TypeDesc,
+    TypeFnParam, get_binop_info, get_logicop_info, get_patop_info, has_attr,
 };
 use duka_shared::{
     config::DukaParserConfig,
-    constants::{catt, clex, cpar, ctype},
+    constants::{catt, clex, cpar, csugar, ctype},
     dtype::{CmpOp, KindShape, Quant, Type},
     errors::{DukaLexerError, DukaParserError, DukaSpannedError, Span},
     types::{
         BinOp, DukaParser, Fact, Goal, LogicDatabase, LogicOp, Query, QueryCount, Rule, SourceInfo,
-        Spanned, SysCall, Term, TokenStream, UnOp,
+        SourceName, Spanned, SysCall, Term, TokenStream, UnOp,
     },
     utils::{MultiPeekable, MultiPeekableExtension, OrError, TryDo},
     value::{AttrConstValue, AttrValue, ConstValue},
@@ -977,7 +977,7 @@ impl Parser<Token> {
                 }
                 TokenKind::If => {
                     self.next_token()?;
-                    NodeKind::If(self.if_block(false)?)
+                    self.if_block(false)?
                 }
                 TokenKind::Match => {
                     self.next_token()?;
@@ -994,9 +994,53 @@ impl Parser<Token> {
 
                     let label = self.label()?;
 
-                    let cond = must!(self.expr())?;
+                    let local_cond = self.local_destruct_cond()?;
+                    let cond = match &local_cond {
+                        Some((c, _, _)) => c.clone(),
+                        None => must!(self.expr())?,
+                    };
                     self.must_token(TokenKind::Do)?;
-                    let body = self.block([TokenKind::End])?;
+                    let mut body = self.block([TokenKind::End])?;
+                    let (cond, body) = if let Some((cond, destruct, value)) = local_cond {
+                        let span = value.1;
+                        let temp = csugar::MATCHEE.to_owned();
+                        let mut inner = vec![Node(
+                            NodeKind::Destructing(
+                                destruct,
+                                Box::new(Node(
+                                    NodeKind::Access(Box::new(Path::Base((temp.clone(), span)))),
+                                    span,
+                                )),
+                                false,
+                            ),
+                            span,
+                        )];
+                        inner.extend(body.0.into_vec());
+                        let brk = Node(
+                            NodeKind::Break(None, [].into(), false),
+                            span,
+                        );
+                        let if_ = If(
+                            IfClause(Box::new(Block(inner.into())), Box::new(cond)),
+                            [].into(),
+                            Some(Box::new(Block([brk].into()))),
+                        );
+                        let def = Node(
+                            NodeKind::Define(
+                                [(((temp, span), [].into(), None), span)].into(),
+                                [value].into(),
+                                false,
+                                false,
+                            ),
+                            span,
+                        );
+                        (
+                            span * NodeKind::Literal(ConstValue::Bool(true)),
+                            Block([def, Node(NodeKind::If(if_), span)].into()),
+                        )
+                    } else {
+                        (cond, body)
+                    };
 
                     NodeKind::While(Box::new(cond), Box::new(body), banged, label)
                 }
@@ -1302,7 +1346,10 @@ impl Parser<Token> {
             NodeKind::Enum(Box::new(self.enum_(global, attrs)?))
         } else if self.then(TokenKind::Function)? {
             self.function(global, attrs)?
-        } else if matches!(self.peek_token(0)?.0, TokenKind::LBrace | TokenKind::LBracket) {
+        } else if matches!(self.peek_token(0)?.0, TokenKind::LBrace | TokenKind::LBracket)
+            || (matches!(self.peek_token(0)?.0, TokenKind::Ident(_))
+                && matches!(self.peek_token(1)?.0, TokenKind::Dot))
+        {
             self.destruct_var(global)?
         } else {
             let banged = self.then(TokenKind::Bang)?;
@@ -1316,11 +1363,12 @@ impl Parser<Token> {
         self.must_token(TokenKind::Then)?;
 
         let mut clauses = vec![];
+        let mut has_else_arm = false;
         many! {
             loop:
 
             if self.then(TokenKind::End)? {
-                must_else.then_error(||
+                (must_else && !has_else_arm).then_error(||
                     self.err(
                         DukaParserError::UnexpectedToken {
                             got: TokenKind::End.name().into(),
@@ -1329,6 +1377,13 @@ impl Parser<Token> {
                     )
                 )?;
                 return Ok(Match(Box::new(target), clauses.into(), None))
+            }
+            if matches!(self.peek_token(0)?.0, TokenKind::Else)
+                && matches!(self.peek_token(1)?.0, TokenKind::Arrow)
+            {
+                clauses.push(self.match_clause()?);
+                has_else_arm = true;
+                continue;
             }
             if self.then(TokenKind::Else)? {
                 break
@@ -1348,7 +1403,11 @@ impl Parser<Token> {
     }
 
     fn match_clause(&mut self) -> Result<MatchClause, DukaSpannedError> {
-        let pattern = self.match_pattern(0)?;
+        let pattern = if self.then(TokenKind::Else)? {
+            PatternTerm::Bind((cpar::DISCARD.to_owned(), self.current_span), None)
+        } else {
+            self.match_pattern(0)?
+        };
 
         let guard = opt![
             self then If: {
@@ -1406,6 +1465,38 @@ impl Parser<Token> {
     }
 
     fn match_atom_pattern(&mut self) -> Result<PatternTerm, DukaSpannedError> {
+        if !self.typing_context
+            && matches!(self.peek_token(0)?.0, TokenKind::Ident(_))
+            && matches!(
+                self.peek_token(1)?.0,
+                TokenKind::Dot | TokenKind::LParen | TokenKind::Less
+            )
+        {
+            let (base, start) = must!(self.expect_ident())?;
+            let mut path = Path::Base((base, start));
+            let targs = if self.peek_token(0)?.0 == TokenKind::Less {
+                self.next_token()?;
+                self.ty_par_list()?.into_boxed_slice()
+            } else {
+                [].into()
+            };
+            while self.then(TokenKind::Dot)? {
+                let name = self.must_ident()?;
+                path = path + PathSuffix::Dot(name);
+            }
+            self.must_token(TokenKind::LParen)?;
+            let mut args = vec![];
+            if !self.then(TokenKind::RParen)? {
+                loop {
+                    args.push(self.match_pattern(0)?);
+                    if self.then(TokenKind::RParen)? {
+                        break;
+                    }
+                    self.must_token(TokenKind::Comma)?;
+                }
+            }
+            return Ok(PatternTerm::Variant(path, targs, args.into()));
+        }
         if self.typing_context
             && let TokenKind::Ident(_) = self.peek_token(0)?.0
             && let TokenKind::LParen = self.peek_token(1)?.0
@@ -1600,17 +1691,6 @@ impl Parser<Token> {
         })
     }
 
-    fn enum_variant_list(
-        &mut self,
-        object_like: bool,
-    ) -> Result<Vec<EnumVariant>, DukaSpannedError> {
-        let mut res = vec![self.enum_variant(object_like)?];
-        while self.then(TokenKind::Comma)? {
-            res.push(self.enum_variant(object_like)?);
-        }
-        Ok(res)
-    }
-
     fn enum_payload_types(&mut self) -> Result<Vec<Param>, DukaSpannedError> {
         let mut res = vec![];
         let saved = self.in_type_args;
@@ -1648,9 +1728,7 @@ impl Parser<Token> {
 
     fn enum_variant(&mut self, object_like: bool) -> Result<EnumVariant, DukaSpannedError> {
         let name = self.must_ident()?;
-        if object_like
-            && let Some(args) = self.args()?
-        {
+        if object_like && let Some(args) = self.args()? {
             return Ok(EnumVariant::Value(name, args.into()));
         }
         let (params, named) = match self.peek_token(0)?.0 {
@@ -1827,6 +1905,32 @@ impl Parser<Token> {
                     items.into_boxed_slice()
                 ))
             }
+            else if matches!(self.peek_token(0)?.0, TokenKind::Ident(_))
+                && matches!(
+                    self.peek_token(1)?.0,
+                    TokenKind::Dot | TokenKind::LParen
+                )
+            {
+                let (base, start) = must!(self.expect_ident())?;
+                let mut path = Path::Base((base, start));
+                let args = if self.peek_token(0)?.0 == TokenKind::Less {
+                    self.next_token()?;
+                    self.ty_par_list()?.into_boxed_slice()
+                } else {
+                    [].into()
+                };
+                while self.then(TokenKind::Dot)? {
+                    let name = self.must_ident()?;
+                    path = path + PathSuffix::Dot(name);
+                }
+                self.must_token(TokenKind::LParen)?;
+                let items: Vec<DestructingTerm> = list!(self:
+                    by Comma separate (self.destruct_term())
+                    nonempty
+                );
+                self.must_token(TokenKind::RParen)?;
+                DestructingTerm::Term(Destructuring::Variant(path, args, items.into_boxed_slice()))
+            }
             else if self.then(TokenKind::LBracket)? {
                 let items: Vec<DestructingTerm> = list!(self:
                     by Comma separate (self.destruct_term())
@@ -1850,6 +1954,7 @@ impl Parser<Token> {
                     };
                     return Ok(DestructingTerm::Rest(name, span));
                 }
+                self.then(TokenKind::Local)?;
                 let name = must!(self.simple_name())?;
                 if name.0 == cpar::DISCARD {
                     return Ok(DestructingTerm::Ignored(name.1));
@@ -1864,6 +1969,51 @@ impl Parser<Token> {
         let term = self.destruct_term()?;
         self.must_token(TokenKind::Assign)?;
         let expr = must!(self.expr())?;
+        let else_block =
+            opt![self then Else: { Some(Box::new(self.block([TokenKind::End])?)) } else: None];
+
+        if let (DestructingTerm::Term(destruct), Some(else_block)) = (&term, else_block) {
+            let span = expr.1;
+            let temp = csugar::MATCHEE.to_owned();
+            let cond = self.destruct_cond(destruct, span);
+            let temp_expr = Node(
+                NodeKind::Access(Box::new(Path::Base((temp.clone(), span)))),
+                span,
+            );
+            let if_ = If(
+                IfClause(
+                    Box::new(Block(
+                        [Node(
+                            NodeKind::Destructing(destruct.clone(), Box::new(temp_expr), global),
+                            span,
+                        )]
+                        .into(),
+                    )),
+                    Box::new(cond),
+                ),
+                [].into(),
+                Some(else_block),
+            );
+            return Ok(NodeKind::Do(
+                Box::new(Block(
+                    [
+                        Node(
+                            NodeKind::Define(
+                                [(((temp, span), [].into(), None), span)].into(),
+                                [expr].into(),
+                                false,
+                                false,
+                            ),
+                            span,
+                        ),
+                        Node(NodeKind::If(if_), span),
+                    ]
+                    .into(),
+                )),
+                false,
+                None,
+            ));
+        }
 
         Ok(match term {
             DestructingTerm::Bind((n, s)) => NodeKind::Define(
@@ -1937,12 +2087,118 @@ impl Parser<Token> {
         Ok(self.stmt_end(NodeKind::Return(exps.into(), banged), start_span))
     }
 
+    fn destruct_cond(&self, destruct: &Destructuring, span: Span) -> Expr {
+        match destruct {
+            Destructuring::Variant(path, ..) => {
+                let mut parts: Vec<String> = vec![];
+                fn parts_of(p: &Path, out: &mut Vec<String>) {
+                    match p {
+                        Path::Base((n, _)) => out.push(n.clone()),
+                        Path::Chain(b, PathSuffix::Dot((n, _))) => {
+                            parts_of(b, out);
+                            out.push(n.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                parts_of(path, &mut parts);
+                let module = match &self.source_info.name {
+                    SourceName::File(_, p) => p.to_string_lossy().replace('\\', "/"),
+                    SourceName::Virtual(n) => n.to_string(),
+                    SourceName::Unnamed => String::new(),
+                };
+                let tail = parts.join("::");
+                let tag = if module.is_empty() {
+                    tail
+                } else {
+                    format!("{module}::{tail}")
+                };
+                let base = Path::Base((csugar::MATCHEE.to_owned(), span));
+                let tag_expr = span
+                    * NodeKind::Access(Box::new(
+                        base + PathSuffix::Dot((csugar::ENUM_TAG.to_owned(), span)),
+                    ));
+                span * NodeKind::Binary(
+                    Box::new(tag_expr),
+                    Box::new(span * NodeKind::Literal(ConstValue::String(tag.into_bytes().into()))),
+                    BinOp::Equal,
+                )
+            }
+            _ => {
+                span * NodeKind::Binary(
+                    Box::new(
+                        span * NodeKind::Access(Box::new(Path::Base((
+                            csugar::MATCHEE.to_owned(),
+                            span,
+                        )))),
+                    ),
+                    Box::new(span * NodeKind::Literal(ConstValue::Nil)),
+                    BinOp::NotEqual,
+                )
+            }
+        }
+    }
+
     /// along with stmt(), expr()
-    fn if_block(&mut self, must_else: bool) -> Result<If, DukaSpannedError> {
-        let cond = must!(self.expr())?;
+    fn local_destruct_cond(
+        &mut self,
+    ) -> Result<Option<(Expr, Destructuring, Expr)>, DukaSpannedError> {
+        if !self.then(TokenKind::Local)? {
+            return Ok(None);
+        }
+        let destruct = match self.destruct_term()? {
+            DestructingTerm::Term(d) => d,
+            _ => {
+                return Err(self.err(DukaParserError::UnexpectedToken {
+                    got: "local".into(),
+                    expected: "a pattern of { } or [ ]".into(),
+                }));
+            }
+        };
+        self.must_token(TokenKind::Assign)?;
+        let value = must!(self.expr())?;
+        let span = value.1;
+        let cond = self.destruct_cond(&destruct, span);
+        Ok(Some((cond, destruct, value)))
+    }
+
+    fn if_block(&mut self, must_else: bool) -> Result<NodeKind, DukaSpannedError> {
+        let local_cond = self.local_destruct_cond()?;
+        let cond = match &local_cond {
+            Some((c, _, _)) => c.clone(),
+            None => must!(self.expr())?,
+        };
         self.must_token(TokenKind::Then)?;
 
-        let body = self.block_inner([], [TokenKind::End, TokenKind::Else, TokenKind::Elseif])?;
+        let mut body =
+            self.block_inner([], [TokenKind::End, TokenKind::Else, TokenKind::Elseif])?;
+        let mut prefix = vec![];
+        if let Some((_, destruct, value)) = local_cond {
+            let span = value.1;
+            let temp = csugar::MATCHEE.to_owned();
+            prefix.push(Node(
+                NodeKind::Define(
+                    [(((temp.clone(), span), [].into(), None), span)].into(),
+                    [value].into(),
+                    false,
+                    false,
+                ),
+                span,
+            ));
+            let mut stmts = vec![Node(
+                NodeKind::Destructing(
+                    destruct,
+                    Box::new(Node(
+                        NodeKind::Access(Box::new(Path::Base((temp, span)))),
+                        span,
+                    )),
+                    false,
+                ),
+                span,
+            )];
+            stmts.extend(body.0.into_vec());
+            body = Block(stmts.into());
+        }
 
         let mut else_if_arms = vec![];
         many! {
@@ -1954,7 +2210,8 @@ impl Parser<Token> {
             else_if_arms.push(IfClause(Box::new(body), Box::new(cond)));
         }
 
-        Ok(If(
+        let cond_span = cond.1;
+        let if_ = If(
             IfClause(Box::new(body), Box::new(cond)),
             else_if_arms.into(),
             opt![self then Else: {
@@ -1973,7 +2230,19 @@ impl Parser<Token> {
                 self.must_token(TokenKind::End)?;
                 None
             ],
-        ))
+        );
+        if prefix.is_empty() {
+            return Ok(NodeKind::If(if_));
+        }
+        let span = cond_span;
+        let if_node = Node(NodeKind::If(if_), span);
+        let mut stmts = prefix;
+        if must_else {
+            stmts.push(Node(NodeKind::Break(None, [if_node].into(), false), span));
+        } else {
+            stmts.push(if_node);
+        }
+        Ok(NodeKind::Do(Box::new(Block(stmts.into())), false, None))
     }
 
     fn for_stmt(&mut self, banged: bool) -> Result<NodeKind, DukaSpannedError> {
@@ -3185,11 +3454,20 @@ impl Parser<Token> {
 
     #[inline]
     fn expr_limit(&mut self, limit: u8, use_expr_stmt: bool) -> TryDo<Expr, DukaSpannedError> {
-        let Node(mut expr, start_span) = match self.atom_exp(use_expr_stmt)? {
+        let Node(expr, span) = match self.atom_exp(use_expr_stmt)? {
             Some(e) => e,
             None => return Ok(None),
         };
+        self.expr_limit_from(limit, use_expr_stmt, expr, span)
+    }
 
+    fn expr_limit_from(
+        &mut self,
+        limit: u8,
+        use_expr_stmt: bool,
+        mut expr: NodeKind,
+        start_span: Span,
+    ) -> TryDo<Expr, DukaSpannedError> {
         Ok(Some(many! {
             loop:
             let (tk, _) = self.peek_token(0)?;
@@ -3267,7 +3545,7 @@ impl Parser<Token> {
                 try match tk =>
                 TokenKind::If if use_expr_stmt => {
                     self.next_token()?;
-                    NodeKind::If(self.if_block(true)?)
+                    self.if_block(true)?
                 }
                 TokenKind::Match if use_expr_stmt => {
                     self.next_token()?;
@@ -3701,6 +3979,41 @@ impl Parser<Token> {
     }
 
     fn try_type_atom(&mut self) -> Result<Option<TypeDesc>, DukaSpannedError> {
+        if self.then(TokenKind::Not)?
+            && let Some(operand) = self.try_type_atom_inner()?
+        {
+            let span = self.current_span;
+            let node = Node(
+                NodeKind::Unary(Box::new(Node(NodeKind::TypeLit(operand), span)), UnOp::Not),
+                span,
+            );
+            return Ok(Some(TypeDesc::Expr(Box::new(node))));
+        }
+        let Some(mut atom) = self.try_type_atom_inner()? else {
+            return Ok(None);
+        };
+        while matches!(&self.peek_token(0)?.0, TokenKind::And | TokenKind::Or) {
+            let op = if self.then(TokenKind::And)? {
+                BinOp::And
+            } else {
+                self.next_token()?;
+                BinOp::Or
+            };
+            let Some(rhs) = self.try_type_atom_inner()? else {
+                break;
+            };
+            let span = atom.span().unwrap_or_default() + rhs.span().unwrap_or_default();
+            let left = Node(NodeKind::TypeLit(atom), span);
+            let right = Node(NodeKind::TypeLit(rhs), span);
+            atom = TypeDesc::Expr(Box::new(Node(
+                NodeKind::Binary(Box::new(left), Box::new(right), op),
+                span,
+            )));
+        }
+        Ok(Some(atom))
+    }
+
+    fn try_type_atom_inner(&mut self) -> Result<Option<TypeDesc>, DukaSpannedError> {
         // `where(...)` is a standalone pattern value. It is an atom like `int`;
         // `&` later attaches it to a base type.
         // `not where(...)` negates a standalone pattern, the same unary algebra
@@ -3722,28 +4035,7 @@ impl Parser<Token> {
             let pred = self.where_pat()?;
             self.must_token(TokenKind::RParen)?;
             let span = start + self.current_span;
-            let mut atom = TypeDesc::Pattern(Box::new(pred), span);
-            // A chain of `and`/`or` over standalone patterns composes them the
-            // same way it composes values. Only `where(...)` starts this: other
-            // type atoms keep their usual operators.
-            while matches!(&self.peek_token(0)?.0, TokenKind::And | TokenKind::Or) {
-                let op = if self.then(TokenKind::And)? {
-                    BinOp::And
-                } else {
-                    self.next_token()?;
-                    BinOp::Or
-                };
-                let rhs = must!(self.try_type_atom())?;
-                let rhs_span = rhs.span().unwrap_or_default();
-                let full = span + rhs_span;
-                let left = Node(NodeKind::TypeLit(atom), full);
-                let right = Node(NodeKind::TypeLit(rhs), full);
-                atom = TypeDesc::Expr(Box::new(Node(
-                    NodeKind::Binary(Box::new(left), Box::new(right), op),
-                    full,
-                )));
-            }
-            return self.finish_member(atom);
+            return self.finish_member(TypeDesc::Pattern(Box::new(pred), span));
         }
         if self.then(TokenKind::Type)? {
             let ty_span = self.current_span;
@@ -3819,7 +4111,10 @@ impl Parser<Token> {
                 };
                 return self.finish_member(TypeDesc::Qualified(
                     kind,
-                    QualName { modules: modules.into(), name: name.into_boxed_str() },
+                    QualName {
+                        modules: modules.into(),
+                        name: name.into_boxed_str(),
+                    },
                     args,
                     span,
                 ));
@@ -4007,7 +4302,23 @@ impl Parser<Token> {
                     _ => None,
                 } {
                     self.next_token()?;
-                    return self.finish_member(TypeDesc::Pure(Type::Literal(lit)));
+                    let atom = TypeDesc::Pure(Type::Literal(lit));
+                    if matches!(
+                        self.peek_token(0)?.0,
+                        TokenKind::Plus
+                            | TokenKind::Minus
+                            | TokenKind::Multiply
+                            | TokenKind::Divide
+                            | TokenKind::IDivide
+                            | TokenKind::Mod
+                            | TokenKind::Pow
+                    ) {
+                        let span = atom.span().unwrap_or_default();
+                        let left = NodeKind::TypeLit(atom);
+                        let Node(kind, span) = must!(self.expr_limit_from(0, false, left, span))?;
+                        return self.finish_member(TypeDesc::Expr(Box::new(Node(kind, span))));
+                    }
+                    return self.finish_member(atom);
                 }
             }
         }

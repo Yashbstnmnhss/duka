@@ -371,6 +371,9 @@ fn destructuring_to_type(d: &crate::parser::ast::Destructuring) -> TypeDestructu
         Destructuring::Array(terms) => {
             TypeDestructuring::Array(terms.iter().map(term_to_type).collect())
         }
+        Destructuring::Variant(_, _, terms) => {
+            TypeDestructuring::Array(terms.iter().map(term_to_type).collect())
+        }
     }
 }
 

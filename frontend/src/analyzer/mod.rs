@@ -122,7 +122,7 @@ use crate::{
 };
 
 pub use objects::{
-    DeclaredTypeParam, EnumType, EnumVariantInfo, MethodLink, ObjectMember, ObjectMethod,
+    DeclaredTypeParam, EnumType, EnumVariantInfo, MethodLink, ObjectMember, ObjectMethod, PatternVariant,
     ObjectType, declared_type_params,
 };
 
@@ -388,6 +388,7 @@ pub struct ScopeAnalysis {
     pub object_defs: Vec<crate::parser::ast::ObjectDef>,
     /// The enum declarations this file wrote, as written.
     pub enum_defs: Vec<crate::parser::ast::EnumDef>,
+    pub pattern_variants: Vec<PatternVariant>,
     /// The declarations a rewrite saw, as written.
     ///
     /// `export` is sugar too: the rewrite turns it into a write into the module
@@ -1205,6 +1206,7 @@ pub struct AdaptedData {
     pub objects: Vec<ObjectDef>,
     pub enums: Vec<EnumDef>,
     pub exports: Vec<Node>,
+    pub pattern_variants: Vec<PatternVariant>,
 }
 
 impl AdaptedData {
@@ -1219,6 +1221,7 @@ impl AdaptedData {
             .or_else(|| seed_enums(analysis, &self.enums).err());
         analysis.object_defs = self.objects.clone();
         analysis.enum_defs = self.enums;
+        analysis.pattern_variants = self.pattern_variants;
         // The classes that were just pushed carry the name they extend and not the
         // link to it: `seed_objects` only knows what the rewrite recorded. Without
         // this the table the type checker reads has `base: None` on every class,
@@ -1280,6 +1283,7 @@ impl DukaAdapter for Adapter {
             &mut ParamDefaultDesugar::new(chunk.source_info.clone()),
             chunk,
         ));
+        let pattern_variants = collect_pattern_variants(chunk);
         let mut desugar = DesugarTransformer::new(chunk.source_info.clone());
         let b = transform(&mut desugar, chunk);
         let mut ex = ExportDesugarer::new();
@@ -1295,6 +1299,7 @@ impl DukaAdapter for Adapter {
                 objects: desugar.objects().to_vec(),
                 enums: desugar.enums().to_vec(),
                 exports: ex.exported().to_vec(),
+                pattern_variants,
             },
             a.into_iter(),
         )
@@ -1394,6 +1399,88 @@ fn expr_label(e: &crate::parser::ast::Expr) -> String {
         NodeKind::Access(p) => p.to_string(),
         _ => "...".to_owned(),
     }
+}
+
+fn pattern_variant_of(path: &crate::parser::ast::Path) -> Option<PatternVariant> {
+    use crate::parser::ast::{Path, PathSuffix};
+    fn base(path: &Path) -> Option<&str> {
+        match path {
+            Path::Base((n, _)) => Some(n.as_str()),
+            Path::Chain(b, _) => base(b),
+            _ => None,
+        }
+    }
+    let (Some(en), Path::Chain(_, PathSuffix::Dot((variant, span)))) = (base(path), path) else {
+        return None;
+    };
+    Some(PatternVariant {
+        span: *span,
+        enum_name: en.to_owned().into_boxed_str(),
+        variant: variant.clone().into_boxed_str(),
+    })
+}
+
+pub fn collect_pattern_variants(chunk: &crate::parser::ast::DukaChunk) -> Vec<PatternVariant> {
+    use crate::parser::ast::{Destructuring, MatchClause, NodeKind, PatternTerm};
+    struct Walk(Vec<PatternVariant>);
+    impl Visitor for Walk {
+        fn visit_node(&mut self, node: &crate::parser::ast::Node) {
+            match &node.0 {
+                NodeKind::Match(m) => {
+                    for clause in m.1.iter() {
+                        collect_term(&clause.0.0, &mut self.0);
+                    }
+                }
+                NodeKind::Destructing(d, ..) => collect_destruct(d, &mut self.0),
+                _ => {}
+            }
+        }
+    }
+    fn collect_term(term: &PatternTerm, out: &mut Vec<PatternVariant>) {
+        match term {
+            PatternTerm::Variant(path, ..) => {
+                if let Some(v) = pattern_variant_of(path) {
+                    out.push(v);
+                }
+            }
+            PatternTerm::Compound(l, r, _) => {
+                collect_term(l, out);
+                collect_term(r, out);
+            }
+            PatternTerm::Not(inner) => collect_term(inner, out),
+            PatternTerm::Table(fields) => {
+                for f in fields.iter() {
+                    match f {
+                        crate::parser::ast::PatternFieldTerm::Named(_, t)
+                        | crate::parser::ast::PatternFieldTerm::Expr(_, t) => collect_term(t, out),
+                        crate::parser::ast::PatternFieldTerm::Array(a) => {
+                            if let crate::parser::ast::PatternArrayTerm::Term(t) = a {
+                                collect_term(t, out);
+                            }
+                        }
+                    }
+                }
+            }
+            PatternTerm::Array(items) => {
+                for i in items.iter() {
+                    if let crate::parser::ast::PatternArrayTerm::Term(t) = i {
+                        collect_term(t, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn collect_destruct(d: &Destructuring, out: &mut Vec<PatternVariant>) {
+        if let Destructuring::Variant(path, ..) = d
+            && let Some(v) = pattern_variant_of(path)
+        {
+            out.push(v);
+        }
+    }
+    let mut w = Walk(vec![]);
+    chunk.visit(&mut w);
+    w.0
 }
 
 pub fn seed_enums(

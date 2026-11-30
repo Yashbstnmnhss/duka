@@ -656,6 +656,9 @@ impl Backend {
                     break;
                 };
                 arg_index += 1;
+                if name.starts_with('_') {
+                    continue;
+                }
                 let position = index.position(text, s.start.line, s.start.column);
                 if !in_range(index.range(text, *s)) {
                     continue;
@@ -4541,6 +4544,14 @@ fn param_label(p: &duka_lib::duka_frontend::parser::ast::Param) -> String {
     }
 }
 
+fn variant_detail_named(en: &EnumType, variant: &str) -> String {
+    let base = &*en.name;
+    match en.variants.iter().find(|v| v.name.as_ref() == variant) {
+        Some(v) => variant_detail(en, v),
+        None => format!("{base}.{variant}"),
+    }
+}
+
 fn variant_detail(en: &EnumType, variant: &EnumVariantInfo) -> String {
     let base = &*en.name;
     match &variant.params {
@@ -4646,6 +4657,17 @@ fn symbol_hover(
     generic_note: Option<&str>,
     call_bindings: Option<&[duka_lib::duka_frontend::analyzer::GenericBinding]>,
 ) -> Option<Hover> {
+    if let Some(pv) = analysis
+        .scope
+        .pattern_variants
+        .iter()
+        .find(|pv| pv.span == token.1)
+        && let Some(en) = enum_named(analysis, &pv.enum_name)
+    {
+        let detail = variant_detail_named(en, &pv.variant);
+        return Some(convert::to_member_hover(text, token, &pv.enum_name, &detail));
+    }
+
     // A variant written in its own declaration reaches here as the function
     // the rewrite produced, whose display type says nothing about the enum.
     if let Some((en, variant)) = analysis.scope.enums.iter().find_map(|en| {
@@ -7565,6 +7587,157 @@ local x: Result = Result.None
         )
     }
     #[test]
+    fn a_match_arm_narrows_its_scrutinee() {
+        let analysis = analyze(
+            r#"
+enum E
+    Ok(int),
+    Err(string)
+end
+local e: E = E.Ok(1)
+match e then
+    E.Ok(local x) -> do
+        local v: enum E.Ok = e
+    end;
+    else -> do end;
+end
+"#,
+        );
+        assert!(
+            analysis.errors.is_empty(),
+            "the Ok arm should narrow e: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn a_variant_in_a_local_pattern_hover_resolves() {
+        let text = r#"
+enum SSS<T>
+    Ok(T),
+    Err(string)
+end
+local r = SSS.Ok("x")
+local SSS.Ok(who) = r
+return who
+"#;
+        let analysis = analyze(text);
+        let token = token_of(text, &analysis, "Ok(who)");
+        let symbol = symbol_of(text, &analysis, "who");
+        let hover = symbol_hover(&analysis, text, token, symbol, "Ok", None, None).unwrap();
+        let markup = match hover.contents {
+            HoverContents::Markup(m) => m.value,
+            _ => String::new(),
+        };
+        assert!(
+            !markup.contains("unresolved"),
+            "a pattern variant must resolve: {markup}"
+        );
+        assert!(markup.contains("Ok"), "{markup}");
+    }
+
+    #[test]
+    fn an_upcast_keeps_the_generic_arguments() {
+        let analysis = analyze(
+            r#"
+enum SSS<T>
+    Ok(T),
+    Err(string)
+end
+local r = SSS.Ok("1232")
+local bv: SSS = r
+local SSS.Ok(who) = bv
+return #who
+"#,
+        );
+        assert!(
+            analysis.errors.is_empty(),
+            "upcast must keep SSS<string>: {:?}",
+            analysis.errors
+        );
+        let ty = analysis
+            .scope
+            .symbols
+            .lookup_unambiguous("bv")
+            .and_then(|s| s.ty.as_deref().map(|t| t.to_string()))
+            .unwrap_or_default();
+        assert_eq!(ty, "enum SSS<string>", "upcast should keep the argument, got {ty}");
+    }
+
+    #[test]
+    fn type_expressions_support_unparenthesized_pattern_and_arithmetic_ops() {
+        let src = r#"
+type A = where(1..=10)
+type B = where(5..=20)
+type C = A and B
+type D = A or B
+type E = not A
+type F = 1 + 3 * 2
+"#;
+        let analysis = analyze(src);
+        assert!(analysis.errors.is_empty(), "{:?}", analysis.errors);
+        let ty = |n: &str| {
+            analysis
+                .scope
+                .symbols
+                .lookup_unambiguous(n)
+                .and_then(|s| s.ty.as_deref().map(|t| t.to_string()))
+                .unwrap_or_default()
+        };
+        assert_eq!(ty("C"), "any ∈[5, 10]");
+        assert_eq!(ty("D"), "any ∈[1, 20]");
+        assert_eq!(ty("E"), "any ∉[1, 10]");
+        assert_eq!(ty("F"), "7");
+    }
+
+    #[test]
+    fn a_generic_pattern_checks_its_type_arguments() {
+        let analysis = analyze(
+            r#"
+enum Box<T>
+    Wrap(T),
+    Empty
+end
+local b: Box<string> = Box.Wrap("x")
+match b then
+    Box<int>.Wrap(local x) -> do end;
+    else -> do end;
+end
+"#,
+        );
+        assert!(
+            !analysis.errors.is_empty(),
+            "Box<int> must not accept a Box<string> value: {:?}",
+            analysis.errors
+        );
+    }
+
+    #[test]
+    fn a_variant_value_keeps_its_variant_in_its_type() {
+        let analysis = analyze(
+            "enum E\n Ok(int),\n Err(string)\nend\nlocal e = E.Ok(1)\nreturn 1\n",
+        );
+        let ty = analysis
+            .scope
+            .symbols
+            .lookup_unambiguous("e")
+            .and_then(|s| s.ty.as_deref().map(|t| t.to_string()))
+            .unwrap_or_default();
+        assert_eq!(ty, "E.Ok", "a variant constructor answers its own variant");
+    }
+
+    #[test]
+    fn a_variant_mismatch_is_caught_at_analysis_time() {
+        let analysis = analyze(
+            "enum E\n Ok(int),\n Err(string)\nend\nlocal E.Ok(x) = E.Err(\"bad\")\nreturn 1\n",
+        );
+        assert!(
+            !analysis.errors.is_empty(),
+            "a statically known variant mismatch must be an analysis error"
+        );
+    }
+
+    #[test]
     fn a_const_enum_variant_has_the_repr_type() {
         let analysis = analyze(
             r#"
@@ -7726,7 +7899,10 @@ return 1
                 _ => String::new(),
             })
             .collect();
-        assert_eq!(labels, vec!["_v0: "]);
+        assert!(
+            labels.is_empty(),
+            "generated names beginning with _ are not shown: {labels:?}"
+        );
     }
 
     #[test]

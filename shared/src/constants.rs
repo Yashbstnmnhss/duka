@@ -53,6 +53,7 @@ pub mod catt {
     const_str!(EFFECTS = "effects");
     const_str!(CLOSE = "close");
     const_str!(CONST = "const");
+    const_str!(READONLY = "readonly");
     const_str!(MUST_USE = "must_use");
     const_str!(INLINE = "inline");
     const_str!(DATA = "data");
@@ -69,6 +70,8 @@ pub mod cpar {
     const_str!(VAR = "<var>");
     const_str!(CALL = "<call>");
     const_str!(INT = "<integer>");
+
+    const_str!(TYPE_PATH_DEL = "::");
     // Used in destructuring & patterns, a special identifier
     const_str!(DISCARD = "_");
     // This label won't be captured by `break` statement
@@ -76,12 +79,13 @@ pub mod cpar {
 
     // Preserved identifiers
     const_str!(
-        [PRESERVED; 5]
+        [PRESERVED; 6]
         REQUIRE = "require",
         TYPEOF = "typeof",
         AS = "as",
         ASCONST = "as_const",
-        BANG = "bang"
+        BANG = "bang",
+        ASSERT = "assert"
         // SELF = "self",
         // SUPER = "super"
     );
@@ -199,18 +203,28 @@ pub mod csugar {
     const_str!(sugar OBJECT_TABLE = "オジェト");
     const_str!(sugar ENUM_TABLE = "イナム");
     const_str!(sugar MATCHEE = "お早う对");
+    const_str!(sugar MATCHEE_CHECK = "お早う型");
     const_str!(sugar MATCH_PIPELINE = "返之反");
     const_str!(sugar EXPORT_TABLE = "导导导");
+    const_str!(sugar GENERATED_DO = "生成的ど");
 
     const_str!(
-        [HIDDENS; 7]
+        [HIDDENS; 9]
         DESTRUCT_TABLE,
         LINQ_INDEX,
         LINQ_TABLE,
         OBJECT_TABLE,
         MATCHEE,
+        MATCHEE_CHECK,
         MATCH_PIPELINE,
-        EXPORT_TABLE
+        EXPORT_TABLE,
+        GENERATED_DO
+    );
+
+    // Identifiers of variables to be ignored in IR generation
+    const_str!(
+        [IGNOREDS; 1]
+        super::csugar::MATCHEE_CHECK
     );
 }
 
@@ -228,6 +242,8 @@ pub mod ccallish {
         GO = "go",
         YIELD = "yield"
     );
+
+    // Callee to be ignored in IR generation
     const_str!(
         [FAKES; 3]
         super::cpar::AS,

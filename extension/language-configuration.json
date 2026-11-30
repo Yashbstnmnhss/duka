@@ -37,8 +37,8 @@
         }
     },
     "indentationRules": {
-        "increaseIndentPattern": "^\\s*(?:(type function)|function|object|do|then|else|elseif)\\b(?!.*\\b(end|=)\\b\\s*$)",
-        "decreaseIndentPattern": "^\\s*(?:end|elseif|else)\\b.*$"
+        "increaseIndentPattern": "^\\s*(?:(?:type\\s+)?function\\b(?!.*\\bend\\b)(?!\\s*\\w+\\s*=)(?!.*\\)\\s*=)|(?:object|enum)\\b(?!.*\\bend\\b)|(?:(?:while|for)\\b.*?\\bdo\\b|do\\b)(?!.*\\bend\\b)|(?:if|match|elseif)\\b.*?\\bthen\\b(?!.*\\bend\\b)|else\\b(?!\\s*(?:->))(?!.*\\bend\\b))",
+        "decreaseIndentPattern": "^\\s*(?:end\\b|elseif\\b|else\\b(?!\\s*(?:->)))"
     },
     "colorizedBracketPairs": [
         ["(", ")"],

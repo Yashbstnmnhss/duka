@@ -63,6 +63,7 @@ pub enum Ty<L> {
         name: Box<str>,
         args: Box<[Ty<L>]>,
         module: Option<Box<str>>,
+        variant: Option<Box<str>>,
     },
     // A pure function with pure types, see TypeDesc::Function for not pure types
     Function(Option<FunctionType>),
@@ -123,11 +124,343 @@ pub enum Ty<L> {
     #[tag(bottom)]
     Never,
     Union(Box<[Ty<L>]>),
+    /// A structural type plus normalized modifiers.
+    ///
+    /// Brand, pattern and readonly are represented here instead of as nested
+    /// `Ty` variants. Legacy `Brand`/`Pattern` variants remain for migration.
+    Modified(Box<ModifiedType<L>>),
     /// What this instantiation adds past the final world: the evaluator's own
     /// intermediates (closures, placeholders). The value context cannot inhabit
     /// it, so a `Type` can never hold one.
     Ext(L),
     /* Laiceps */
+}
+
+/// The structural identity of a type.
+///
+/// Modifiers such as readonly, brands and patterns do not belong in this
+/// enum: they constrain or qualify a `TypeKind`, and can be composed in
+/// `TypeModifiers`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Info)]
+#[shy]
+pub enum TypeKind<L> {
+    Nil,
+    Bool,
+    Int,
+    Float,
+    String,
+    Array(Option<Box<Ty<L>>>),
+    Table(Option<Box<Ty<L>>>, Option<Box<Ty<L>>>, Option<Box<Ty<L>>>),
+    Object {
+        id: ObjectId,
+        name: Box<str>,
+        base: Option<ObjectId>,
+        args: Box<[Ty<L>]>,
+        module: Option<Box<str>>,
+        mt: Option<Box<Ty<L>>>,
+    },
+    Enum {
+        id: EnumId,
+        name: Box<str>,
+        args: Box<[Ty<L>]>,
+        module: Option<Box<str>>,
+        variant: Option<Box<str>>,
+    },
+    Function(Option<FunctionType>),
+    Coroutine,
+    UserData {
+        name: Box<str>,
+        mt: Option<Box<Ty<L>>>,
+    },
+    Param(Box<str>),
+    Var(usize),
+    Literal(ConstValue),
+    Tuple(Vec<Ty<L>>, Option<Box<Ty<L>>>),
+    Record(Vec<(ConstValue, Box<Ty<L>>)>, Option<Box<Ty<L>>>),
+    Recursive(Box<Ty<L>>),
+    Union(Box<[Ty<L>]>),
+    Any,
+    Unknown,
+    Never,
+    Ext(L),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Info)]
+pub enum ReadonlyKind {
+    Shallow,
+    Deep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Info)]
+pub enum TypeMark {
+    Brand(Label),
+    Pattern(Pred),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Info)]
+pub enum Nilability {
+    Unknown,
+    Nilable,
+    Nonnilable,
+}
+
+/// Modifiers attached to a structural type.
+///
+/// They are intentionally normalized as a set rather than as nested enum
+/// variants. This prevents arbitrary chains such as
+/// readonly(brand(pattern(int))) while preserving combinations.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct TypeModifiers {
+    pub readonly: Option<ReadonlyKind>,
+    pub nilability: Option<Nilability>,
+    pub marks: Vec<TypeMark>,
+}
+
+impl TypeModifiers {
+    pub fn push_mark(&mut self, mark: TypeMark) {
+        match &mark {
+            TypeMark::Brand(Label::Unit(_)) => {
+                self.marks
+                    .retain(|existing| !matches!(existing, TypeMark::Brand(Label::Unit(_))));
+            }
+            _ => {}
+        }
+        if !self.marks.contains(&mark) {
+            self.marks.push(mark);
+        }
+    }
+}
+
+/// Canonical representation for a structural type with modifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ModifiedType<L> {
+    pub kind: TypeKind<L>,
+    pub modifiers: TypeModifiers,
+}
+
+impl<L: Clone> TypeKind<L> {
+    pub fn to_type(&self) -> Ty<L> {
+        match self {
+            TypeKind::Nil => Ty::Nil,
+            TypeKind::Bool => Ty::Bool,
+            TypeKind::Int => Ty::Int,
+            TypeKind::Float => Ty::Float,
+            TypeKind::String => Ty::String,
+            TypeKind::Array(inner) => Ty::Array(inner.clone()),
+            TypeKind::Table(k, v, mt) => Ty::Table(k.clone(), v.clone(), mt.clone()),
+            TypeKind::Object {
+                id,
+                name,
+                base,
+                args,
+                module,
+                mt,
+            } => Ty::Object {
+                id: *id,
+                name: name.clone(),
+                base: *base,
+                args: args.clone(),
+                module: module.clone(),
+                mt: mt.clone(),
+            },
+            TypeKind::Enum {
+                id,
+                name,
+                args,
+                module,
+                variant,
+            } => Ty::Enum {
+                id: *id,
+                name: name.clone(),
+                args: args.clone(),
+                module: module.clone(),
+                variant: variant.clone(),
+            },
+            TypeKind::Function(ft) => Ty::Function(ft.clone()),
+            TypeKind::Coroutine => Ty::Coroutine,
+            TypeKind::UserData { name, mt } => Ty::UserData {
+                name: name.clone(),
+                mt: mt.clone(),
+            },
+            TypeKind::Param(name) => Ty::Param(name.clone()),
+            TypeKind::Var(index) => Ty::Var(*index),
+            TypeKind::Literal(value) => Ty::Literal(value.clone()),
+            TypeKind::Tuple(items, rest) => Ty::TypeTuple(items.clone(), rest.clone()),
+            TypeKind::Record(fields, mt) => Ty::TypeTable(fields.clone(), mt.clone()),
+            TypeKind::Recursive(inner) => Ty::Rec(inner.clone()),
+            TypeKind::Union(items) => Ty::Union(items.clone()),
+            TypeKind::Any => Ty::Any,
+            TypeKind::Unknown => Ty::Unknown,
+            TypeKind::Never => Ty::Never,
+            TypeKind::Ext(ext) => Ty::Ext(ext.clone()),
+        }
+    }
+}
+
+impl ModifiedType<NoExt> {
+    pub fn to_type(&self) -> Type {
+        let mut ty = self.kind.to_type();
+        for mark in &self.modifiers.marks {
+            ty = match mark {
+                TypeMark::Brand(label) => Ty::Brand(Box::new(Brand {
+                    base: ty,
+                    label: label.clone(),
+                })),
+                TypeMark::Pattern(pred) => Ty::Pattern(Box::new(Pattern {
+                    base: ty,
+                    pred: pred.clone(),
+                })),
+            };
+        }
+        ty
+    }
+
+    pub fn from_type(ty: &Type) -> Self {
+        match ty {
+            Type::Brand(brand) => {
+                let mut modified = Self::from_type(&brand.base);
+                modified
+                    .modifiers
+                    .push_mark(TypeMark::Brand(brand.label.clone()));
+                modified
+            }
+            Type::Pattern(pattern) => {
+                let mut modified = Self::from_type(&pattern.base);
+                modified
+                    .modifiers
+                    .push_mark(TypeMark::Pattern(pattern.pred.clone()));
+                modified
+            }
+            Type::Rec(inner) => Self {
+                kind: TypeKind::Recursive(inner.clone()),
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Nil => Self {
+                kind: TypeKind::Nil,
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Bool => Self {
+                kind: TypeKind::Bool,
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Int => Self {
+                kind: TypeKind::Int,
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Float => Self {
+                kind: TypeKind::Float,
+                modifiers: TypeModifiers::default(),
+            },
+            Type::String => Self {
+                kind: TypeKind::String,
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Array(inner) => Self {
+                kind: TypeKind::Array(inner.clone()),
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Table(k, v, mt) => Self {
+                kind: TypeKind::Table(k.clone(), v.clone(), mt.clone()),
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Object {
+                id,
+                name,
+                base,
+                args,
+                module,
+                mt,
+            } => Self {
+                kind: TypeKind::Object {
+                    id: *id,
+                    name: name.clone(),
+                    base: *base,
+                    args: args.clone(),
+                    module: module.clone(),
+                    mt: mt.clone(),
+                },
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Enum {
+                id,
+                name,
+                args,
+                module,
+                variant,
+            } => Self {
+                kind: TypeKind::Enum {
+                    id: *id,
+                    name: name.clone(),
+                    args: args.clone(),
+                    module: module.clone(),
+                    variant: variant.clone(),
+                },
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Function(ft) => Self {
+                kind: TypeKind::Function(ft.clone()),
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Coroutine => Self {
+                kind: TypeKind::Coroutine,
+                modifiers: TypeModifiers::default(),
+            },
+            Type::UserData { name, mt } => Self {
+                kind: TypeKind::UserData {
+                    name: name.clone(),
+                    mt: mt.clone(),
+                },
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Param(name) => Self {
+                kind: TypeKind::Param(name.clone()),
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Var(index) => Self {
+                kind: TypeKind::Var(*index),
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Literal(value) => Self {
+                kind: TypeKind::Literal(value.clone()),
+                modifiers: TypeModifiers::default(),
+            },
+            Type::TypeTuple(items, rest) => Self {
+                kind: TypeKind::Tuple(items.clone(), rest.clone()),
+                modifiers: TypeModifiers::default(),
+            },
+            Type::TypeTable(fields, mt) => Self {
+                kind: TypeKind::Record(fields.clone(), mt.clone()),
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Any => Self {
+                kind: TypeKind::Any,
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Unknown => Self {
+                kind: TypeKind::Unknown,
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Never => Self {
+                kind: TypeKind::Never,
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Union(items) => Self {
+                kind: TypeKind::Union(items.clone()),
+                modifiers: TypeModifiers::default(),
+            },
+            Type::Modified(modified) => modified.as_ref().clone(),
+            Type::Ext(_) => unreachable!("NoExt cannot contain Ext"),
+        }
+    }
+
+    pub fn canonical(ty: &Type) -> Type {
+        let modified = Self::from_type(ty);
+        match ty {
+            Type::Brand(_) | Type::Pattern(_) | Type::Rec(_) => Type::Modified(Box::new(modified)),
+            Type::Modified(_) => ty.clone(),
+            _ => ty.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -268,6 +601,12 @@ pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
         return replaced;
     }
     match t {
+        Type::Modified(modified) => {
+            let mapped = map_type(&modified.kind.to_type(), f);
+            let mut decomp = ModifiedType::from_type(&mapped);
+            decomp.modifiers = modified.modifiers.clone();
+            Type::Modified(Box::new(decomp))
+        }
         Type::Union(ts) => Type::Union(ts.iter().map(|x| map_type(x, f)).collect()),
         Type::TypeTuple(items, rest) => Type::TypeTuple(
             items.iter().map(|x| map_type(x, f)).collect(),
@@ -340,11 +679,13 @@ pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
             name,
             args,
             module,
+            variant,
         } => Type::Enum {
             id: *id,
             name: name.clone(),
             args: args.iter().map(|x| map_type(x, f)).collect(),
             module: module.clone(),
+            variant: variant.clone(),
         },
         other => other.clone(),
     }
@@ -2046,6 +2387,96 @@ impl Display for NoExt {
     }
 }
 
+fn render_type_kind<L: Display + PartialEq>(kind: &TypeKind<L>) -> String {
+    match kind {
+        TypeKind::Nil => ctype::NIL.to_owned(),
+        TypeKind::Bool => ctype::BOO.to_owned(),
+        TypeKind::Int => ctype::INT.to_owned(),
+        TypeKind::Float => ctype::FLO.to_owned(),
+        TypeKind::String => ctype::STR.to_owned(),
+        TypeKind::Array(inner) => match inner {
+            Some(inner) => format!("{}<{}>", ctype::ARR, inner),
+            None => ctype::ARR.to_owned(),
+        },
+        TypeKind::Table(k, v, _) => format!(
+            "{}<{}, {}>",
+            ctype::TAB,
+            k.as_deref().unwrap_or(&Ty::Any),
+            v.as_deref().unwrap_or(&Ty::Any)
+        ),
+        TypeKind::Object { name, args, .. } => {
+            if args.is_empty() {
+                name.to_string()
+            } else {
+                format!(
+                    "object {}<{}>",
+                    name,
+                    args.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
+        TypeKind::Enum {
+            name,
+            args,
+            variant,
+            ..
+        } => {
+            let base = if args.is_empty() {
+                name.to_string()
+            } else {
+                format!(
+                    "enum {}<{}>",
+                    name,
+                    args.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            match variant {
+                Some(v) => format!("{base}.{v}"),
+                None => base,
+            }
+        }
+        TypeKind::Function(ft) => ft
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| ctype::FUN.to_owned()),
+        TypeKind::Coroutine => ctype::COR.to_owned(),
+        TypeKind::UserData { name, .. } => {
+            if name.is_empty() {
+                ctype::USERDATA.to_owned()
+            } else {
+                format!("{} {name}", ctype::USERDATA)
+            }
+        }
+        TypeKind::Param(name) => rec_name(name).to_string(),
+        TypeKind::Var(index) => format!("?{index}"),
+        TypeKind::Literal(value) => value.to_string(),
+        TypeKind::Tuple(items, rest) => {
+            let mut parts = items.iter().map(ToString::to_string).collect::<Vec<_>>();
+            if let Some(rest) = rest {
+                parts.push(format!("...{rest}"));
+            }
+            format!("[{}]", parts.join(", "))
+        }
+        TypeKind::Record(fields, _) => render_table(fields, 0),
+        TypeKind::Recursive(inner) => format!("(recursive) {inner}"),
+        TypeKind::Union(items) => items
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" | "),
+        TypeKind::Any => ctype::ANY.to_owned(),
+        TypeKind::Unknown => ctype::UNK.to_owned(),
+        TypeKind::Never => ctype::NEV.to_owned(),
+        TypeKind::Ext(ext) => ext.to_string(),
+    }
+}
+
 impl<L: Display + PartialEq> Display for Ty<L> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -2112,8 +2543,13 @@ impl<L: Display + PartialEq> Display for Ty<L> {
                     },
                     mt,
                 ),
-                Ty::Enum { name, args, .. } => {
-                    if args.is_empty() {
+                Ty::Enum {
+                    name,
+                    args,
+                    variant,
+                    ..
+                } => {
+                    let base = if args.is_empty() {
                         name.to_string()
                     } else {
                         format!(
@@ -2124,6 +2560,10 @@ impl<L: Display + PartialEq> Display for Ty<L> {
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         )
+                    };
+                    match variant {
+                        Some(v) => format!("{base}.{v}"),
+                        None => base,
                     }
                 }
                 Ty::Param(name) => rec_name(name).to_string(),
@@ -2172,6 +2612,22 @@ impl<L: Display + PartialEq> Display for Ty<L> {
                 Ty::Never => ctype::NEV.to_owned(),
                 Ty::Brand(b) => format!("{} {}", b.base, b.label),
                 Ty::Pattern(p) => format!("{} {}", p.base, p.pred),
+                Ty::Modified(modified) => {
+                    let mut rendered = render_type_kind(&modified.kind);
+                    for mark in &modified.modifiers.marks {
+                        rendered = match mark {
+                            TypeMark::Brand(label) => format!("{rendered} {label}"),
+                            TypeMark::Pattern(pred) => format!("{rendered} & {pred}"),
+                        };
+                    }
+                    if let Some(readonly) = modified.modifiers.readonly {
+                        rendered = match readonly {
+                            ReadonlyKind::Shallow => format!("readonly(shallow) {rendered}"),
+                            ReadonlyKind::Deep => format!("readonly {rendered}"),
+                        };
+                    }
+                    rendered
+                }
                 Ty::Ext(ext) => format!("{ext}"),
             }
         )
@@ -2202,6 +2658,26 @@ fn quant_holds(q: Quant, inner: &Pred, actual: &Type) -> bool {
 }
 
 impl Type {
+    pub fn readonly(self, kind: ReadonlyKind) -> Self {
+        let mut modified = ModifiedType::from_type(&self);
+        modified.modifiers.readonly = Some(kind);
+        Type::Modified(Box::new(modified))
+    }
+
+    pub fn modifiers(&self) -> Option<&TypeModifiers> {
+        match self {
+            Type::Modified(modified) => Some(&modified.modifiers),
+            _ => None,
+        }
+    }
+
+    pub fn is_readonly(&self) -> Option<ReadonlyKind> {
+        match self {
+            Type::Modified(modified) => modified.modifiers.readonly,
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn base(&self) -> &Type {
         let mut ty = self;
@@ -2209,6 +2685,7 @@ impl Type {
             match ty {
                 Type::Brand(b) => ty = &b.base,
                 Type::Pattern(p) => ty = &p.base,
+                Type::Modified(_) => return ty,
                 _ => return ty,
             }
         }
@@ -2485,17 +2962,25 @@ impl Type {
                 _ => false,
             },
             Type::Enum {
-                id, args, module, ..
+                id,
+                args,
+                module,
+                variant,
+                ..
             } => match actual {
                 Type::Any => true,
                 Type::Enum {
                     id: aid,
                     args: aargs,
                     module: amodule,
+                    variant: avariant,
                     ..
                 } => {
                     module == amodule
                         && id == aid
+                        && variant
+                            .as_ref()
+                            .is_none_or(|v| avariant.as_ref() == Some(v))
                         && args
                             .iter()
                             .zip(aargs.iter())
@@ -2929,7 +3414,8 @@ impl Constraint {
 #[cfg(test)]
 mod tests {
     use super::{
-        Brand, CmpOp, FunctionType, Label, NumPred, NumSet, Pattern, Pred, TextPred, Type, Units,
+        Brand, CmpOp, FunctionType, Label, ModifiedType, NumPred, NumSet, Pattern, Pred,
+        ReadonlyKind, TextPred, Type, TypeMark, Units,
     };
     use crate::value::{ConstValue, DukaInt};
 
@@ -2953,6 +3439,45 @@ mod tests {
         assert_eq!(Type::from_keyword("number"), Some(Type::Float));
         assert_eq!(Type::from_keyword("fn"), Some(Type::Function(None)));
         assert_eq!(Type::from_keyword("frog"), None);
+    }
+
+    #[test]
+    fn readonly_modifier_is_canonical() {
+        let readonly = Type::Int.readonly(ReadonlyKind::Deep);
+        let modified = readonly.modifiers().expect("readonly modifier");
+        assert_eq!(modified.readonly, Some(ReadonlyKind::Deep));
+    }
+
+    #[test]
+    fn modifiers_support_multiple_marks_and_one_unit() {
+        let mut modified = ModifiedType::from_type(&Type::Int);
+        modified.modifiers.push_mark(TypeMark::Brand(Label::Nominal("user".into())));
+        modified.modifiers.push_mark(TypeMark::Brand(Label::Nominal("key".into())));
+        modified.modifiers.push_mark(TypeMark::Brand(Label::Unit(
+            Units::parse("m").expect("unit"),
+        )));
+        modified.modifiers.push_mark(TypeMark::Brand(Label::Unit(
+            Units::parse("s").expect("unit"),
+        )));
+
+        assert_eq!(
+            modified
+                .modifiers
+                .marks
+                .iter()
+                .filter(|mark| matches!(mark, TypeMark::Brand(Label::Unit(_))))
+                .count(),
+            1
+        );
+        assert_eq!(
+            modified
+                .modifiers
+                .marks
+                .iter()
+                .filter(|mark| matches!(mark, TypeMark::Brand(Label::Nominal(_))))
+                .count(),
+            2
+        );
     }
 
     #[test]

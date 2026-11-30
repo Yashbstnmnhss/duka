@@ -13,6 +13,7 @@ is 0-based.
 - [Types](types/) — annotations, nilable, generic, `where`
 - [Type context](type-context/) — `type`, type functions, HKT
 - [Objects](objects/) — `object`, `extends`, metamethods
+- [Enums](enums/) — ADT variants, constants and flags
 - [Match](match/) — pattern matching
 - [Macros & bang](macros/) — `^#define`, splicer, `linq!`, `logic!`
 - [Modules](modules/) — `require`, `export`, `RequireType`

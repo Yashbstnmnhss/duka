@@ -17,6 +17,42 @@ end
 
 You use it by adding a `:`.
 
+An annotation is resolved in the type context, independently of runtime
+expression evaluation:
+
+```duka
+type UserId = int
+
+local id: UserId = 1
+function identity<T>(value: T): T
+    return value
+end
+```
+
+The exact syntax of the annotation determines the shape: brackets create
+tuples or array types, braces create record types, parentheses call type
+functions, and `<...>` applies generic types.
+
+## Type aliases
+
+Use `type Name = ...` to introduce a type alias:
+
+```duka
+type MaybeInt = int?
+type Point = { x: int, y: int }
+type function Pair(T) = [T, T]
+```
+
+Aliases can name unions, records, tuples, objects, enums and other aliases.
+They are compile-time names and do not create a runtime value.
+
+Generic aliases apply arguments when they are referenced:
+
+```duka
+type function NonEmpty(T) = [T, ...T]
+local pair: Pair(int) = [1, 2]
+```
+
 ## Nilable & nonnilable
 
 - With `default_nonnilable = true`, all values are nonnilable in default. Write
@@ -96,7 +132,7 @@ local e: int = as.<int>(c) -- Ok
 
 There are two special types both used in type-context and value-context.
 
-- `TypeTaple`: `{ a: bool }`
+- `TypeTable`: `{ a: bool }`
   A table-like type.
     - In value-context: a table with its fields' type exactly known
     - In type-context: acts as a table **value** like what in value-context
@@ -151,10 +187,6 @@ local c: bool = #a
 
 **For type-context**: you can use metamethod in type-context when a metamethod with `type fn` type is defined in that type table, evaluator will call it automatically like runtime-behaviour in type-context.
 
-```duka
-
-```
-
 ### With `Brand`
 
 A brand is a name a type carries. `WithBrand(T, "name")` puts one on any type.
@@ -178,7 +210,7 @@ unit.
 
 ### With `Unit`
 
-A unit is a type table: `Unit("m/s^2")` parses the text into its exponent table,
+A unit is a type table: `Unit("m/s^2")` parses the text into a **unit type-context userdata**,
 and `WithUnit(T, U)` puts that unit on a number. Only `int` and `float` can wear one.
 
 ```duka {1,2}
@@ -233,38 +265,44 @@ read a labelled value as its base.
 
 ### With `Pattern`
 
-A pattern is a value constraint carried by a type. Write it after `&`:
-`int & (> 0 and <= 65535)` is the type of an integer in that range. `&` is the
-pattern suffix here, not the intersection operator used between two record
-types. It is the value-level counterpart of a `where` clause: a `where` is a
-condition on types and is resolved at once, a pattern travels with the type and
+A pattern is a value constraint carried by a type. Write it after `& where()`:
+`int & where(> 0 and <= 65535)` is the type of an integer in that range. `&` takes intersection of them. A pattern travels with the type and
 is only read when a value meets it.
 
 ```duka
-type Port = int & (> 0 and <= 65535)
-type Mail = string & regex("[^@]+@[^@]+")
+type Port = int & where(> 0 and <= 65535)
+type Mail = string & where(regex("[^@]+@[^@]+"))
 ```
 
 Inside the pattern you can use comparisons (`>`, `>=`, `<`, `<=`, `==`, `~=`),
 ranges (`1..10`, `1..=10`), `and`, `or`, `not`, and the named constructors below.
+For string, you need add a `len` or `#` before comparison operators like `where(# > 5)` when you want to apply number patterns on the length of string.
 
-There are only two kinds:
+Like unit, pattern can also be defined independently as a type-context userdata.
 
-| family | constructors                                                                                                                                                                                           |
-| ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| number | `Patterns.GtPat(int, 5)`, `Patterns.GePat`, `Patterns.LtPat`, `Patterns.LePat`, `Patterns.EqPat`, `Patterns.NePat`                                                                                     |
-| text   | `Patterns.HasPat(string, "@")`, `Patterns.StartsPat`, `Patterns.EndsPat`, `Patterns.RegexPat`, `Patterns.LenGtPat`, `Patterns.LenGePat`, `Patterns.LenLtPat`, `Patterns.LenLePat`, `Patterns.LenEqPat` |
-| both   | `Patterns.AndPat(a, b)`, `Patterns.OrPat(a, b)`, `Patterns.NotPat(a)`                                                                                                                                  |
+```duka
+type Pat = where(1..=10)
+type Applied = int & Pat
+```
+
+There are three kinds:
+
+| family             | constructors                                                                                                                                       |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| number             | `gt, >`, `ge, >=`, `lt, <`, `le, <=`, `eq, =, (no operator)`, `ne ~=`, `0..exclusive`, `0..=inclusive`                                             |
+| text               | `has`, `starts`, `ends`, `regex`, `len_gt, # >, len >`, `len_ge, # >=, len >=`, `len_lt, # <, len <`, `len_ge, # <=, len <=`, `len_eq, # =, len =` |
+| array & tuple      | `forall(patterns)` `exsits(patterns)`                                                                                                              |
+| _all of the above_ | `a and b`, `a or b`, `not a`                                                                                                                       |
 
 ```duka {1,2} del={8}
-type Port = Patterns.RangePat(int, 0, 65535)
+type Port = int & where(0..65536)
 type Mail = Patterns.HasPat(string, "@")
 
 function open(p: Port): int
     return 1
 end
 
-open(70000) -- TypeMismatchErr: Expected int*, but got int
+open(70000) -- TypeMismatchErr: Expected int ∈[0, 65536), but got int
 ```
 
 A pattern is checked when the value is known at compile time:
@@ -273,27 +311,13 @@ A pattern is checked when the value is known at compile time:
 - a value nobody wrote down — a variable, a call — is let through;
 - nothing happens at runtime.
 
-A pattern is transparent: `int*` and `int` stand in for each other in both
-directions, so an annotation can be loosened to the base and a base value can be
-passed where a pattern is wanted.
-
-:::caution[Knowing limitations]
-It is a promise that the checker keeps where
-it can, not a tag on the value. It also does not enter containers: an element of
-an `array<Port>` is not checked one by one.
-
-```duka del={1} add={2}
-local p: Port = 70000 -- TypeMismatchErr
-local a: array<Port> = [70000] -- Ok, elements are not checked
-```
-
-:::
-
 A label and a pattern compose, and the label is outside:
 
 ```duka
-type Port = WithBrand(Patterns.LePat(int, 65535), "port") -- int* ::port::
+type Port = WithBrand(int & where(0, 65536), "port") --int ∈[0, 65536) ::port::
 ```
+
+### Affinity
 
 ## Function type
 
@@ -333,6 +357,8 @@ See [objects](../objects).
 
 ## Enum type
 
+For example, an ADT enum named `A` with two variants
+
 ```duka
 enum A
     Ok(int)
@@ -347,6 +373,21 @@ local variant: A = A.Ok(1)
 To clarify an enum type when there is an ambiguity, you can use `enum Name<...>` to implicityly refer an enum type `Name` with its generics (if given)
 
 The kind of enum type is `type enum`.
+
+### Specific variant type
+
+You can use a **specific type** for an ADT enum:
+
+```duka
+enum A
+    Ok(int)
+    Err(string)
+end
+
+local specific_ok: A.Ok = A.Ok(1)
+
+local A.Ok(val) = specific_ok -- No `else` here
+```
 
 See [enums](../enums).
 

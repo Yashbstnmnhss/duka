@@ -6,7 +6,7 @@ use crate::parser::ast::{
 };
 use duka_shared::{
     config::DukaIRConfig,
-    constants::{catt, ccallish, cgen},
+    constants::{catt, ccallish, cgen, csugar},
     errors::{DukaIRError, DukaIRErrorKind, Span},
     ir::{
         Allocator, Constants, Cst, DukaIR, ExpDesc, IR, Lab, Labels, LocalName, Place, Reg,
@@ -1720,7 +1720,10 @@ impl IRGenerator {
                     .into_iter()
                     .zip(vals.into_iter().map(Some).chain(iter::repeat(None)))
                     .map(|((((name, _), attrs, _ty), _), expr)| ((name, attrs), expr))
-                    .filter(|((_, attrs), _)| !has_attr(attrs, catt::DECLARE))
+                    .filter(|((name, attrs), _)| {
+                        !has_attr(attrs, catt::DECLARE)
+                            && !csugar::IGNOREDS.contains(&name.as_str())
+                    })
                     .unzip();
 
                 let (consts, normals): (Vec<_>, Vec<_>) = attr_names

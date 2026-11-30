@@ -19,7 +19,6 @@ use duka_shared::{
     value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt},
 };
 
-use crate::parser::ast::QualKind;
 use crate::analyzer::CallResults;
 use crate::analyzer::builtin::concept_holds;
 use crate::analyzer::modules::{
@@ -29,8 +28,10 @@ use crate::analyzer::modules::{
 use crate::analyzer::tcx::TypeLevelGate;
 use crate::analyzer::typechecker::{substitute_back_edges, substitute_params};
 use crate::analyzer::tyval::{
-    TypeClosure, TypeValue, TypeValueExt, as_pred, kind_accepts, lift, pred_value, tagged, tv,
+    TypeClosure, TypeLeaf, TypeValue, TypeValueExt, as_pred, kind_accepts, lift, pred_value,
+    tagged, tv,
 };
+use crate::parser::ast::QualKind;
 use crate::parser::ast::{Field, PatternArrayTerm, PatternDesc, PatternOp};
 use crate::{
     analyzer::{AnalyzerData, EnumType, InlineTypeFn, ObjectType, TypeFn, Visit, Visitor},
@@ -366,22 +367,22 @@ impl<'a> EvalCtx<'a> {
     }
 
     fn kind_name(kind: QualKind) -> &'static str {
-    match kind {
-        QualKind::Object => "object",
-        QualKind::Enum => "enum",
-        QualKind::UserData => "userdata",
+        match kind {
+            QualKind::Object => "object",
+            QualKind::Enum => "enum",
+            QualKind::UserData => "userdata",
+        }
     }
-}
 
-fn display_fn_name(name: &str) -> &str {
-    if name.starts_with("__anon_") {
-        "<anonymous>"
-    } else {
-        name
+    fn display_fn_name(name: &str) -> &str {
+        if name.starts_with("__anon_") {
+            "<anonymous>"
+        } else {
+            name
+        }
     }
-}
 
-fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
+    fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         name.hash(&mut h);
         for a in args {
@@ -431,7 +432,14 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
         });
     }
 
-    fn err_related(&mut self, fn_name: &str, msg: impl Into<Box<str>>, span: Span, related_span: Span, related_msg: &str) {
+    fn err_related(
+        &mut self,
+        fn_name: &str,
+        msg: impl Into<Box<str>>,
+        span: Span,
+        related_span: Span,
+        related_msg: &str,
+    ) {
         let name = Self::display_fn_name(fn_name);
         self.errors.push(DukaSpannedError {
             kind: DukaSemanticError::TypeFnError(name.into(), msg.into()).into(),
@@ -565,6 +573,7 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                             name: e.name.clone(),
                             args: Box::new([]),
                             module: Some(module.key.clone()),
+                            variant: None,
                         }))
                     })
                     .unwrap_or_else(|| tv!(Type::Any)),
@@ -878,8 +887,7 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
         span: Span,
     ) -> Option<TypeValue> {
         let key = match member.untag() {
-            Ty::Ext(crate::analyzer::tyval::TypeLeaf::Final(Type::Literal(key)))
-            | Ty::Literal(key) => Some(key.clone()),
+            Ty::Ext(TypeLeaf::Final(Type::Literal(key))) | Ty::Literal(key) => Some(key.clone()),
             _ => None,
         };
         if let Some(key) = key {
@@ -965,7 +973,16 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
             (Type::Array(Some(inner)), Type::Literal(ConstValue::Int(_))) => {
                 Some(tv!(*inner.clone()))
             }
-            (ty @ Type::Enum { id, name: ename, args, module }, Type::Literal(ConstValue::String(key))) => {
+            (
+                ty @ Type::Enum {
+                    id,
+                    name: ename,
+                    args,
+                    module,
+                    ..
+                },
+                Type::Literal(ConstValue::String(key)),
+            ) => {
                 // An enum value table's variants. The enum's `module` says which
                 // analysis owns `id`, so a variant reached through `require` reads
                 // the declaring module's variant table, not the importer's.
@@ -982,6 +999,7 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                     name: ename.clone(),
                     args: args.clone(),
                     module: module.clone(),
+                    variant: Some(variant.name.clone()),
                 };
                 match &variant.params {
                     None => Some(tv!(value)),
@@ -1102,24 +1120,61 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
 
     fn qualified_local(&self, kind: QualKind, local: &str, args: &[Type]) -> Option<TypeValue> {
         match kind {
-            QualKind::Enum => self.enums.iter().position(|e| &*e.name == local).map(|id| {
-                let e = &self.enums[id];
-                let a = if args.is_empty() {
-                    vec![Type::Any; e.type_params.len()].into()
-                } else {
-                    args.into()
-                };
-                tv!(Type::Enum { id, name: e.name.clone(), args: a, module: self.module.clone() })
-            }),
-            QualKind::Object => self.objects.iter().position(|o| &*o.name == local).map(|id| {
-                let o = &self.objects[id];
-                tv!(Type::Object {
-                    id, name: o.name.clone(), base: o.base,
-                    args: args.into(), module: self.module.clone(), mt: None,
-                })
-            }),
+            QualKind::Enum => {
+                if let Some(id) = self.enums.iter().position(|e| &*e.name == local) {
+                    let e = &self.enums[id];
+                    let a = if args.is_empty() {
+                        vec![Type::Any; e.type_params.len()].into()
+                    } else {
+                        args.into()
+                    };
+                    return Some(tv!(Type::Enum {
+                        id,
+                        name: e.name.clone(),
+                        args: a,
+                        module: self.module.clone(),
+                        variant: None,
+                    }));
+                }
+                self.enums
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.variants.iter().any(|v| v.name.as_ref() == local))
+                    .map(|(id, e)| {
+                        let a = if args.is_empty() {
+                            vec![Type::Any; e.type_params.len()].into()
+                        } else {
+                            args.into()
+                        };
+                        tv!(Type::Enum {
+                            id,
+                            name: e.name.clone(),
+                            args: a,
+                            module: self.module.clone(),
+                            variant: Some(local.to_owned().into_boxed_str()),
+                        })
+                    })
+            }
+            QualKind::Object => self
+                .objects
+                .iter()
+                .position(|o| &*o.name == local)
+                .map(|id| {
+                    let o = &self.objects[id];
+                    tv!(Type::Object {
+                        id,
+                        name: o.name.clone(),
+                        base: o.base,
+                        args: args.into(),
+                        module: self.module.clone(),
+                        mt: None,
+                    })
+                }),
             QualKind::UserData => self.userdata_types.contains_key(local).then(|| {
-                tv!(Type::UserData { name: local.into(), mt: None })
+                tv!(Type::UserData {
+                    name: local.into(),
+                    mt: None
+                })
             }),
         }
     }
@@ -1203,11 +1258,7 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                         let _ = self.eval_type(t);
                     }
                 }
-                let name = crate::analyzer::tyval::anon_closure_name(
-                    params,
-                    body,
-                    &self.frames,
-                );
+                let name = crate::analyzer::tyval::anon_closure_name(params, body, &self.frames);
                 closure!(Box::new(TypeClosure::duka(
                     &name,
                     params.clone(),
@@ -1383,6 +1434,7 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                         name: e.name.clone(),
                         args: args.iter().map(|a| self.to_type(a)).collect(),
                         module: self.module.clone(),
+                        variant: None,
                     });
                 }
                 tv!(Type::Any)
@@ -1391,6 +1443,25 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                 let args: Box<[Type]> = args.iter().map(|a| self.eval_type(a).to_type()).collect();
                 let found = if name.modules.is_empty() {
                     self.qualified_local(*kind, name.local(), &args)
+                } else if name.modules.len() == 1
+                    && let Some(base) = self.qualified_local(*kind, &name.modules[0], &args)
+                {
+                    match base.untag() {
+                        Ty::Ext(TypeLeaf::Final(Type::Enum {
+                            id,
+                            name: en,
+                            args: a,
+                            module,
+                            ..
+                        })) => Some(tv!(Type::Enum {
+                            id: *id,
+                            name: en.clone(),
+                            args: a.clone(),
+                            module: module.clone(),
+                            variant: Some(name.local().to_owned().into_boxed_str()),
+                        })),
+                        _ => Some(base),
+                    }
                 } else {
                     let module_path = name.module_path();
                     let key = self.modules.and_then(|ms| {
@@ -1413,7 +1484,11 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                 match found {
                     Some(value) => value,
                     None => {
-                        self.err("annotation", format!("unknown {} '{}'", Self::kind_name(*kind), name), *span);
+                        self.err(
+                            "annotation",
+                            format!("unknown {} '{}'", Self::kind_name(*kind), name),
+                            *span,
+                        );
                         tv!(Type::Any)
                     }
                 }
@@ -1469,6 +1544,7 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                                     name: e.name.clone(),
                                     args: vec![Type::Any; e.type_params.len()].into(),
                                     module: self.module.clone(),
+                                    variant: None,
                                 })
                             } else {
                                 tv!(Type::Any)
@@ -2094,18 +2170,29 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
             TypeDesc::FnLit(params, body) => {
                 let param_kinds = params
                     .iter()
-                    .map(|p| p.source().map(|s| self.eval_kind_kctx(s)).unwrap_or(Kind::AnyType))
+                    .map(|p| {
+                        p.source()
+                            .map(|s| self.eval_kind_kctx(s))
+                            .unwrap_or(Kind::AnyType)
+                    })
                     .collect();
                 let returns = body
                     .2
                     .as_ref()
-                    .map(|r| r.tys.iter().map(|t| self.eval_kind_kctx(t)).collect::<Vec<_>>())
+                    .map(|r| {
+                        r.tys
+                            .iter()
+                            .map(|t| self.eval_kind_kctx(t))
+                            .collect::<Vec<_>>()
+                    })
                     .unwrap_or_else(|| {
                         let ty = body.4.0.first().map_or(Type::Any, |stmt| match &stmt.0 {
-                            NodeKind::Return(vals, _) => vals.first().map_or(Type::Any, |v| match &v.0 {
-                                NodeKind::TypeLit(t) => self.eval_type(t).to_type(),
-                                _ => Type::Any,
-                            }),
+                            NodeKind::Return(vals, _) => {
+                                vals.first().map_or(Type::Any, |v| match &v.0 {
+                                    NodeKind::TypeLit(t) => self.eval_type(t).to_type(),
+                                    _ => Type::Any,
+                                })
+                            }
                             _ => Type::Any,
                         });
                         vec![Kind::OfType(ty)]
@@ -3130,15 +3217,29 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
         None
     }
 
-    fn unit_binary(
+    fn ud_binary_expr(
+        &mut self,
+        fn_name: &str,
+        left: &Expr,
+        right: &Expr,
+        op: BinOp,
+    ) -> Option<ExprReturn<TypeValue>> {
+        let lhs: TypeValue = self.eval_expr_to_type(fn_name, left, left.1).into();
+        let ud = match lhs.untag() {
+            Ty::Ext(TypeLeaf::UserData(d)) => Some(d.clone()),
+            _ => None,
+        }?;
+        let rhs: TypeValue = self.eval_expr_to_type(fn_name, right, right.1).into();
+        ud.payload.binary(op, &rhs).map(ExprReturn::Value)
+    }
+
+    fn table_binary(
         &mut self,
         left: &TypeValue,
         right: &TypeValue,
         op: &BinOp,
         span: Span,
     ) -> Option<TypeValue> {
-        // `base & where(...)` attaches a bare predicate to the base type and
-        // materializes `Type::Pattern`.
         if matches!(op, BinOp::BitAnd) {
             for (base, pred) in [(left, right), (right, left)] {
                 if let Some(p) = as_pred(pred) {
@@ -3150,7 +3251,7 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                 }
             }
         }
-        if let Ty::Ext(crate::analyzer::tyval::TypeLeaf::UserData(d)) = left.untag()
+        if let Ty::Ext(TypeLeaf::UserData(d)) = left.untag()
             && let Some(value) = d.payload.binary(op.clone(), right)
         {
             return Some(value);
@@ -3185,7 +3286,7 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
 
     fn closure_of_value(&self, value: &TypeValue) -> Option<Box<TypeClosure>> {
         match value.untag() {
-            Ty::Ext(crate::analyzer::tyval::TypeLeaf::Closure(c)) => Some(c.clone()),
+            Ty::Ext(TypeLeaf::Closure(c)) => Some(c.clone()),
             _ => None,
         }
     }
@@ -3195,8 +3296,11 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
     /// types; applying it means applying each closure it carries.
     fn closures_of_value(&self, value: &TypeValue) -> Vec<Box<TypeClosure>> {
         match value.untag() {
-            Ty::Ext(crate::analyzer::tyval::TypeLeaf::Closure(c)) => vec![c.clone()],
-            Ty::Union(items) => items.iter().filter_map(|v| self.closure_of_value(v)).collect(),
+            Ty::Ext(TypeLeaf::Closure(c)) => vec![c.clone()],
+            Ty::Union(items) => items
+                .iter()
+                .filter_map(|v| self.closure_of_value(v))
+                .collect(),
             _ => vec![],
         }
     }
@@ -3312,11 +3416,14 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
             NodeKind::Unary(who, op) => {
                 let ty: TypeValue = self.eval_expr_to_type(fn_name, who, caller_span).into();
                 // A pattern (like unit) has its own unary algebra for `not`.
-                if let Ty::Ext(crate::analyzer::tyval::TypeLeaf::UserData(d)) = ty.untag()
+                if let Ty::Ext(TypeLeaf::UserData(d)) = ty.untag()
                     && let Some(v) = d.payload.unary(op.clone())
                 {
                     return ExprReturn::Value(v);
                 }
+
+                // then we only handle literal types
+
                 match (ty.without_tag(), op) {
                     (tv!(Type::Literal(ConstValue::Int(n))), UnOp::BitNot) => {
                         tv!(Type::Literal(ConstValue::Int(!n)))
@@ -3450,7 +3557,13 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                 {
                     let marks = Some(arg_marks.into_boxed_slice());
                     self.arg_marks = marks.clone();
-                    return ExprReturn::Value(self.apply_value(name, found, args, caller_span, marks));
+                    return ExprReturn::Value(self.apply_value(
+                        name,
+                        found,
+                        args,
+                        caller_span,
+                        marks,
+                    ));
                 }
                 if let Some(c) = self.lookup_path_closure(fn_name, path, caller_span) {
                     self.arg_marks = Some(arg_marks.into_boxed_slice());
@@ -3482,13 +3595,13 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
             // that succeeded reads the same whether it produced `true` or
             // `false` itself.
             NodeKind::Binary(a, b, op @ (BinOp::And | BinOp::Or)) => {
-                let left: TypeValue = self.eval_expr_to_type(fn_name, a, a.1).into();
-                // A pattern (like unit) has its own algebra for `and`/`or`.
-                if let Ty::Ext(crate::analyzer::tyval::TypeLeaf::UserData(d)) = left.untag()
-                    && let Some(v) = d.payload.binary(op.clone(), &self.eval_expr_to_type(fn_name, b, b.1).into())
-                {
-                    return ExprReturn::Value(v);
+                if let Some(v) = self.ud_binary_expr(fn_name, a, b, op.clone()) {
+                    return v;
                 }
+                let left: TypeValue = self.eval_expr_to_type(fn_name, a, a.1).into();
+
+                // then we only handle boolean literal types
+
                 let left = Self::truth(&left);
                 let short = match op {
                     BinOp::And => !left,
@@ -3505,6 +3618,9 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
             }
             // `xor` reads both sides by definition, so it cannot short circuit.
             NodeKind::Binary(a, b, BinOp::Xor) => {
+                if let Some(v) = self.ud_binary_expr(fn_name, a, b, BinOp::Xor) {
+                    return v;
+                }
                 let left: TypeValue = self.eval_expr_to_type(fn_name, a, a.1).into();
                 let left = Self::truth(&left);
                 let right: TypeValue = self.eval_expr_to_type(fn_name, b, b.1).into();
@@ -3527,16 +3643,35 @@ fn fingerprint(name: &str, args: &[TypeValue], body: &FuncBody) -> u64 {
                     TypeValue::from(self.eval_expr_to_type(fn_name, a, caller_span)).without_tag();
                 let right =
                     TypeValue::from(self.eval_expr_to_type(fn_name, b, caller_span)).without_tag();
-                if let Some(v) = self.unit_binary(&left, &right, op, caller_span) {
+
+                if let Some(v) = self.table_binary(&left, &right, op, caller_span) {
                     return ExprReturn::Value(v);
                 }
+
+                // then we only handle literal types
+
                 let left_ok = matches!(left, tv!(Type::Literal(_)));
                 let right_ok = matches!(right, tv!(Type::Literal(_)));
                 if !left_ok || !right_ok {
                     let (span, related, msg, note) = match (left_ok, right_ok) {
-                        (false, true) => (a.1, b.1, "the left operand is not a concrete type", "the right operand is written here"),
-                        (true, false) => (b.1, a.1, "the right operand is not a concrete type", "the left operand is written here"),
-                        _ => (a.1, b.1, "neither operand is a concrete type", "the other operand is written here"),
+                        (false, true) => (
+                            a.1,
+                            b.1,
+                            "the left operand is not a concrete type",
+                            "the right operand is written here",
+                        ),
+                        (true, false) => (
+                            b.1,
+                            a.1,
+                            "the right operand is not a concrete type",
+                            "the left operand is written here",
+                        ),
+                        _ => (
+                            a.1,
+                            b.1,
+                            "neither operand is a concrete type",
+                            "the other operand is written here",
+                        ),
                     };
                     self.err_related(fn_name, msg, span, related, note);
                     return ExprReturn::Value(tv!(Type::Any));

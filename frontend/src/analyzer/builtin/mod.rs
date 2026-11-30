@@ -1,7 +1,9 @@
 use duka_macros::duka_builtin_type_def;
 use duka_shared::builtin::GlobalBuiltins;
 use duka_shared::constants::ctype;
-use duka_shared::dtype::{Brand, Constraint, Label, Subject, Ty, Type, Units};
+use duka_shared::dtype::{
+    Brand, Constraint, Label, ModifiedType, ReadonlyKind, Subject, TypeMark, Ty, Type, Units,
+};
 use duka_shared::dtype::{FunctionType, Kind};
 use duka_shared::effects::{EFFECT_ATOMS, Effect, EffectSet};
 use duka_shared::regex;
@@ -1097,10 +1099,25 @@ duka_builtin_type_def! {
             if name.is_empty() || name.contains("::") {
                 return Err("WithBrand wants a non-empty name without `::`".to_owned());
             }
-            plain(tv!(Type::Brand(Box::new(Brand {
-                base,
-                label: Label::Nominal(name.into()),
-            }))))
+            let mut modified = ModifiedType::from_type(&base);
+            modified.modifiers.push_mark(TypeMark::Brand(Label::Nominal(name.into())));
+            plain(tv!(Type::Modified(Box::new(modified))))
+        },
+
+        #[duka_builtin(doc = "Create a deep readonly type", count = 1)]
+        fn Readonly(v: Box<[TypeValue]>) -> TypeResult {
+            let base = v[0].to_type();
+            let mut modified = ModifiedType::from_type(&base);
+            modified.modifiers.readonly = Some(ReadonlyKind::Deep);
+            plain(tv!(Type::Modified(Box::new(modified))))
+        },
+
+        #[duka_builtin(doc = "Create a shallow readonly type", count = 1)]
+        fn ShallowReadonly(v: Box<[TypeValue]>) -> TypeResult {
+            let base = v[0].to_type();
+            let mut modified = ModifiedType::from_type(&base);
+            modified.modifiers.readonly = Some(ReadonlyKind::Shallow);
+            plain(tv!(Type::Modified(Box::new(modified))))
         },
 
         #[duka_builtin(doc = "Get metatable type", count = 1)]
@@ -1139,10 +1156,9 @@ duka_builtin_type_def! {
             if units.is_empty() {
                 return plain(tv!(base));
             }
-            plain(brand_value(Brand {
-                base,
-                label: Label::Unit(units),
-            }))
+            let mut modified = ModifiedType::from_type(&base);
+            modified.modifiers.push_mark(TypeMark::Brand(Label::Unit(units)));
+            plain(tv!(Type::Modified(Box::new(modified))))
         },
 
         #[duka_builtin(doc = "The unit A·B", count = 2)]

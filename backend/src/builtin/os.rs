@@ -11,7 +11,7 @@ use crate::{
     builtin::arg::{err, ok},
     errors::DukaRuntimeError,
     value::{RuntimeDukaTable, RuntimeValue},
-    vm::coroutine::NativeApi,
+    vm::{CoAction, coroutine::NativeApi},
 };
 
 duka_builtin_def! {
@@ -52,7 +52,7 @@ fn impl_clock(api: &mut NativeApi) -> Result<RuntimeValue, DukaRuntimeError> {
 )]
 fn impl_sleep(api: &mut NativeApi, ms: DukaInt) -> Result<(), DukaRuntimeError> {
     let deadline = Instant::now() + std::time::Duration::from_millis(ms.max(0) as u64);
-    api.emit(crate::vm::CoAction::Await(deadline));
+    api.emit(CoAction::Await(deadline));
     Ok(())
 }
 #[duka_builtin(

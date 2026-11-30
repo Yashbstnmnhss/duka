@@ -36,6 +36,12 @@ fn bind_into(pattern: &Destructuring, value: &Type, out: &mut Vec<Bind>) {
                 bind_term(term, value.field(field.0.as_str()).as_ref(), out);
             }
         }
+        Destructuring::Variant(_, _, terms) => {
+            let payload = value.field(duka_shared::constants::csugar::ENUM_VAUE);
+            for term in terms.iter() {
+                bind_term(term, payload.as_ref(), out);
+            }
+        }
         Destructuring::Array(terms) => {
             let mut idx = 0;
             for term in terms.iter() {
@@ -123,6 +129,7 @@ fn collect_names(pattern: &Destructuring, out: &mut Vec<Name>) {
         Destructuring::Name(name) => out.push(name.clone()),
         Destructuring::Table(terms) => terms.iter().for_each(|t| collect_term(&t.1, out)),
         Destructuring::Array(terms) => terms.iter().for_each(|t| collect_term(t, out)),
+        Destructuring::Variant(_, _, terms) => terms.iter().for_each(|t| collect_term(t, out)),
     }
 }
 

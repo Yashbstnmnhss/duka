@@ -418,12 +418,23 @@ pub enum Destructuring {
     Name(Name),
     Table(Box<[DestructingTableTerm]>),
     Array(Box<[DestructingTerm]>),
+    Variant(#[nonvisiting] Path, #[nonvisiting] Box<[TypeDesc]>, Box<[DestructingTerm]>),
 }
 
 impl Display for Destructuring {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Destructuring::Name((n, _)) => write!(f, "{n}"),
+            Destructuring::Variant(path, _, terms) => write!(
+                f,
+                "{}({})",
+                path,
+                terms
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Destructuring::Table(terms) => {
                 write!(
                     f,
@@ -574,6 +585,7 @@ pub enum PatternTerm {
 
     /// `Array(inner)`, `Table(k, v)` (type-context only)
     Type(#[nonvisiting] Name, Box<[PatternTerm]>),
+    Variant(#[nonvisiting] Path, #[nonvisiting] Box<[TypeDesc]>, Box<[PatternTerm]>),
 }
 
 #[derive(Debug, PartialEq, Clone, Visitor, VisitorMut, SpanMut, Serialize, Deserialize)]

@@ -324,12 +324,16 @@ pub struct AttrParam(
 bitflags! {
     #[all_variant]
     #[derive(Debug, Clone, Copy, PartialEq)]
-    pub enum AttrUsage : u8 {
+    pub enum AttrUsage : u16 {
         Function,
         Object,
         Variable,
         Type,
-        Enum
+        Enum,
+        Field,
+        Parameter,
+        Return,
+        TypeParameter
     }
 }
 

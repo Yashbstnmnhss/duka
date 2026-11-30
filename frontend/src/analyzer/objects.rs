@@ -48,6 +48,13 @@ pub struct ObjectType {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct PatternVariant {
+    pub span: Span,
+    pub enum_name: Box<str>,
+    pub variant: Box<str>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnumVariantInfo {
     pub name: Box<str>,
     pub span: Span,

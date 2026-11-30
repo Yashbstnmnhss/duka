@@ -2,7 +2,9 @@ use std::{collections::HashMap, fmt::Display};
 
 use duka_shared::{
     constants::ctype,
-    dtype::{Brand, Constraint, Kind, KindShape, NoExt, Pattern, Pred, Ty, Type, Units},
+    dtype::{
+        Brand, Constraint, Kind, KindShape, ModifiedType, NoExt, Pattern, Pred, Ty, Type, Units,
+    },
     types::{BinOp, UnOp},
     value::ConstValue,
 };
@@ -305,11 +307,13 @@ pub fn to_type_lossy(value: &TypeContext) -> Type {
             name,
             args,
             module,
+            variant,
         } => Ty::Enum {
             id: *id,
             name: name.clone(),
             args: args.iter().map(to_type_lossy).collect(),
             module: module.clone(),
+            variant: variant.clone(),
         },
         Ty::Any => Ty::Any,
         Ty::Unknown => Ty::Unknown,
@@ -330,6 +334,12 @@ pub fn to_type_lossy(value: &TypeContext) -> Type {
         Ty::Function(ft) => Ty::Function(ft.clone()),
         Ty::Brand(brand) => Ty::Brand(brand.clone()),
         Ty::Pattern(pattern) => Ty::Pattern(pattern.clone()),
+        Ty::Modified(modified) => {
+            let mut base = to_type_lossy(&modified.kind.to_type());
+            let mut normalized = ModifiedType::from_type(&base);
+            normalized.modifiers = modified.modifiers.clone();
+            Ty::Modified(Box::new(normalized))
+        }
     }
 }
 
@@ -697,11 +707,13 @@ pub fn collapse(value: &TypeContext) -> Type {
             name,
             args,
             module,
+            variant,
         } => Ty::Enum {
             id: *id,
             name: name.clone(),
             args: args.iter().map(collapse).collect(),
             module: module.clone(),
+            variant: variant.clone(),
         },
         Ty::Any => Ty::Any,
         Ty::Unknown => Ty::Unknown,
@@ -722,6 +734,12 @@ pub fn collapse(value: &TypeContext) -> Type {
         Ty::Function(ft) => Ty::Function(ft.clone()),
         Ty::Brand(brand) => Ty::Brand(brand.clone()),
         Ty::Pattern(pattern) => Ty::Pattern(pattern.clone()),
+        Ty::Modified(modified) => {
+            let mut base = collapse(&modified.kind.to_type());
+            let mut normalized = ModifiedType::from_type(&base);
+            normalized.modifiers = modified.modifiers.clone();
+            Ty::Modified(Box::new(normalized))
+        }
     }
 }
 

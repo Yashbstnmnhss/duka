@@ -150,7 +150,7 @@ contexts:
           scope: keyword.logical.duka
 
         # 变量声明关键字
-        - match: '\b(local|global|const)\b'
+        - match: '\b(local|global|const|readonly)\b'
           scope: keyword.declaration.duka
 
         # 函数相关关键字

@@ -708,11 +708,13 @@ impl Solution {
                 name,
                 args,
                 module,
+                variant,
             } => Type::Enum {
                 id: *id,
                 name: name.clone(),
                 args: args.iter().map(|t| self.substitute(t)).collect(),
                 module: module.clone(),
+                variant: variant.clone(),
             },
             Type::Rec(inner) => Type::Rec(Box::new(self.substitute(inner))),
             other => other.clone(),
