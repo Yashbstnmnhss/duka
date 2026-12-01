@@ -33,9 +33,15 @@ end
 - `break` leaves the nearest loop or `do` block; `continue` jumps to the next
   iteration.
 - `match` is not a drop-in `switch`. A clause that completes exits the
-  enclosing function/chunk instead of continuing after the `match`, and
-  `else` is a plain block (no `->`). Prefer `if`/`elseif`/`else` in generated
-  code unless you have verified the exact match form you need.
+  enclosing function/chunk instead of continuing after the `match`. `else` can
+  be written as an arm (`else -> ...;`), which is the catch-all; the older
+  trailing `else ... end` block is also still accepted. Prefer `if`/`elseif`
+  in generated code unless you have verified the exact match form you need.
+- A variant pattern is qualified (`E.Ok(local x)`). A bare argument compares
+  with an existing value; only `local` introduces a binding.
+- In `if`/`while`/`match` patterns the binding must be written `local`; a plain
+  `local E.Ok(x) = value` statement must omit it because `local` is already the
+  statement keyword.
 
 ## Objects
 
@@ -45,17 +51,28 @@ end
 - `A.new(...)` allocates, then calls `init(...)`.
 - A `:` call passes the receiver; calling `obj.method()` skips `self` and the
   method's arity check will usually catch it.
+- `object A(b, c) end` makes `b` and `c` constructor parameters; body fields
+  declared without the parentheses are not constructor parameters.
 
 ## Types
 
 - Annotations are compile-time only; they never validate runtime values.
 - `default_nonnilable = true`: `int` doesn't accept `nil`. Use `int?` for nilable
-  and `int?` for nilable.
+  and `int!` for non-nilable.
 - Native functions may return nilable types: `to_number` returns `float?`, so
   `local n: float = to_number(s)` fails to type-check. Handle the nil case or
   annotate as `float?`.
 - Narrowing after `if x == nil` is not reliable in expressions; prefer
   `expect(x, "message")` or a result tuple when a value must be non-nil.
+- `where(...)` is a standalone pattern value. It composes with `and` / `or` /
+  `not` and with `&` / `|` without parentheses in type expressions; arithmetic
+  in a type expression keeps normal precedence (`1 + 3 * 2` is `7`).
+- `enum A: int` is a constant table: `A.X` has type `int`, not `A`. Only
+  `@flags` variants keep a distinct nominal enum type.
+- A plain `local E.Ok(x) = value` on a multi-variant enum is not checked for
+  exhaustiveness; use `else` or a `match`.
+- When matching a generic enum, explicit type arguments are checked against the
+  value's type (`Box<int>.Wrap(...)` will not accept a `Box<string>`).
 
 ## Standard library traps
 

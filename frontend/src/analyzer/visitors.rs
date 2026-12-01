@@ -8,7 +8,7 @@ use crate::parser::ast::{
     ReturnAnnotation, Stmt, TypeDesc, TypeField, TypeParam, get_attr, has_attr,
 };
 use duka_shared::constants::{MetaMethod, catt};
-use duka_shared::dtype::Type;
+use duka_shared::dtype::{Type, TypeKind};
 use duka_shared::types::Pipeline;
 use duka_shared::utils::{DynBitSet, SymbolTableViewer};
 use duka_shared::{
@@ -18,6 +18,7 @@ use duka_shared::{
     value::{ConstValue, DukaFloat, DukaInt},
 };
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::{mem, vec};
 
@@ -1044,18 +1045,15 @@ fn type_to_checker(ty: Type, target: Expr) -> NodeKind {
             BinOp::Equal,
         )
     }
-    match ty {
+    match &(ty).kind {
         // a label or a promise is not in the value, so the runtime name is the
         // one the value underneath carries
-        Type::Brand(b) => type_to_checker(b.base, target),
-        Type::Pattern(p) => type_to_checker(p.base, target),
-        Type::Modified(modified) => type_to_checker(modified.kind.to_type(), target),
-        Type::Array(_) => type_name_eq(target, ctype::ARR),
-        Type::Never => NodeKind::Literal(ConstValue::Bool(false)),
-        Type::Any => NodeKind::Literal(ConstValue::Bool(true)),
-        Type::Unknown => NodeKind::Literal(ConstValue::Bool(true)),
-        Type::Union(u) => {
-            let mut iter = u.into_vec().into_iter();
+        TypeKind::Array(_) => type_name_eq(target, ctype::ARR),
+        TypeKind::Never => NodeKind::Literal(ConstValue::Bool(false)),
+        TypeKind::Any => NodeKind::Literal(ConstValue::Bool(true)),
+        TypeKind::Unknown => NodeKind::Literal(ConstValue::Bool(true)),
+        TypeKind::Union(u) => {
+            let mut iter = u.clone().into_vec().into_iter();
             let Some(mut acc) = iter.next().map(|t| type_to_checker(t, target.clone())) else {
                 return NodeKind::Literal(ConstValue::Bool(false));
             };
@@ -1064,29 +1062,30 @@ fn type_to_checker(ty: Type, target: Expr) -> NodeKind {
             }
             acc
         }
-        Type::Nil => type_name_eq(target, ctype::NIL),
-        Type::Bool => type_name_eq(target, ctype::BOO),
-        Type::Int => type_name_eq(target, ctype::INT),
-        Type::Float => NodeKind::Binary(
+        TypeKind::Nil => type_name_eq(target, ctype::NIL),
+        TypeKind::Bool => type_name_eq(target, ctype::BOO),
+        TypeKind::Int => type_name_eq(target, ctype::INT),
+        TypeKind::Float => NodeKind::Binary(
             boxed!(span * type_name_eq(target.clone(), ctype::FLO)),
             boxed!(span * type_name_eq(target, ctype::INT)),
             BinOp::Or,
         ),
-        Type::String => type_name_eq(target, ctype::STR),
-        Type::Coroutine => type_name_eq(target, ctype::COR),
+        TypeKind::String => type_name_eq(target, ctype::STR),
+        TypeKind::Coroutine => type_name_eq(target, ctype::COR),
         // a userdata answers with the name its payload carries
-        Type::UserData { name, .. } => type_name_eq(target, name.as_ref()),
-        Type::Table(..) | Type::Object { .. } | Type::Enum { .. } => {
+        TypeKind::UserData { name, .. } => type_name_eq(target, name.as_ref()),
+        TypeKind::Table(..) | TypeKind::Object { .. } | TypeKind::Enum { .. } => {
             type_name_eq(target, ctype::TAB)
         }
-        Type::Function(_) => type_name_eq(target, ctype::FUN),
+        TypeKind::Function(_) => type_name_eq(target, ctype::FUN),
         // 以下类型均不支持具体值比较
-        Type::Param(_)
-        | Type::Var(_)
-        | Type::TypeTable(..)
-        | Type::TypeTuple(_, _)
-        | Type::Rec(_) => NodeKind::Literal(ConstValue::Bool(true)),
-        Type::Literal(lv) => NodeKind::Binary(
+        TypeKind::Param(_)
+        | TypeKind::Var(_)
+        | TypeKind::Record(..)
+        | TypeKind::Tuple(_, _)
+        | TypeKind::Recursive(_)
+        | TypeKind::Ext(_) => NodeKind::Literal(ConstValue::Bool(true)),
+        TypeKind::Literal(lv) => NodeKind::Binary(
             //字面量类型则相当于与常量比较
             boxed!(target.clone()),
             boxed!(span * NodeKind::Literal(lv.clone())),
@@ -1138,7 +1137,7 @@ impl DesugarTransformer {
                     }
                 }
                 Destructuring::Variant(_, _, terms) => {
-                    let value_base = base + PathSuffix::Dot((csugar::ENUM_VAUE.to_owned(), span));
+                    let value_base = base + PathSuffix::Dot((csugar::ENUM_VALUE.to_owned(), span));
                     for (index, term) in terms.into_iter().enumerate() {
                         match term {
                             DestructingTerm::Ignored(_) | DestructingTerm::Rest(..) => {}
@@ -1340,14 +1339,17 @@ impl DesugarTransformer {
         stmts.extend(prelude);
         for (idx, (n, s)) in names.into_iter().enumerate() {
             let ty = param_types.get(idx).cloned().flatten();
-            let value = rets.get(idx).cloned().unwrap_or_else(|| {
-                Node(
-                    NodeKind::Literal(ConstValue::Nil),
-                    s,
-                )
-            });
+            let value = rets
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| Node(NodeKind::Literal(ConstValue::Nil), s));
             stmts.push(Node(
-                NodeKind::Define([(((n, s), [].into(), ty), s)].into(), [value].into(), global, false),
+                NodeKind::Define(
+                    [(((n, s), [].into(), ty), s)].into(),
+                    [value].into(),
+                    global,
+                    false,
+                ),
                 s,
             ));
         }
@@ -1842,7 +1844,7 @@ impl DesugarTransformer {
         )];
         if let Some(value) = value {
             fields.push(Field::NameValue(
-                name!(csugar::ENUM_VAUE, span),
+                name!(csugar::ENUM_VALUE, span),
                 value,
                 None,
             ));
@@ -1862,7 +1864,7 @@ impl DesugarTransformer {
         } = r#enum;
         let object_like = !params.is_empty();
 
-        let mut seen: std::collections::HashMap<Box<str>, Span> = std::collections::HashMap::new();
+        let mut seen: HashMap<Box<str>, Span> = HashMap::new();
         for variant in variants.iter() {
             let (vname, vspan) = match variant {
                 EnumVariant::Field(n, _)
@@ -2075,7 +2077,7 @@ impl DesugarTransformer {
                             })
                             .collect::<Vec<_>>();
                         let ty = TypeDesc::TypeTable(fields.into());
-                        let arg: Name = name!(csugar::ENUM_VAUE, span);
+                        let arg: Name = name!(csugar::ENUM_VALUE, span);
                         (
                             vec![Param::Named(arg.clone(), Some(ty), None)],
                             Some(access!(boxed!(Path::Base(arg)), span)),
@@ -2821,7 +2823,7 @@ impl DesugarTransformer {
                         let value = span
                             * NodeKind::Access(boxed!(
                                 base_path.clone()
-                                    + PathSuffix::Dot(name!(csugar::ENUM_VAUE, span))
+                                    + PathSuffix::Dot(name!(csugar::ENUM_VALUE, span))
                                     + PathSuffix::Index(boxed!(
                                         span * NodeKind::Literal(ConstValue::Int(index as DukaInt))
                                     ))

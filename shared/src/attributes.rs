@@ -5,7 +5,7 @@ use duka_macros::bitflags;
 use crate::{
     constants::catt,
     docs::{Doc, KeywordDoc, MetaInfoFlag},
-    dtype::Type,
+    dtype::{Type, TypeKind},
     effects::{Effect, EffectParam, EffectSet},
     utils::OrError,
     value::{AttrConstValue, AttrValue, ConstValue},
@@ -316,7 +316,7 @@ pub enum AttrStage {
 #[derive(Debug, Clone)]
 pub struct AttrParam(
     pub &'static str,
-    pub Option<Type>,
+    pub Option<fn() -> Type>,
     pub Option<AttrValue>,
     pub Option<fn(&AttrValue) -> Option<&'static str>>,
 );
@@ -370,8 +370,9 @@ impl AttrDef {
         };
         if let Some(p) = params.iter().find(|i| i.0 == key) {
             if let Some(ty) = &p.1 {
+                let ty = ty();
                 match val {
-                    AttrValue::Many(_) => matches!(ty, Type::Array(..))
+                    AttrValue::Many(_) => matches!(&ty.kind, TypeKind::Array(..))
                         .or_else_error(|| format!("Expected {ty}, got array"))?,
                     AttrValue::Single(s) => ty
                         .accepts(&s.type_of())
@@ -480,7 +481,7 @@ macro_rules! attr {
         &[
             $(AttrParam(
                 stringify!($k),
-                attr!(#option $(Type::$ty)?),
+                attr!(#option $(|| Type::$ty)?),
                 attr!(#option $($de)?),
                 attr!(#option $($c)?)
             )),+

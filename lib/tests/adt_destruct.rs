@@ -242,7 +242,10 @@ fn local_destructuring_rejects_a_different_variant() {
         "#,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("cannot destructure variant"), "{err}");
+    assert!(
+        err.to_string().contains("cannot destructure variant"),
+        "{err}"
+    );
 }
 
 #[test]

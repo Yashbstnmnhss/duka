@@ -3,7 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use duka_shared::{dtype::Type, errors::Span, types::DukaOptimizer, value::ConstValue};
+use duka_shared::{
+    dtype::{Type, TypeKind},
+    errors::Span,
+    types::DukaOptimizer,
+    value::ConstValue,
+};
 
 use crate::instructions::{DecodeInstruction, Instruction};
 use crate::value::DukaProto;
@@ -150,7 +155,9 @@ fn peephole(proto: &mut DukaProto, evidence: Option<&TypeEvidence>) {
             let Some(span) = span_of(proto, pc) else {
                 continue;
             };
-            let Some(Type::Literal(ConstValue::Bool(literal))) = evidence.at(span) else {
+            let Some(TypeKind::Literal(ConstValue::Bool(literal))) =
+                evidence.at(span).map(|ty| &ty.kind)
+            else {
                 continue;
             };
             if *literal == want {

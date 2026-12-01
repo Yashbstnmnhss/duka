@@ -1,5 +1,5 @@
 //! Reading a pattern against a value.
-use duka_shared::dtype::Type;
+use duka_shared::dtype::{Type, TypeKind};
 
 use crate::parser::ast::{DestructingTableTerm, DestructingTerm, Destructuring, Name};
 
@@ -37,7 +37,7 @@ fn bind_into(pattern: &Destructuring, value: &Type, out: &mut Vec<Bind>) {
             }
         }
         Destructuring::Variant(_, _, terms) => {
-            let payload = value.field(duka_shared::constants::csugar::ENUM_VAUE);
+            let payload = value.field(duka_shared::constants::csugar::ENUM_VALUE);
             for term in terms.iter() {
                 bind_term(term, payload.as_ref(), out);
             }
@@ -66,25 +66,25 @@ fn bind_into(pattern: &Destructuring, value: &Type, out: &mut Vec<Bind>) {
 /// `array` has one element type rather than a shape, and every name in an array
 /// pattern is told it, which is the only thing an array of them can say.
 fn at_index(value: &Type, idx: usize) -> Option<Type> {
-    match value {
-        Type::TypeTuple(items, rest) => {
+    match &(value).kind {
+        TypeKind::Tuple(items, rest) => {
             items.get(idx).cloned().or_else(|| rest.as_deref().cloned())
         }
-        Type::Array(Some(inner)) => Some((**inner).clone()),
+        TypeKind::Array(Some(inner)) => Some((**inner).clone()),
         _ => None,
     }
 }
 
 /// What is left of the value once `consumed` places have been read.
 fn at_rest(value: &Type, consumed: usize) -> Option<Type> {
-    match value {
-        Type::TypeTuple(items, rest) => {
+    match &(value).kind {
+        TypeKind::Tuple(items, rest) => {
             let tail: Vec<Type> = items.iter().skip(consumed).cloned().collect();
             (rest.is_some() && items.len() > consumed || !tail.is_empty())
                 .then_some(Type::TypeTuple(tail, rest.clone()))
         }
         // one element type is the same however much of it is taken
-        Type::Array(Some(inner)) => Some(Type::Array(Some(inner.clone()))),
+        TypeKind::Array(Some(inner)) => Some(Type::Array(Some(inner.clone()))),
         _ => None,
     }
 }

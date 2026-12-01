@@ -17,26 +17,30 @@ return p
 "#,
     )
     .unwrap();
-    assert!(simple_run(
-        r#"
+    assert!(
+        simple_run(
+            r#"
 type Wide = int & where(> 0)
 type Narrow = int & where(> 5)
 type Proof = IsSubType(Wide, Narrow)
 local p: Proof = true
 return p
 "#,
-    )
-    .is_err());
-    assert!(simple_run(
-        r#"
+        )
+        .is_err()
+    );
+    assert!(
+        simple_run(
+            r#"
 type Narrow = int & where(> 5)
 type Wide = int & where(> 0)
 type Proof = IsSubType(Narrow, Wide)
 local p: Proof = false
 return p
 "#,
-    )
-    .is_err());
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -197,13 +201,27 @@ fn patterns_check_values_inside_containers() {
 
 #[test]
 fn quantifiers_check_container_elements() {
-    simple_run("type AllPos = array<int> & where(forall > 0)\nlocal a: AllPos = [1, 2, 3]\n").unwrap();
-    assert!(simple_run("type AllPos = array<int> & where(forall > 0)\nlocal a: AllPos = [1, -2, 3]\n").is_err());
-    simple_run("type HasBig = array<int> & where(exists > 100)\nlocal a: HasBig = [1, 200, 3]\n").unwrap();
-    assert!(simple_run("type HasBig = array<int> & where(exists > 100)\nlocal a: HasBig = [1, 2, 3]\n").is_err());
+    simple_run("type AllPos = array<int> & where(forall > 0)\nlocal a: AllPos = [1, 2, 3]\n")
+        .unwrap();
+    assert!(
+        simple_run("type AllPos = array<int> & where(forall > 0)\nlocal a: AllPos = [1, -2, 3]\n")
+            .is_err()
+    );
+    simple_run("type HasBig = array<int> & where(exists > 100)\nlocal a: HasBig = [1, 200, 3]\n")
+        .unwrap();
+    assert!(
+        simple_run("type HasBig = array<int> & where(exists > 100)\nlocal a: HasBig = [1, 2, 3]\n")
+            .is_err()
+    );
     simple_run("type AllPos = array<int> & where(forall > 0)\nlocal a: AllPos = []\n").unwrap();
-    assert!(simple_run("type HasBig = array<int> & where(exists > 100)\nlocal a: HasBig = []\n").is_err());
-    simple_run("type Bounded = array<int> & where(forall (> 0 and < 10))\nlocal a: Bounded = [1, 2, 3]\n").unwrap();
+    assert!(
+        simple_run("type HasBig = array<int> & where(exists > 100)\nlocal a: HasBig = []\n")
+            .is_err()
+    );
+    simple_run(
+        "type Bounded = array<int> & where(forall (> 0 and < 10))\nlocal a: Bounded = [1, 2, 3]\n",
+    )
+    .unwrap();
     assert!(simple_run("type Bounded = array<int> & where(forall (> 0 and < 10))\nlocal a: Bounded = [1, 20, 3]\n").is_err());
     simple_run("type AllPos = [int] & where(forall > 0)\nlocal a: AllPos = [1, 2]\n").unwrap();
 }
@@ -331,15 +349,17 @@ open(70000)
 
 #[test]
 fn a_where_inclusive_range_accepts_both_bounds() {
-    let src = |v: i32| format!(
-        r#"
+    let src = |v: i32| {
+        format!(
+            r#"
 type Port = int & where(1..=3)
 function open(p: Port): int
     return 1
 end
 return open({v})
 "#
-    );
+        )
+    };
     simple_run(&src(1)).unwrap();
     simple_run(&src(3)).unwrap();
     assert!(simple_run(&src(4)).is_err());
@@ -369,15 +389,17 @@ fn mixed_numeric_predicates_are_not_dropped() {
 
 #[test]
 fn a_where_or_pattern_accepts_either_branch() {
-    let src = |v: i32| format!(
-        r#"
+    let src = |v: i32| {
+        format!(
+            r#"
 type Port = int & where(< 0 or > 100)
 function open(p: Port): int
     return 1
 end
 return open({v})
 "#
-    );
+        )
+    };
     simple_run(&src(-1)).unwrap();
     simple_run(&src(101)).unwrap();
     assert!(simple_run(&src(50)).is_err());
@@ -385,15 +407,17 @@ return open({v})
 
 #[test]
 fn a_where_not_pattern_inverts_a_predicate() {
-    let src = |v: i32| format!(
-        r#"
+    let src = |v: i32| {
+        format!(
+            r#"
 type Port = int & where(not 0)
 function open(p: Port): int
     return 1
 end
 return open({v})
 "#
-    );
+        )
+    };
     simple_run(&src(1)).unwrap();
     assert!(simple_run(&src(0)).is_err());
 }

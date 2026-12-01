@@ -13,7 +13,10 @@ use crate::{
 };
 use duka_shared::{
     constants::{catt, ccallish, cpar, ctype},
-    dtype::{CmpOp, FunctionKind, FunctionType, Kind, KindShape, NoExt, Quant, Type, self_marker},
+    dtype::{
+        CmpOp, DukaType, FunctionKind, FunctionType, Kind, KindShape, NoExt, Quant, Type, TypeKind,
+        self_marker,
+    },
     effects::EffectSet,
     errors::Span,
     types::{BinOp, LogicDatabase, LogicOp, Pipeline, SourceInfo, Spanned, SysCall, UnOp},
@@ -418,7 +421,11 @@ pub enum Destructuring {
     Name(Name),
     Table(Box<[DestructingTableTerm]>),
     Array(Box<[DestructingTerm]>),
-    Variant(#[nonvisiting] Path, #[nonvisiting] Box<[TypeDesc]>, Box<[DestructingTerm]>),
+    Variant(
+        #[nonvisiting] Path,
+        #[nonvisiting] Box<[TypeDesc]>,
+        Box<[DestructingTerm]>,
+    ),
 }
 
 impl Display for Destructuring {
@@ -585,7 +592,11 @@ pub enum PatternTerm {
 
     /// `Array(inner)`, `Table(k, v)` (type-context only)
     Type(#[nonvisiting] Name, Box<[PatternTerm]>),
-    Variant(#[nonvisiting] Path, #[nonvisiting] Box<[TypeDesc]>, Box<[PatternTerm]>),
+    Variant(
+        #[nonvisiting] Path,
+        #[nonvisiting] Box<[TypeDesc]>,
+        Box<[PatternTerm]>,
+    ),
 }
 
 #[derive(Debug, PartialEq, Clone, Visitor, VisitorMut, SpanMut, Serialize, Deserialize)]
@@ -818,6 +829,18 @@ pub struct TypeParam(
     /// if it prefers literal
     pub bool,
 );
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, Serialize, Deserialize, SpanMut)]
+pub enum TypeParamBehaviour {
+    #[default]
+    Default,
+    /// <const T>
+    Const,
+    /// <in T>
+    In,
+    /// <out T>
+    Out,
+}
 
 /// This type parameter can be a fixed one, var_arg (many)
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, Serialize, Deserialize, SpanMut)]
@@ -1192,9 +1215,12 @@ pub fn type_access(
     // `.name` and `[i]` are the two ways to read past something, and they are one
     // suffix in the path either way. Which one it is has to survive: a dot is a
     // name and a bracket is an expression, and the reader treats them differently.
-    let suffix = match &member {
-        TypeDesc::Pure(Type::Literal(ConstValue::String(name))) => {
-            PathSuffix::Dot((String::from_utf8_lossy(name).into_owned(), span))
+    let suffix = match &(member) {
+        TypeDesc::Pure(DukaType {
+            kind: TypeKind::Literal(ConstValue::String(name)),
+            ..
+        }) => {
+            PathSuffix::Dot((String::from_utf8_lossy(&name).into_owned(), span))
         }
         other => PathSuffix::Index(Box::new(Node(NodeKind::TypeLit(other.clone()), span))),
     };
@@ -1384,7 +1410,7 @@ impl TypeDesc {
         match self {
             Self::AnyTypeKind(_) => Some(Kind::AnyType),
             Self::ConstLitKind(Some(cl), _) => match &**cl {
-                Self::Pure(ty) => Some(Kind::LiteralType(ty.clone())),
+                Self::Pure(ty) => Some(Kind::LiteralType(ty.clone().into())),
                 _ => None,
             },
             Self::FnLit(params, body) => {
@@ -1402,7 +1428,7 @@ impl TypeDesc {
                     .map(|r| {
                         r.tys
                             .iter()
-                            .map(|t| t.kind_of().unwrap_or(Kind::OfType(t.as_type())))
+                            .map(|t| t.kind_of().unwrap_or(Kind::OfType(t.as_type().into())))
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_else(|| {
@@ -1413,9 +1439,9 @@ impl TypeDesc {
                                 .map_or(Kind::AnyType, |stmt| match &stmt.0 {
                                     NodeKind::Return(vals, _) => {
                                         vals.first().map_or(Kind::AnyType, |v| match &v.0 {
-                                            NodeKind::TypeLit(t) => {
-                                                t.kind_of().unwrap_or(Kind::OfType(t.as_type()))
-                                            }
+                                            NodeKind::TypeLit(t) => t
+                                                .kind_of()
+                                                .unwrap_or(Kind::OfType(t.as_type().into())),
                                             _ => Kind::AnyType,
                                         })
                                     }
@@ -1439,7 +1465,7 @@ impl TypeDesc {
                     })
                     .collect(),
             )),
-            Self::Pure(ty) => Some(Kind::OfType(ty.clone())),
+            Self::Pure(ty) => Some(Kind::OfType(ty.clone().into())),
             _ => None,
         }
     }
@@ -1720,8 +1746,8 @@ impl TypeDesc {
     /// true: a function is a signature whose members still lower, whatever
     /// the reader already knows about them.
     pub fn from_type(t: Type) -> TypeDesc {
-        match t {
-            Type::Function(ft) => TypeDesc::Function(ft.map(|ft| FunctionSig {
+        match &(t).kind {
+            TypeKind::Function(ft) => TypeDesc::Function(ft.clone().map(|ft| FunctionSig {
                 params: ft.params.into_iter().map(TypeDesc::from_type).collect(),
                 var_arg: ft.var_arg,
                 returns: ft.returns.into_iter().map(TypeDesc::from_type).collect(),
@@ -1729,7 +1755,7 @@ impl TypeDesc {
                 return_var_arg_bind: ft.return_var_arg_bind.map(|n| (n.to_string(), Span::EMPTY)),
                 effects: ft.effects,
             })),
-            t => TypeDesc::Pure(t),
+            _ => TypeDesc::Pure(t.clone()),
         }
     }
 }

@@ -16,7 +16,7 @@ use duka_lib::duka_frontend::analyzer::{
 use duka_lib::duka_frontend::lexer::token::TokenKind;
 use duka_lib::duka_shared::constants::{ccallish, cgen, cpar, csugar, ctype};
 use duka_lib::duka_shared::{
-    dtype::{FunctionType, Type},
+    dtype::{FunctionType, Type, TypeKind},
     effects::EffectSet,
     errors::Span,
     types::SourceName,
@@ -1531,7 +1531,7 @@ impl Backend {
 
         if let Some(ty) = analysis.scope.type_at_span.get(span) {
             let name = ident_name(kind).unwrap_or_default();
-            if let Type::Enum { id, .. } = ty.as_ref() {
+            if let TypeKind::Enum { id, .. } = &ty.kind {
                 if let Some((en, variant)) = member_base(analysis, *span)
                     .and_then(|base| enum_named(analysis, &base))
                     .and_then(|en| {
@@ -2048,8 +2048,8 @@ impl Backend {
                             }
                             None => match path_resolved(analysis, &base).and_then(|r| r.structured)
                             {
-                                Some(ty) => match ty.as_ref() {
-                                    Type::UserData { name, .. } => userdata_members_inner(
+                                Some(ty) => match &ty.kind {
+                                    TypeKind::UserData { name, .. } => userdata_members_inner(
                                         analysis,
                                         &ty,
                                         analysis.scope.userdata_types.contains_key(name.as_ref()),
@@ -3486,9 +3486,9 @@ fn member_or_name(analysis: &compile::DocAnalysis, span: Span) -> String {
 }
 
 fn as_function(ty: &Type) -> Option<&duka_lib::duka_shared::dtype::FunctionType> {
-    match ty {
-        Type::Function(Some(ft)) => Some(ft),
-        Type::Union(ts) => ts.iter().find_map(|t| as_function(t)),
+    match &ty.kind {
+        TypeKind::Function(Some(ft)) => Some(ft),
+        TypeKind::Union(ts) => ts.iter().find_map(|t| as_function(t)),
         _ => None,
     }
 }
@@ -4200,8 +4200,8 @@ fn enum_variant_items(en: &EnumType) -> Vec<CompletionItem> {
 }
 
 fn strip_receiver(ty: &Type) -> String {
-    match ty {
-        Type::Function(Some(ft)) => Type::Function(Some(FunctionType {
+    match &ty.kind {
+        TypeKind::Function(Some(ft)) => Type::Function(Some(FunctionType {
             params: ft.params.iter().skip(1).cloned().collect(),
             required_params: ft.required_params.map(|n| n.saturating_sub(1)),
             ..ft.clone()
@@ -4220,20 +4220,20 @@ fn userdata_members_inner(
     ty: &Type,
     include_static: bool,
 ) -> Vec<(String, String)> {
-    let ty = match ty {
-        Type::Union(parts) => parts
+    let ty = match &ty.kind {
+        TypeKind::Union(parts) => parts
             .iter()
-            .find(|p| matches!(p, Type::UserData { .. }))
+            .find(|p| matches!(p.kind, TypeKind::UserData { .. }))
             .unwrap_or(ty),
-        other => other,
+        _ => ty,
     };
-    let Type::UserData { name, mt } = ty else {
+    let TypeKind::UserData { name, mt } = &ty.kind else {
         return Vec::new();
     };
     let mut out = Vec::new();
     let mt_fields: &[(duka_lib::duka_shared::value::ConstValue, Box<Type>)] =
-        match mt.as_deref().map(Type::base) {
-            Some(Type::TypeTable(fields, _)) => fields,
+        match mt.as_deref().map(|t| &t.kind) {
+            Some(TypeKind::Record(fields, _)) => fields,
             _ => &[],
         };
     for (key, value) in mt_fields {
@@ -4353,7 +4353,9 @@ fn type_fn_signature(
             return normalized.to_string();
         }
         let resolved = normalized.as_type();
-        if matches!(resolved, Type::Any) && !matches!(&normalized, TypeDesc::Pure(Type::Any)) {
+        if resolved.kind == TypeKind::Any
+            && !matches!(&normalized, TypeDesc::Pure(t) if t.kind == TypeKind::Any)
+        {
             normalized.to_string()
         } else {
             resolved.to_string()
@@ -4665,7 +4667,12 @@ fn symbol_hover(
         && let Some(en) = enum_named(analysis, &pv.enum_name)
     {
         let detail = variant_detail_named(en, &pv.variant);
-        return Some(convert::to_member_hover(text, token, &pv.enum_name, &detail));
+        return Some(convert::to_member_hover(
+            text,
+            token,
+            &pv.enum_name,
+            &detail,
+        ));
     }
 
     // A variant written in its own declaration reaches here as the function
@@ -4796,8 +4803,9 @@ fn symbol_hover(
                     ft.type_vars = [].into();
                     if let Some(solution) = &solution {
                         let viewed = Type::Function(Some(ft.clone()));
-                        ft = match solution.substitute(&viewed) {
-                            Type::Function(Some(substituted)) => substituted,
+                        let substituted = solution.substitute(&viewed);
+                        ft = match substituted.kind {
+                            TypeKind::Function(Some(substituted)) => substituted,
                             _ => ft,
                         };
                         ft.type_vars = [].into();
@@ -4842,8 +4850,10 @@ fn symbol_hover(
             hover
         }
         SymbolType::Variable | SymbolType::Constant(_) => {
-            if let Some(Type::TypeTable(fields, _)) = symbol.ty.as_deref()
-                && let Some(Type::Enum { id, .. }) = fields.first().map(|(_, v)| v.as_ref())
+            if let Some(ty) = symbol.ty.as_deref()
+                && let TypeKind::Record(fields, _) = &ty.kind
+                && let Some(first) = fields.first().map(|(_, v)| v.as_ref())
+                && let TypeKind::Enum { id, .. } = &first.kind
             {
                 let card = enum_card(analysis.scope.enums.get(*id), name);
                 return Some(convert::to_markup_hover(text, token, &card.render()));
@@ -4863,7 +4873,9 @@ fn symbol_hover(
                 None => name.to_string(),
             };
             let mut card = Card::new().signature(signature);
-            if let Some(ty @ Type::UserData { .. }) = symbol.ty.as_deref() {
+            if let Some(ty) = symbol.ty.as_deref()
+                && matches!(ty.kind, TypeKind::UserData { .. })
+            {
                 let members = userdata_members(analysis, ty);
                 if !members.is_empty() {
                     let body = members
@@ -5176,11 +5188,11 @@ fn type_definition_location(
     uri: &Url,
     ty: &Type,
 ) -> Option<Location> {
-    match ty {
-        Type::Union(items) => items
+    match &ty.kind {
+        TypeKind::Union(items) => items
             .iter()
             .find_map(|item| type_definition_location(analysis, text, uri, item)),
-        Type::Object { id, module, .. } => match module {
+        TypeKind::Object { id, module, .. } => match module {
             None => {
                 let class = analysis.scope.objects.get(*id)?;
                 Some(Location {
@@ -5209,9 +5221,9 @@ fn class_table<'a>(
     analysis: &'a compile::DocAnalysis,
     ty: &Type,
 ) -> Option<(&'a ObjectType, &'a [ObjectType])> {
-    match ty {
-        Type::Union(ts) => ts.iter().find_map(|t| class_table(analysis, t)),
-        Type::Object { id, module, .. } => match module {
+    match &ty.kind {
+        TypeKind::Union(ts) => ts.iter().find_map(|t| class_table(analysis, t)),
+        TypeKind::Object { id, module, .. } => match module {
             None => Some((analysis.scope.objects.get(*id)?, &analysis.scope.objects)),
             Some(key) => {
                 let m = analysis.scope.modules.get(key.as_ref())?;
@@ -5265,8 +5277,8 @@ fn path_resolved(analysis: &compile::DocAnalysis, path: &str) -> Option<Resolved
 /// The type of a named field, looking through a union so a nilable record still
 /// answers with the field its non-nil arm carries.
 fn field_through(ty: &Type, name: &str) -> Option<Type> {
-    match ty {
-        Type::Union(items) => items.iter().find_map(|item| field_through(item, name)),
+    match &ty.kind {
+        TypeKind::Union(items) => items.iter().find_map(|item| field_through(item, name)),
         _ => ty.field(name),
     }
 }
@@ -7661,7 +7673,10 @@ return #who
             .lookup_unambiguous("bv")
             .and_then(|s| s.ty.as_deref().map(|t| t.to_string()))
             .unwrap_or_default();
-        assert_eq!(ty, "enum SSS<string>", "upcast should keep the argument, got {ty}");
+        assert_eq!(
+            ty, "enum SSS<string>",
+            "upcast should keep the argument, got {ty}"
+        );
     }
 
     #[test]
@@ -7714,9 +7729,8 @@ end
 
     #[test]
     fn a_variant_value_keeps_its_variant_in_its_type() {
-        let analysis = analyze(
-            "enum E\n Ok(int),\n Err(string)\nend\nlocal e = E.Ok(1)\nreturn 1\n",
-        );
+        let analysis =
+            analyze("enum E\n Ok(int),\n Err(string)\nend\nlocal e = E.Ok(1)\nreturn 1\n");
         let ty = analysis
             .scope
             .symbols
@@ -7828,12 +7842,12 @@ return 1
         let analysis = analyze(src);
         let ty = path_type(&analysis, "Color").expect("a type for the enum");
         assert!(
-            matches!(ty.as_ref(), Type::Object { name, .. } if name.as_ref() == "Color"),
+            matches!(&ty.kind, TypeKind::Object { name, .. } if name.as_ref() == "Color"),
             "an object-style enum must be an object type, got {ty}"
         );
         let value = path_type(&analysis, "background_color").expect("the inferred type");
         assert!(
-            matches!(value.as_ref(), Type::Object { name, .. } if name.as_ref() == "Color"),
+            matches!(&value.kind, TypeKind::Object { name, .. } if name.as_ref() == "Color"),
             "Color.Red must be Color, not a table: {value}"
         );
     }
@@ -8316,14 +8330,14 @@ return 1
         assert!(
             class_table(
                 &analysis,
-                &Type::Object {
-                    id: 0,
-                    name: "Point".into(),
-                    base: None,
-                    args: [].into(),
-                    module: Some("not-a-module".into()),
-                    mt: None,
-                }
+                &Type::Object(
+                    0,
+                    "Point".into(),
+                    None,
+                    [].into(),
+                    Some("not-a-module".into()),
+                    None,
+                )
             )
             .is_none(),
             "a class whose module is not loaded is not a class here"
@@ -8811,13 +8825,13 @@ return 1
         let analysis = analyze(text);
         let x = symbol_of(text, &analysis, "x: int");
         assert!(
-            matches!(x.symbol_type, SymbolType::Parameter(Type::Int)),
+            matches!(&x.symbol_type, SymbolType::Parameter(t) if t.kind == TypeKind::Int),
             "{:?}",
             x.symbol_type
         );
         let y = symbol_of(text, &analysis, "y)");
         assert!(
-            matches!(y.symbol_type, SymbolType::Parameter(Type::Any)),
+            matches!(&y.symbol_type, SymbolType::Parameter(t) if t.kind == TypeKind::Any),
             "{:?}",
             y.symbol_type
         );

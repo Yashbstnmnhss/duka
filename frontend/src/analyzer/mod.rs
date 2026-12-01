@@ -1,21 +1,70 @@
 macro_rules! tv {
     ($($t:tt)*) => {
-        ::duka_shared::dtype::Ty::Ext(crate::analyzer::tyval::TypeLeaf::Final($($t)*))
+        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Final($($t)*))
     };
 }
 macro_rules! closure {
     ($($t:tt)*) => {
-        ::duka_shared::dtype::Ty::Ext(crate::analyzer::tyval::TypeLeaf::Closure($($t)*))
+        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Closure($($t)*))
     };
 }
 macro_rules! constraints {
     ($($t:tt)*) => {
-        ::duka_shared::dtype::Ty::Ext(crate::analyzer::tyval::TypeLeaf::Constraints($($t)*))
+        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Constraints($($t)*))
     };
 }
 macro_rules! tagged {
     ($($t:tt)*) => {
-        ::duka_shared::dtype::Ty::Ext(crate::analyzer::tyval::TypeLeaf::Tagged { $($t)* })
+        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Tagged { $($t)* })
+    };
+}
+macro_rules! tvp {
+    (TypeKind::Ext($($t:tt)*)) => {
+        ::duka_shared::dtype::TypeKind::Ext($($t)*)
+    };
+    (TypeKind::Literal($p:pat)) => {
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(
+            ::duka_shared::dtype::DukaType { kind: ::duka_shared::dtype::TypeKind::Literal($p), .. }
+        ))
+    };
+    (TypeKind::Tuple($($p:tt)*)) => {
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(
+            ::duka_shared::dtype::DukaType { kind: ::duka_shared::dtype::TypeKind::Tuple($($p)*), .. }
+        ))
+    };
+    (TypeKind::Record($($p:tt)*)) => {
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(
+            ::duka_shared::dtype::DukaType { kind: ::duka_shared::dtype::TypeKind::Record($($p)*), .. }
+        ))
+    };
+    (TypeKind::Union($($p:tt)*)) => {
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(
+            ::duka_shared::dtype::DukaType { kind: ::duka_shared::dtype::TypeKind::Union($($p)*), .. }
+        ))
+    };
+    (TypeKind::Object $($p:tt)*) => {
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(
+            ::duka_shared::dtype::DukaType { kind: ::duka_shared::dtype::TypeKind::Object $($p)*, .. }
+        ))
+    };
+    ($t:pat) => {
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final($t))
+    };
+}
+
+macro_rules! closurep {
+    ($($t:tt)*) => {
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Closure($($t)*))
+    };
+}
+macro_rules! constraintsp {
+    ($($t:tt)*) => {
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Constraints($($t)*))
+    };
+}
+macro_rules! taggedp {
+    ($($t:tt)*) => {
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Tagged { $($t)* })
     };
 }
 
@@ -122,8 +171,8 @@ use crate::{
 };
 
 pub use objects::{
-    DeclaredTypeParam, EnumType, EnumVariantInfo, MethodLink, ObjectMember, ObjectMethod, PatternVariant,
-    ObjectType, declared_type_params,
+    DeclaredTypeParam, EnumType, EnumVariantInfo, MethodLink, ObjectMember, ObjectMethod,
+    ObjectType, PatternVariant, declared_type_params,
 };
 
 pub trait Visit {

@@ -62,7 +62,7 @@ fn impl_unpack(arr: RuntimeValue) -> Result<Vec<RuntimeValue>, DukaRuntimeError>
     name = "push",
     doc = "Push a value into array",
     type_params(T),
-    params(arr: array<T>, val: T)
+    params(arr: mutable(array<T>), val: T)
 )]
 fn impl_push(arr: RuntimeValue, val: RuntimeValue) -> Result<(), DukaRuntimeError> {
     let RuntimeValue::Array(a) = arr else {
@@ -75,7 +75,7 @@ fn impl_push(arr: RuntimeValue, val: RuntimeValue) -> Result<(), DukaRuntimeErro
 #[duka_builtin(
     name = "pop",
     doc = "Pop a value from array",
-    params(arr: array<T>),
+    params(arr: mutable(array<T>)),
     type_params(T),
     returns(T)
 )]
@@ -117,7 +117,7 @@ fn impl_len(arr: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     name = "insert",
     doc = "Insert value at given index in array",
     type_params(T),
-    params(arr: array<T>, index: int, value: T),
+    params(arr: mutable(array<T>), index: int, value: T),
     returns(array<T>)
 )]
 fn impl_insert(
@@ -144,7 +144,7 @@ fn impl_insert(
     name = "remove",
     doc = "Remove target value at given index in array",
     type_params(T),
-    params(arr: array<T>, index: int),
+    params(arr: mutable(array<T>), index: int),
     returns(array<T>)
 )]
 fn impl_remove(arr: RuntimeValue, index: DukaInt) -> Result<RuntimeValue, DukaRuntimeError> {
@@ -166,7 +166,7 @@ fn impl_remove(arr: RuntimeValue, index: DukaInt) -> Result<RuntimeValue, DukaRu
     doc = "Sort array",
     type_params(T),
     params(
-        arr: array<T>,
+        arr: mutable(array<T>),
         cmp: (fn(T, T) -> int)? = RuntimeValue::Nil,
         @default = "nil",
         @doc = "This function should return an integer, for `< 0` represents less, `> 0` represents greater and `= 0` represents equal (and other situations)"

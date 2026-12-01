@@ -1036,22 +1036,22 @@ name = "pkg2"
     }
 
     fn pattern_has(ty: &Type, n: DukaFloat) -> bool {
-        match ty {
-            Type::Pattern(p) => match &p.pred {
+        match ty.pattern() {
+            Some(p) => match &p.pred {
                 duka_shared::dtype::Pred::Num(pred) => pred.contains(&DukaFloatWrapper::from(n)),
                 _ => false,
             },
-            _ => false,
+            None => false,
         }
     }
 
     fn pattern_has_int(ty: &Type, n: DukaInt) -> bool {
-        match ty {
-            Type::Pattern(p) => match &p.pred {
+        match ty.pattern() {
+            Some(p) => match &p.pred {
                 duka_shared::dtype::Pred::Int(pred) => pred.contains(&n),
                 _ => false,
             },
-            _ => false,
+            None => false,
         }
     }
 
@@ -1097,7 +1097,10 @@ name = "pkg2"
         );
         assert!(!errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
         let y = symbol_of(&analysis, "y").unwrap();
-        assert!(matches!(y.ty.as_deref(), Some(Type::Float)));
+        assert!(
+            y.ty.as_deref()
+                .is_some_and(|t| t.kind == duka_shared::dtype::TypeKind::Float)
+        );
     }
 
     #[test]

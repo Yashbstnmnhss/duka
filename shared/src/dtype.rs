@@ -18,122 +18,30 @@ use crate::{
     value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt},
 };
 
-/// The container skeleton both contexts (value-context & type-context) are built from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default, Info)]
-#[shy]
-pub enum Ty<L> {
-    /* Real Type */
-    #[tag(literal)]
-    #[tag(pure)]
-    Nil,
-    #[tag(pure)]
-    #[tag(basic)]
-    Bool,
-    #[tag(pure)]
-    #[tag(basic)]
-    #[tag(numeric)]
-    Int,
-    #[tag(pure)]
-    #[tag(basic)]
-    #[tag(numeric)]
-    Float,
-    #[tag(pure)]
-    #[tag(basic)]
-    String,
-    #[tag(pure)]
-    #[tag(array_like)]
-    Array(Option<Box<Ty<L>>>),
-    #[tag(pure)]
-    #[tag(table_like)]
-    /// key/value types, plus the metatable type `set_metatable` attached
-    Table(Option<Box<Ty<L>>>, Option<Box<Ty<L>>>, Option<Box<Ty<L>>>),
-    #[tag(table_like)]
-    Object {
-        id: ObjectId,
-        name: Box<str>,
-        base: Option<ObjectId>,
-        args: Box<[Ty<L>]>,
-        module: Option<Box<str>>,
-        /// metatable attached to the class table itself, not to instances
-        mt: Option<Box<Ty<L>>>,
-    },
-    #[tag(table_like)]
-    Enum {
-        id: EnumId,
-        name: Box<str>,
-        args: Box<[Ty<L>]>,
-        module: Option<Box<str>>,
-        variant: Option<Box<str>>,
-    },
-    // A pure function with pure types, see TypeDesc::Function for not pure types
-    Function(Option<FunctionType>),
-    /// A coroutine handle.
-    ///
-    /// `spawn` hands one back and `go` takes one, so it is a thing of its own
-    /// rather than any of the things it carries.
-    #[tag(pure)]
-    #[tag(basic)]
-    Coroutine,
-    /// A userdata value: a payload the runtime owns.
-    ///
-    /// The name is what tells one userdata from another -- a file is not a
-    /// regular expression. An empty name means a userdata of any kind.
-    UserData {
-        name: Box<str>,
-        mt: Option<Box<Ty<L>>>,
-    },
-    /* Epyt Laer */
+impl<L: Display + PartialEq> Display for DukaType<L> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut rendered = render_type_kind(&self.kind);
+        for mark in &self.modifiers.marks {
+            rendered = match mark {
+                TypeMark::Brand(label) => format!("{rendered} {label}"),
+                TypeMark::Pattern(pred) => format!("{rendered} & {pred}"),
+            };
+        }
+        if let Some(readonly) = self.modifiers.readonly {
+            rendered = match readonly {
+                ReadonlyKind::Shallow => format!("readonly(shallow) {rendered}"),
+                ReadonlyKind::Deep => format!("readonly {rendered}"),
+                ReadonlyKind::Mutable => format!("mutable {rendered}"),
+            };
+        }
+        f.write_str(&rendered)
+    }
+}
 
-    /* Type Mode */
-    /// 值层泛型占位(泛型函数/对象体内的类型参数)
-    #[tag(inter)]
-    Param(Box<str>),
-    /// A type parameter of the enclosing signature, by index into its
-    /// `type_vars`. Bound by that list, so -- unlike `Param` -- it is part of a
-    /// final type rather than an evaluation intermediate.
-    #[tag(inter)]
-    Var(usize),
-    #[tag(literal)]
-    Literal(ConstValue),
-    /// `[type, type, type]`: a known prefix and an optional repeated tail.
-    /// `None` is a tuple of exactly its members; `Some(t)` is zero or more `t`
-    /// after them, which is what `[...t]` writes.
-    #[tag(array_like)]
-    TypeTuple(Vec<Ty<L>>, Option<Box<Ty<L>>>),
-    /// `{ literal: type }` key can be any ConstValue
-    #[tag(table_like)]
-    TypeTable(
-        Vec<(ConstValue, Box<Ty<L>>)>,
-        Option<Box<Ty<L>>>, /* metatable */
-    ),
-    Rec(Box<Ty<L>>),
-    /// A nominal label on any type
-    Brand(Box<Brand>),
-    Pattern(Box<Pattern>),
-    /* Edom Epyt */
-
-    /* Special */
-    #[default]
-    #[tag(pure)]
-    #[tag(top)]
-    Any,
-    #[tag(pure)]
-    #[tag(top)]
-    Unknown,
-    #[tag(pure)]
-    #[tag(bottom)]
-    Never,
-    Union(Box<[Ty<L>]>),
-    /// A structural type plus normalized modifiers.
-    ///
-    /// Brand, pattern and readonly are represented here instead of as nested
-    /// `Ty` variants. Legacy `Brand`/`Pattern` variants remain for migration.
-    Modified(Box<ModifiedType<L>>),
-    /// What this instantiation adds past the final world: the evaluator's own
-    /// intermediates (closures, placeholders). The value context cannot inhabit
-    /// it, so a `Type` can never hold one.
-    Ext(L),
-    /* Laiceps */
+impl<L: Display + PartialEq> Display for TypeKind<L> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&render_type_kind(self))
+    }
 }
 
 /// The structural identity of a type.
@@ -149,20 +57,24 @@ pub enum TypeKind<L> {
     Int,
     Float,
     String,
-    Array(Option<Box<Ty<L>>>),
-    Table(Option<Box<Ty<L>>>, Option<Box<Ty<L>>>, Option<Box<Ty<L>>>),
+    Array(Option<Box<DukaType<L>>>),
+    Table(
+        Option<Box<DukaType<L>>>,
+        Option<Box<DukaType<L>>>,
+        Option<Box<DukaType<L>>>,
+    ),
     Object {
         id: ObjectId,
         name: Box<str>,
         base: Option<ObjectId>,
-        args: Box<[Ty<L>]>,
+        args: Box<[DukaType<L>]>,
         module: Option<Box<str>>,
-        mt: Option<Box<Ty<L>>>,
+        mt: Option<Box<DukaType<L>>>,
     },
     Enum {
         id: EnumId,
         name: Box<str>,
-        args: Box<[Ty<L>]>,
+        args: Box<[DukaType<L>]>,
         module: Option<Box<str>>,
         variant: Option<Box<str>>,
     },
@@ -170,33 +82,42 @@ pub enum TypeKind<L> {
     Coroutine,
     UserData {
         name: Box<str>,
-        mt: Option<Box<Ty<L>>>,
+        mt: Option<Box<DukaType<L>>>,
     },
     Param(Box<str>),
     Var(usize),
     Literal(ConstValue),
-    Tuple(Vec<Ty<L>>, Option<Box<Ty<L>>>),
-    Record(Vec<(ConstValue, Box<Ty<L>>)>, Option<Box<Ty<L>>>),
-    Recursive(Box<Ty<L>>),
-    Union(Box<[Ty<L>]>),
+    Tuple(Vec<DukaType<L>>, Option<Box<DukaType<L>>>),
+    Record(
+        Vec<(ConstValue, Box<DukaType<L>>)>,
+        Option<Box<DukaType<L>>>,
+    ),
+    Recursive(Box<DukaType<L>>),
+    Union(Box<[DukaType<L>]>),
     Any,
     Unknown,
     Never,
     Ext(L),
 }
 
+/// 类型的可变性
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Info)]
 pub enum ReadonlyKind {
     Shallow,
     Deep,
+    Mutable,
 }
 
+/// 类型的标注
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Info)]
 pub enum TypeMark {
+    /// 类型标签: 包括普通标签和量纲标签
     Brand(Label),
+    /// 精炼类型: where规定的具体谓词
     Pattern(Pred),
 }
 
+/// 类型的可空性, 即对nil的接纳程度
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Info)]
 pub enum Nilability {
     Unknown,
@@ -231,242 +152,229 @@ impl TypeModifiers {
     }
 }
 
-/// Canonical representation for a structural type with modifiers.
+/// A type consists of a structural kind and orthogonal modifiers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ModifiedType<L> {
+pub struct DukaType<L> {
     pub kind: TypeKind<L>,
     pub modifiers: TypeModifiers,
 }
 
-impl<L: Clone> TypeKind<L> {
-    pub fn to_type(&self) -> Ty<L> {
-        match self {
-            TypeKind::Nil => Ty::Nil,
-            TypeKind::Bool => Ty::Bool,
-            TypeKind::Int => Ty::Int,
-            TypeKind::Float => Ty::Float,
-            TypeKind::String => Ty::String,
-            TypeKind::Array(inner) => Ty::Array(inner.clone()),
-            TypeKind::Table(k, v, mt) => Ty::Table(k.clone(), v.clone(), mt.clone()),
-            TypeKind::Object {
-                id,
-                name,
-                base,
-                args,
-                module,
-                mt,
-            } => Ty::Object {
-                id: *id,
-                name: name.clone(),
-                base: *base,
-                args: args.clone(),
-                module: module.clone(),
-                mt: mt.clone(),
-            },
-            TypeKind::Enum {
-                id,
-                name,
-                args,
-                module,
-                variant,
-            } => Ty::Enum {
-                id: *id,
-                name: name.clone(),
-                args: args.clone(),
-                module: module.clone(),
-                variant: variant.clone(),
-            },
-            TypeKind::Function(ft) => Ty::Function(ft.clone()),
-            TypeKind::Coroutine => Ty::Coroutine,
-            TypeKind::UserData { name, mt } => Ty::UserData {
-                name: name.clone(),
-                mt: mt.clone(),
-            },
-            TypeKind::Param(name) => Ty::Param(name.clone()),
-            TypeKind::Var(index) => Ty::Var(*index),
-            TypeKind::Literal(value) => Ty::Literal(value.clone()),
-            TypeKind::Tuple(items, rest) => Ty::TypeTuple(items.clone(), rest.clone()),
-            TypeKind::Record(fields, mt) => Ty::TypeTable(fields.clone(), mt.clone()),
-            TypeKind::Recursive(inner) => Ty::Rec(inner.clone()),
-            TypeKind::Union(items) => Ty::Union(items.clone()),
-            TypeKind::Any => Ty::Any,
-            TypeKind::Unknown => Ty::Unknown,
-            TypeKind::Never => Ty::Never,
-            TypeKind::Ext(ext) => Ty::Ext(ext.clone()),
+impl<L> Default for DukaType<L> {
+    fn default() -> Self {
+        Self {
+            kind: TypeKind::Any,
+            modifiers: TypeModifiers::default(),
         }
     }
 }
 
-impl ModifiedType<NoExt> {
-    pub fn to_type(&self) -> Type {
-        let mut ty = self.kind.to_type();
-        for mark in &self.modifiers.marks {
-            ty = match mark {
-                TypeMark::Brand(label) => Ty::Brand(Box::new(Brand {
-                    base: ty,
-                    label: label.clone(),
-                })),
-                TypeMark::Pattern(pred) => Ty::Pattern(Box::new(Pattern {
-                    base: ty,
-                    pred: pred.clone(),
-                })),
-            };
+#[allow(non_upper_case_globals)]
+impl<L: Clone> DukaType<L> {
+    pub const Nil: Self = Self::bare(TypeKind::Nil);
+    pub const Bool: Self = Self::bare(TypeKind::Bool);
+    pub const Int: Self = Self::bare(TypeKind::Int);
+    pub const Float: Self = Self::bare(TypeKind::Float);
+    pub const String: Self = Self::bare(TypeKind::String);
+    pub const Coroutine: Self = Self::bare(TypeKind::Coroutine);
+    pub const Any: Self = Self::bare(TypeKind::Any);
+    pub const Unknown: Self = Self::bare(TypeKind::Unknown);
+    pub const Never: Self = Self::bare(TypeKind::Never);
+
+    const fn bare(kind: TypeKind<L>) -> Self {
+        Self {
+            kind,
+            modifiers: TypeModifiers {
+                readonly: None,
+                nilability: None,
+                marks: Vec::new(),
+            },
         }
+    }
+
+    #[inline(always)]
+    pub const fn new(kind: TypeKind<L>) -> Self {
+        Self::bare(kind)
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn Array(inner: Option<Box<Self>>) -> Self {
+        Self::new(TypeKind::Array(inner))
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn Table(
+        key: Option<Box<Self>>,
+        value: Option<Box<Self>>,
+        metatable: Option<Box<Self>>,
+    ) -> Self {
+        Self::new(TypeKind::Table(key, value, metatable))
+    }
+
+    #[allow(non_snake_case)]
+    #[inline(always)]
+    pub const fn Object(
+        id: ObjectId,
+        name: Box<str>,
+        base: Option<ObjectId>,
+        args: Box<[Self]>,
+        module: Option<Box<str>>,
+        mt: Option<Box<Self>>,
+    ) -> Self {
+        Self::new(TypeKind::Object {
+            id,
+            name,
+            base,
+            args,
+            module,
+            mt,
+        })
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn Enum(
+        id: EnumId,
+        name: Box<str>,
+        args: Box<[Self]>,
+        module: Option<Box<str>>,
+        variant: Option<Box<str>>,
+    ) -> Self {
+        Self::new(TypeKind::Enum {
+            id,
+            name,
+            args,
+            module,
+            variant,
+        })
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn Function(function: Option<FunctionType>) -> Self {
+        Self::new(TypeKind::Function(function))
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn UserData(name: Box<str>, mt: Option<Box<Self>>) -> Self {
+        Self::new(TypeKind::UserData { name, mt })
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn Param(name: Box<str>) -> Self {
+        Self::new(TypeKind::Param(name))
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn Var(index: usize) -> Self {
+        Self::new(TypeKind::Var(index))
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn Literal(value: ConstValue) -> Self {
+        Self::new(TypeKind::Literal(value))
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn TypeTuple(items: Vec<Self>, rest: Option<Box<Self>>) -> Self {
+        Self::new(TypeKind::Tuple(items, rest))
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn TypeTable(
+        fields: Vec<(ConstValue, Box<Self>)>,
+        metatable: Option<Box<Self>>,
+    ) -> Self {
+        Self::new(TypeKind::Record(fields, metatable))
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn Rec(inner: Box<Self>) -> Self {
+        Self::new(TypeKind::Recursive(inner))
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn Union(items: Box<[Self]>) -> Self {
+        Self::new(TypeKind::Union(items))
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub fn Modified(modified: Box<Self>) -> Self {
+        *modified
+    }
+
+    #[inline(always)]
+    #[allow(non_snake_case)]
+    pub const fn Ext(ext: L) -> Self {
+        Self::new(TypeKind::Ext(ext))
+    }
+
+    pub fn readonly(mut self, kind: ReadonlyKind) -> Self {
+        self.modifiers.readonly = Some(kind);
+        self
+    }
+}
+
+impl DukaType<NoExt> {
+    #[allow(non_snake_case)]
+    pub fn Brand(brand: Box<Brand>) -> Self {
+        let mut ty = brand.base.clone();
+        ty.modifiers.push_mark(TypeMark::Brand(brand.label.clone()));
         ty
     }
 
+    #[allow(non_snake_case)]
+    pub fn Pattern(pattern: Box<Pattern>) -> Self {
+        let mut ty = pattern.base.clone();
+        ty.modifiers
+            .push_mark(TypeMark::Pattern(pattern.pred.clone()));
+        ty
+    }
+
+    pub fn deep_readonly(mut self) -> Self {
+        self.modifiers.readonly = Some(ReadonlyKind::Deep);
+        self
+    }
+
+    pub fn shallow_readonly(mut self) -> Self {
+        self.modifiers.readonly = Some(ReadonlyKind::Shallow);
+        self
+    }
+
     pub fn from_type(ty: &Type) -> Self {
-        match ty {
-            Type::Brand(brand) => {
-                let mut modified = Self::from_type(&brand.base);
-                modified
-                    .modifiers
-                    .push_mark(TypeMark::Brand(brand.label.clone()));
-                modified
-            }
-            Type::Pattern(pattern) => {
-                let mut modified = Self::from_type(&pattern.base);
-                modified
-                    .modifiers
-                    .push_mark(TypeMark::Pattern(pattern.pred.clone()));
-                modified
-            }
-            Type::Rec(inner) => Self {
-                kind: TypeKind::Recursive(inner.clone()),
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Nil => Self {
-                kind: TypeKind::Nil,
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Bool => Self {
-                kind: TypeKind::Bool,
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Int => Self {
-                kind: TypeKind::Int,
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Float => Self {
-                kind: TypeKind::Float,
-                modifiers: TypeModifiers::default(),
-            },
-            Type::String => Self {
-                kind: TypeKind::String,
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Array(inner) => Self {
-                kind: TypeKind::Array(inner.clone()),
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Table(k, v, mt) => Self {
-                kind: TypeKind::Table(k.clone(), v.clone(), mt.clone()),
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Object {
-                id,
-                name,
-                base,
-                args,
-                module,
-                mt,
-            } => Self {
-                kind: TypeKind::Object {
-                    id: *id,
-                    name: name.clone(),
-                    base: *base,
-                    args: args.clone(),
-                    module: module.clone(),
-                    mt: mt.clone(),
-                },
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Enum {
-                id,
-                name,
-                args,
-                module,
-                variant,
-            } => Self {
-                kind: TypeKind::Enum {
-                    id: *id,
-                    name: name.clone(),
-                    args: args.clone(),
-                    module: module.clone(),
-                    variant: variant.clone(),
-                },
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Function(ft) => Self {
-                kind: TypeKind::Function(ft.clone()),
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Coroutine => Self {
-                kind: TypeKind::Coroutine,
-                modifiers: TypeModifiers::default(),
-            },
-            Type::UserData { name, mt } => Self {
-                kind: TypeKind::UserData {
-                    name: name.clone(),
-                    mt: mt.clone(),
-                },
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Param(name) => Self {
-                kind: TypeKind::Param(name.clone()),
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Var(index) => Self {
-                kind: TypeKind::Var(*index),
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Literal(value) => Self {
-                kind: TypeKind::Literal(value.clone()),
-                modifiers: TypeModifiers::default(),
-            },
-            Type::TypeTuple(items, rest) => Self {
-                kind: TypeKind::Tuple(items.clone(), rest.clone()),
-                modifiers: TypeModifiers::default(),
-            },
-            Type::TypeTable(fields, mt) => Self {
-                kind: TypeKind::Record(fields.clone(), mt.clone()),
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Any => Self {
-                kind: TypeKind::Any,
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Unknown => Self {
-                kind: TypeKind::Unknown,
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Never => Self {
-                kind: TypeKind::Never,
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Union(items) => Self {
-                kind: TypeKind::Union(items.clone()),
-                modifiers: TypeModifiers::default(),
-            },
-            Type::Modified(modified) => modified.as_ref().clone(),
-            Type::Ext(_) => unreachable!("NoExt cannot contain Ext"),
-        }
+        ty.clone()
     }
 
     pub fn canonical(ty: &Type) -> Type {
-        let modified = Self::from_type(ty);
-        match ty {
-            Type::Brand(_) | Type::Pattern(_) | Type::Rec(_) => Type::Modified(Box::new(modified)),
-            Type::Modified(_) => ty.clone(),
-            _ => ty.clone(),
-        }
+        ty.clone()
+    }
+}
+
+impl<L> std::ops::Deref for DukaType<L> {
+    type Target = TypeKind<L>;
+    fn deref(&self) -> &Self::Target { &self.kind }
+}
+
+impl<L: Clone> TypeKind<L> {
+    pub fn to_type(&self) -> DukaType<L> {
+        DukaType::new(self.clone())
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Kind<L> {
-    OfType(Ty<L>),
-    LiteralType(Ty<L>),
+    OfType(DukaType<L>),
+    LiteralType(DukaType<L>),
     Shape(KindShape, Box<[Kind<L>]>),
     /// A type family. Its signature is written in kinds, so a family can take
     /// and return other families -- `(kind, ...) -> kind` rather than a plain
@@ -543,7 +451,7 @@ impl<L> Kind<L> {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Self::OfType(t) => format!("type {}", t.name()),
+            Self::OfType(t) => format!("type {}", t.kind.name()),
             Self::TypeFn(_) => format!("type fn"),
         }
     }
@@ -555,7 +463,7 @@ impl<L: Display + PartialEq> Display for Kind<L> {
             Kind::AnyType => write!(f, "type"),
             Kind::OfType(ty) => write!(f, "type {ty}"),
             Kind::LiteralType(bound) => {
-                if matches!(bound, Ty::Any | Ty::Unknown) {
+                if matches!(bound.kind, TypeKind::Any | TypeKind::Unknown) {
                     write!(f, "const")
                 } else {
                     write!(f, "const {bound}")
@@ -587,11 +495,266 @@ impl<L: Display + PartialEq> Display for Kind<L> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NoExt {}
 
-pub type Type = Ty<NoExt>;
+pub type Type = DukaType<NoExt>;
+
+impl DukaType<NoExt> {
+    pub fn accepts(&self, actual: &Self) -> bool {
+        let expected_kind = DukaType {
+            kind: self.kind.clone(),
+            modifiers: TypeModifiers::default(),
+        };
+        let actual_kind = DukaType {
+            kind: actual.kind.clone(),
+            modifiers: TypeModifiers::default(),
+        };
+
+        if actual.kind == TypeKind::Unknown {
+            return self.kind == TypeKind::Any && self.modifiers == TypeModifiers::default();
+        }
+
+        for mark in &self.modifiers.marks {
+            match mark {
+                TypeMark::Pattern(expected) => {
+                    let actual_predicate = actual.modifiers.marks.iter().find_map(|mark| {
+                        if let TypeMark::Pattern(predicate) = mark {
+                            Some(predicate)
+                        } else {
+                            None
+                        }
+                    });
+                    match actual_predicate {
+                        Some(predicate) if Pred::accepts(expected, predicate) => {}
+                        Some(_) => return false,
+                        None => match &actual.kind {
+                            TypeKind::Literal(value) => {
+                                if !(Pattern {
+                                    base: expected_kind.clone(),
+                                    pred: expected.clone(),
+                                })
+                                .check(value)
+                                {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        },
+                    }
+                }
+                TypeMark::Brand(expected) => {
+                    if !actual
+                        .modifiers
+                        .marks
+                        .iter()
+                        .any(|mark| matches!(mark, TypeMark::Brand(actual) if actual == expected))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if let Some(required) = self.modifiers.readonly {
+            match (required, actual.modifiers.readonly) {
+                (ReadonlyKind::Mutable, Some(ReadonlyKind::Shallow | ReadonlyKind::Deep))
+                | (ReadonlyKind::Deep, Some(ReadonlyKind::Shallow)) => return false,
+                _ => {}
+            }
+        }
+
+        match (&expected_kind.kind, &actual_kind.kind) {
+            (_, TypeKind::Union(actual_members)) => actual_members
+                .iter()
+                .all(|member| expected_kind.accepts(member)),
+            (TypeKind::Any, _) => true,
+            (TypeKind::Unknown, _) => true,
+            (TypeKind::Never, _) => false,
+            (_, TypeKind::Any | TypeKind::Never) => true,
+            (TypeKind::Function(None), TypeKind::Function(_)) => true,
+            (TypeKind::Function(Some(_)), TypeKind::Function(None)) => false,
+            (TypeKind::Function(Some(expected)), TypeKind::Function(Some(actual))) => {
+                expected.accepts(actual)
+            }
+            (TypeKind::Int, TypeKind::Literal(ConstValue::Int(_)))
+            | (TypeKind::String, TypeKind::Literal(ConstValue::String(_)))
+            | (TypeKind::Bool, TypeKind::Literal(ConstValue::Bool(_)))
+            | (TypeKind::Nil, TypeKind::Literal(ConstValue::Nil)) => true,
+            (TypeKind::Float, TypeKind::Int | TypeKind::Float)
+            | (TypeKind::Float, TypeKind::Literal(ConstValue::Float(_) | ConstValue::Int(_))) => {
+                true
+            }
+            (TypeKind::Array(expected), TypeKind::Array(actual)) => match (expected, actual) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(expected), Some(actual)) => expected.accepts(actual),
+            },
+            (TypeKind::Array(expected), TypeKind::Tuple(items, rest)) => {
+                let accepts = |item: &DukaType<NoExt>| {
+                    expected.as_deref().is_none_or(|inner| inner.accepts(item))
+                };
+                items.iter().all(accepts) && rest.as_deref().is_none_or(accepts)
+            }
+            (TypeKind::Table(k, v, mt), TypeKind::Table(ak, av, amt)) => {
+                let keys_fit = match (k.as_deref(), ak.as_deref()) {
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                    (Some(expected), Some(actual)) => expected.accepts(actual),
+                };
+                let values_fit = match (v.as_deref(), av.as_deref()) {
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                    (Some(expected), Some(actual)) => expected.accepts(actual),
+                };
+                let metatable_fits = match (mt.as_deref(), amt.as_deref()) {
+                    (None, _) => true,
+                    (Some(expected), Some(actual)) => expected == actual,
+                    (Some(_), None) => false,
+                };
+                keys_fit && values_fit && metatable_fits
+            }
+            (TypeKind::Table(k, v, _), TypeKind::Object { .. }) => {
+                k.as_deref().is_none_or(|ty| ty.kind == TypeKind::Any)
+                    && v.as_deref().is_none_or(|ty| ty.kind == TypeKind::Any)
+            }
+            (TypeKind::Table(k, v, _), TypeKind::Record(..)) => {
+                k.as_deref()
+                    .is_none_or(|ty| ty.accepts(&DukaType::new(TypeKind::String)))
+                    && v.as_deref().is_none_or(|ty| ty.kind == TypeKind::Any)
+            }
+            (TypeKind::Param(expected), TypeKind::Param(actual)) => expected == actual,
+            (TypeKind::Var(expected), TypeKind::Var(actual)) => expected == actual,
+            (TypeKind::Literal(expected), TypeKind::Literal(actual)) => expected == actual,
+            (
+                TypeKind::Object {
+                    id,
+                    base,
+                    args,
+                    module,
+                    ..
+                },
+                TypeKind::Object {
+                    id: actual_id,
+                    base: actual_base,
+                    args: actual_args,
+                    module: actual_module,
+                    ..
+                },
+            ) => {
+                if module == actual_module && id == actual_id {
+                    args.iter()
+                        .zip(actual_args.iter())
+                        .all(|(expected, actual)| {
+                            expected.is_top() || actual.is_top() || expected.accepts(actual)
+                        })
+                } else if module == actual_module {
+                    matches!(actual_base, Some(base_id) if base_id == id)
+                        || matches!(base, Some(base_id) if base_id == actual_id)
+                } else {
+                    false
+                }
+            }
+            (
+                TypeKind::Enum {
+                    id,
+                    args,
+                    module,
+                    variant,
+                    ..
+                },
+                TypeKind::Enum {
+                    id: actual_id,
+                    args: actual_args,
+                    module: actual_module,
+                    variant: actual_variant,
+                    ..
+                },
+            ) => {
+                module == actual_module
+                    && id == actual_id
+                    && variant
+                        .as_ref()
+                        .is_none_or(|variant| actual_variant.as_ref() == Some(variant))
+                    && args
+                        .iter()
+                        .zip(actual_args.iter())
+                        .all(|(expected, actual)| {
+                            expected.is_top() || actual.is_top() || expected.accepts(actual)
+                        })
+            }
+            (TypeKind::Record(fields, _), TypeKind::Record(actual_fields, _)) => {
+                fields.iter().all(|(key, expected)| {
+                    actual_fields
+                        .iter()
+                        .find(|(actual_key, _)| actual_key == key)
+                        .is_some_and(|(_, actual)| expected.accepts(actual))
+                        || expected.accepts(&DukaType::new(TypeKind::Nil))
+                })
+            }
+            (TypeKind::Record(fields, _), TypeKind::Table(..)) if fields.is_empty() => true,
+            (TypeKind::Tuple(expected_items, _), TypeKind::Array(Some(inner))) => {
+                let members = match &inner.kind {
+                    TypeKind::Union(members) => members.as_ref(),
+                    _ => std::slice::from_ref(inner.as_ref()),
+                };
+                members
+                    .iter()
+                    .all(|member| expected_items.iter().any(|item| item.accepts(member)))
+            }
+            (TypeKind::Tuple(..), TypeKind::Array(None)) => true,
+            (
+                TypeKind::Tuple(expected_items, expected_rest),
+                TypeKind::Tuple(actual_items, actual_rest),
+            ) => {
+                let prefix = expected_items.len() <= actual_items.len()
+                    && expected_items
+                        .iter()
+                        .zip(actual_items)
+                        .all(|(expected, actual)| expected.accepts(actual));
+                let tail = match expected_rest {
+                    None => actual_items.len() == expected_items.len() && actual_rest.is_none(),
+                    Some(expected) => {
+                        actual_items
+                            .iter()
+                            .skip(expected_items.len())
+                            .all(|actual| expected.accepts(actual))
+                            && actual_rest
+                                .as_deref()
+                                .is_none_or(|actual| expected.accepts(actual))
+                    }
+                };
+                prefix && tail
+            }
+            (TypeKind::Coroutine, TypeKind::Coroutine) => true,
+            (
+                TypeKind::UserData { name, .. },
+                TypeKind::UserData {
+                    name: actual_name, ..
+                },
+            ) => name.is_empty() || name == actual_name,
+            (TypeKind::Union(expected), _) => expected
+                .iter()
+                .any(|candidate| candidate.accepts(&actual_kind)),
+            (TypeKind::Recursive(expected), _) => rec_bisim(
+                expected,
+                &actual_kind,
+                &mut std::collections::HashSet::new(),
+            ),
+            _ => expected_kind == actual_kind,
+        }
+    }
+
+    pub fn is_top(&self) -> bool {
+        self.modifiers == TypeModifiers::default()
+            && matches!(self.kind, TypeKind::Any | TypeKind::Unknown)
+    }
+}
+
 /// Rewrites the named parameters of a signature into bound `Var` indices.
 pub fn to_vars(t: &Type, names: &[&str]) -> Type {
-    map_type(t, &mut |leaf| match leaf {
-        Type::Param(name) => names.iter().position(|n| *n == &**name).map(Type::Var),
+    map_type(t, &mut |leaf| match &leaf.kind {
+        TypeKind::Param(name) => names
+            .iter()
+            .position(|n| *n == &**name)
+            .map(|index| Type::Var(index).into()),
         _ => None,
     })
 }
@@ -600,32 +763,28 @@ pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
     if let Some(replaced) = f(t) {
         return replaced;
     }
-    match t {
-        Type::Modified(modified) => {
-            let mapped = map_type(&modified.kind.to_type(), f);
-            let mut decomp = ModifiedType::from_type(&mapped);
-            decomp.modifiers = modified.modifiers.clone();
-            Type::Modified(Box::new(decomp))
-        }
-        Type::Union(ts) => Type::Union(ts.iter().map(|x| map_type(x, f)).collect()),
-        Type::TypeTuple(items, rest) => Type::TypeTuple(
+    let kind = match &t.kind {
+        TypeKind::Union(items) => TypeKind::Union(items.iter().map(|x| map_type(x, f)).collect()),
+        TypeKind::Tuple(items, rest) => TypeKind::Tuple(
             items.iter().map(|x| map_type(x, f)).collect(),
             rest.as_deref().map(|x| Box::new(map_type(x, f))),
         ),
-        Type::Array(inner) => Type::Array(inner.as_deref().map(|x| Box::new(map_type(x, f)))),
-        Type::Table(k, v, mt) => Type::Table(
+        TypeKind::Array(inner) => {
+            TypeKind::Array(inner.as_deref().map(|x| Box::new(map_type(x, f))))
+        }
+        TypeKind::Table(k, v, mt) => TypeKind::Table(
             k.as_deref().map(|x| Box::new(map_type(x, f))),
             v.as_deref().map(|x| Box::new(map_type(x, f))),
             mt.as_deref().map(|x| Box::new(map_type(x, f))),
         ),
-        Type::TypeTable(items, mt) => Type::TypeTable(
-            items
+        TypeKind::Record(fields, mt) => TypeKind::Record(
+            fields
                 .iter()
                 .map(|(k, v)| (k.clone(), Box::new(map_type(v, f))))
                 .collect(),
             mt.as_deref().map(|x| Box::new(map_type(x, f))),
         ),
-        Type::Function(Some(ft)) => Type::Function(Some(FunctionType {
+        TypeKind::Function(Some(ft)) => TypeKind::Function(Some(FunctionType {
             params: ft.params.iter().map(|x| map_type(x, f)).collect(),
             required_params: ft.required_params,
             var_arg: ft.var_arg,
@@ -650,23 +809,15 @@ pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
             decl: ft.decl.clone(),
             effects: ft.effects,
         })),
-        Type::Rec(inner) => Type::Rec(Box::new(map_type(inner, f))),
-        Type::Brand(b) => Type::Brand(Box::new(Brand {
-            base: map_type(&b.base, f),
-            label: b.label.clone(),
-        })),
-        Type::Pattern(p) => Type::Pattern(Box::new(Pattern {
-            base: map_type(&p.base, f),
-            pred: p.pred.clone(),
-        })),
-        Type::Object {
+        TypeKind::Recursive(inner) => TypeKind::Recursive(Box::new(map_type(inner, f))),
+        TypeKind::Object {
             id,
             name,
             base,
             args,
             module,
             mt,
-        } => Type::Object {
+        } => TypeKind::Object {
             id: *id,
             name: name.clone(),
             base: *base,
@@ -674,20 +825,28 @@ pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
             module: module.clone(),
             mt: mt.as_deref().map(|x| Box::new(map_type(x, f))),
         },
-        Type::Enum {
+        TypeKind::Enum {
             id,
             name,
             args,
             module,
             variant,
-        } => Type::Enum {
+        } => TypeKind::Enum {
             id: *id,
             name: name.clone(),
             args: args.iter().map(|x| map_type(x, f)).collect(),
             module: module.clone(),
             variant: variant.clone(),
         },
+        TypeKind::UserData { name, mt } => TypeKind::UserData {
+            name: name.clone(),
+            mt: mt.as_deref().map(|x| Box::new(map_type(x, f))),
+        },
         other => other.clone(),
+    };
+    DukaType {
+        kind,
+        modifiers: t.modifiers.clone(),
     }
 }
 pub type ObjectId = usize;
@@ -715,9 +874,76 @@ pub enum Label {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct Units(pub Box<[(Box<str>, i32)]>);
 
-impl<L> Ty<L> {
-    pub const fn is_enum(&self) -> bool {
-        matches!(self, Self::Enum { .. })
+impl<L: Clone> DukaType<L> {
+    pub fn is_enum(&self) -> bool {
+        matches!(self.kind, TypeKind::Enum { .. })
+    }
+
+    pub fn literal_value(&self) -> Option<&ConstValue> {
+        match &self.kind {
+            TypeKind::Literal(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn as_tuple(&self) -> Option<(&[Self], Option<&Self>)> {
+        match &self.kind {
+            TypeKind::Tuple(items, rest) => Some((items, rest.as_deref())),
+            _ => None,
+        }
+    }
+
+    pub fn as_record(&self) -> Option<(&[(ConstValue, Box<Self>)], Option<&Self>)> {
+        match &self.kind {
+            TypeKind::Record(fields, mt) => Some((fields, mt.as_deref())),
+            _ => None,
+        }
+    }
+
+    pub fn as_union(&self) -> Option<&[Self]> {
+        match &self.kind {
+            TypeKind::Union(members) => Some(members),
+            _ => None,
+        }
+    }
+
+    pub fn brand_mark(&self) -> Option<Label> {
+        self.modifiers.marks.iter().find_map(|mark| match mark {
+            TypeMark::Brand(label) => Some(label.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn pattern_mark(&self) -> Option<Pred> {
+        self.modifiers.marks.iter().find_map(|mark| match mark {
+            TypeMark::Pattern(pred) => Some(pred.clone()),
+            _ => None,
+        })
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        match &self.kind {
+            TypeKind::Int
+            | TypeKind::Float
+            | TypeKind::Literal(ConstValue::Int(_))
+            | TypeKind::Literal(ConstValue::Float(_)) => true,
+            TypeKind::Union(items) => items.iter().all(Self::is_numeric),
+            _ => false,
+        }
+    }
+
+    pub fn structural_base(&self) -> Self {
+        match &self.kind {
+            TypeKind::Union(items) => {
+                let members = items.iter().map(Self::structural_base).collect::<Vec<_>>();
+                Self::new(TypeKind::Union(members.into_boxed_slice()))
+            }
+            _ => {
+                let mut ty = self.clone();
+                ty.modifiers = TypeModifiers::default();
+                ty
+            }
+        }
     }
 }
 
@@ -1871,9 +2097,9 @@ pub fn self_marker() -> Box<str> {
 #[inline]
 /// Replaces every `$Self` a table body holds with the recursive type itself.
 pub fn substitute_self(ty: &Type, self_ty: &Type) -> Type {
-    map_type(ty, &mut |node| match node {
-        Type::Param(name) if &**name == SELF_MARKER => Some(self_ty.clone()),
-        Type::Rec(_) => Some(node.clone()),
+    map_type(ty, &mut |node| match &node.kind {
+        TypeKind::Param(name) if &**name == SELF_MARKER => Some(self_ty.clone()),
+        TypeKind::Recursive(_) => Some(node.clone()),
         _ => None,
     })
 }
@@ -2138,20 +2364,25 @@ impl Display for TypeVar {
 /// the two describe the same thing, and a metatable or a class id is part of
 /// what the narrower one says.
 fn folds_into(wider: &Type, narrower: &Type) -> bool {
-    if matches!(narrower, Type::Brand(_) | Type::Pattern(_)) {
+    if narrower
+        .modifiers
+        .marks
+        .iter()
+        .any(|mark| matches!(mark, TypeMark::Brand(_) | TypeMark::Pattern(_)))
+    {
         return false;
     }
     matches!(
-        wider,
-        Type::Any
-            | Type::Unknown
-            | Type::Never
-            | Type::Int
-            | Type::Float
-            | Type::String
-            | Type::Bool
-            | Type::Nil
-    ) || matches!(narrower, Type::Literal(_))
+        &wider.kind,
+        TypeKind::Any
+            | TypeKind::Unknown
+            | TypeKind::Never
+            | TypeKind::Int
+            | TypeKind::Float
+            | TypeKind::String
+            | TypeKind::Bool
+            | TypeKind::Nil
+    ) || matches!(&narrower.kind, TypeKind::Literal(_))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2202,8 +2433,8 @@ impl FunctionType {
     /// pair parameters against arguments by name, so they read this view.
     pub fn param_view(&self) -> FunctionType {
         let to_param = |t: &Type| {
-            map_type(t, &mut |leaf| match leaf {
-                Type::Var(i) => self.type_vars.get(*i).map(|v| Type::Param(v.name.clone())),
+            map_type(t, &mut |leaf| match &leaf.kind {
+                TypeKind::Var(i) => self.type_vars.get(*i).map(|v| Type::Param(v.name.clone())),
                 _ => None,
             })
         };
@@ -2342,41 +2573,36 @@ impl Display for FunctionType {
     }
 }
 
-/// A record is a table with literal keys, and it nests. The flat one-tab-per
-/// field rendering turned `{ a: { b: int } }` into a staircase, so the indent
-/// follows the depth.
-fn render_table<L: Display + PartialEq>(
-    items: &[(ConstValue, Box<Ty<L>>)],
+fn render_duka_table<L: Display + PartialEq>(
+    fields: &[(ConstValue, Box<DukaType<L>>)],
     depth: usize,
 ) -> String {
     let pad = "    ".repeat(depth + 1);
     let close = "    ".repeat(depth);
-    let body = items
+    let body = fields
         .iter()
         .map(|(key, value)| {
             let key = match key {
                 ConstValue::String(s) => String::from_utf8_lossy(s).into_owned(),
                 other => other.to_string(),
             };
-            format!("{pad}{key}: {}", render_at(value, depth + 1))
+            format!("{pad}{key}: {}", render_duka_at(value, depth + 1))
         })
         .collect::<Vec<_>>()
         .join(",\n");
     format!("{{\n{body}\n{close}}}")
 }
 
-fn render_at<L: Display + PartialEq>(ty: &Ty<L>, depth: usize) -> String {
-    match ty {
-        Ty::TypeTable(items, _) => render_table(items, depth),
-        other => other.to_string(),
+fn render_duka_at<L: Display + PartialEq>(ty: &DukaType<L>, depth: usize) -> String {
+    match &ty.kind {
+        TypeKind::Record(fields, _) => render_duka_table(fields, depth),
+        _ => ty.to_string(),
     }
 }
 
-/// The rendered type, plus its metatable when it carries one. A type with no
-/// metatable renders exactly as it did before the slot existed.
-fn with_mt<L: Display + PartialEq>(rendered: String, mt: &Option<Box<Ty<L>>>) -> String {
+fn with_duka_mt<L: Display + PartialEq>(rendered: String, mt: &Option<Box<DukaType<L>>>) -> String {
     match mt {
-        Some(m) => format!("{rendered} + metatable {m}"),
+        Some(mt) => format!("{rendered} + metatable {mt}"),
         None => rendered,
     }
 }
@@ -2398,13 +2624,24 @@ fn render_type_kind<L: Display + PartialEq>(kind: &TypeKind<L>) -> String {
             Some(inner) => format!("{}<{}>", ctype::ARR, inner),
             None => ctype::ARR.to_owned(),
         },
-        TypeKind::Table(k, v, _) => format!(
-            "{}<{}, {}>",
-            ctype::TAB,
-            k.as_deref().unwrap_or(&Ty::Any),
-            v.as_deref().unwrap_or(&Ty::Any)
+        TypeKind::Table(k, v, mt) => with_duka_mt(
+            if k.is_none() && v.is_none() {
+                ctype::TAB.to_owned()
+            } else {
+                format!(
+                    "{}<{}, {}>",
+                    ctype::TAB,
+                    k.as_deref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| ctype::ANY.to_owned()),
+                    v.as_deref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| ctype::ANY.to_owned())
+                )
+            },
+            mt,
         ),
-        TypeKind::Object { name, args, .. } => {
+        TypeKind::Object { name, args, mt, .. } => with_duka_mt(
             if args.is_empty() {
                 name.to_string()
             } else {
@@ -2416,8 +2653,9 @@ fn render_type_kind<L: Display + PartialEq>(kind: &TypeKind<L>) -> String {
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
-            }
-        }
+            },
+            mt,
+        ),
         TypeKind::Enum {
             name,
             args,
@@ -2446,30 +2684,59 @@ fn render_type_kind<L: Display + PartialEq>(kind: &TypeKind<L>) -> String {
             .map(ToString::to_string)
             .unwrap_or_else(|| ctype::FUN.to_owned()),
         TypeKind::Coroutine => ctype::COR.to_owned(),
-        TypeKind::UserData { name, .. } => {
+        TypeKind::UserData { name, mt } => with_duka_mt(
             if name.is_empty() {
                 ctype::USERDATA.to_owned()
             } else {
                 format!("{} {name}", ctype::USERDATA)
-            }
-        }
+            },
+            mt,
+        ),
         TypeKind::Param(name) => rec_name(name).to_string(),
         TypeKind::Var(index) => format!("?{index}"),
         TypeKind::Literal(value) => value.to_string(),
         TypeKind::Tuple(items, rest) => {
             let mut parts = items.iter().map(ToString::to_string).collect::<Vec<_>>();
             if let Some(rest) = rest {
-                parts.push(format!("...{rest}"));
+                parts.push(
+                    if rest.kind == TypeKind::Any && rest.modifiers == TypeModifiers::default() {
+                        "...".to_owned()
+                    } else {
+                        format!("...{rest}")
+                    },
+                );
             }
             format!("[{}]", parts.join(", "))
         }
-        TypeKind::Record(fields, _) => render_table(fields, 0),
+        TypeKind::Record(fields, mt) => with_duka_mt(render_duka_table(fields, 0), mt),
+        TypeKind::Recursive(inner) if matches!(inner.kind, TypeKind::Record(..)) => {
+            inner.to_string()
+        }
         TypeKind::Recursive(inner) => format!("(recursive) {inner}"),
-        TypeKind::Union(items) => items
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" | "),
+        TypeKind::Union(items) => {
+            let render = |item: &DukaType<L>| {
+                if matches!(item.kind, TypeKind::Function(..) | TypeKind::Union(..))
+                    || item
+                        .modifiers
+                        .marks
+                        .iter()
+                        .any(|mark| matches!(mark, TypeMark::Brand(_)))
+                {
+                    format!("({item})")
+                } else {
+                    item.to_string()
+                }
+            };
+            let rest: Vec<_> = items
+                .iter()
+                .filter(|item| item.kind != TypeKind::Nil)
+                .collect();
+            if rest.len() == 1 && rest.len() < items.len() {
+                format!("{}?", render(rest[0]))
+            } else {
+                items.iter().map(render).collect::<Vec<_>>().join(" | ")
+            }
+        }
         TypeKind::Any => ctype::ANY.to_owned(),
         TypeKind::Unknown => ctype::UNK.to_owned(),
         TypeKind::Never => ctype::NEV.to_owned(),
@@ -2477,177 +2744,20 @@ fn render_type_kind<L: Display + PartialEq>(kind: &TypeKind<L>) -> String {
     }
 }
 
-impl<L: Display + PartialEq> Display for Ty<L> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                Ty::TypeTable(t, mt) => with_mt(render_table(t, 0), mt),
-                Ty::Rec(inner) if matches!(**inner, Ty::TypeTable(..)) => format!("{inner}"),
-                Ty::Rec(inner) => format!("(recursive) {inner}"),
-                Ty::TypeTuple(t, rest) => {
-                    let head = t
-                        .iter()
-                        .map(|o| o.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let suffix = if rest.is_some() && !t.is_empty() {
-                        ", "
-                    } else {
-                        ""
-                    };
-                    let tail = match rest {
-                        None => String::new(),
-                        Some(t) if **t == Ty::Any => "...".to_owned(),
-                        Some(t) => format!("...{t}"),
-                    };
-                    format!("[{head}{suffix}{tail}]")
-                }
-                Ty::Array(inner) =>
-                    if let Some(inner) = inner {
-                        format!("{}<{}>", ctype::ARR, inner)
-                    } else {
-                        ctype::ARR.to_owned()
-                    },
-                Ty::Nil => ctype::NIL.to_owned(),
-                Ty::Bool => ctype::BOO.to_owned(),
-                Ty::Int => ctype::INT.to_owned(),
-                Ty::Float => ctype::FLO.to_owned(),
-                Ty::String => ctype::STR.to_owned(),
-                Ty::Table(k, v, mt) => with_mt(
-                    if k.is_some() || v.is_some() {
-                        format!(
-                            "{}<{}, {}>",
-                            ctype::TAB,
-                            k.as_deref().unwrap_or(&Ty::Any),
-                            v.as_deref().unwrap_or(&Ty::Any)
-                        )
-                    } else {
-                        ctype::TAB.to_owned()
-                    },
-                    mt,
-                ),
-                Ty::Object { name, args, mt, .. } => with_mt(
-                    if args.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!(
-                            "object {}<{}>",
-                            name,
-                            args.iter()
-                                .map(|a| a.to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    },
-                    mt,
-                ),
-                Ty::Enum {
-                    name,
-                    args,
-                    variant,
-                    ..
-                } => {
-                    let base = if args.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!(
-                            "enum {}<{}>",
-                            name,
-                            args.iter()
-                                .map(|a| a.to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    };
-                    match variant {
-                        Some(v) => format!("{base}.{v}"),
-                        None => base,
-                    }
-                }
-                Ty::Param(name) => rec_name(name).to_string(),
-                Ty::Var(index) => format!("?{index}"),
-                Ty::Literal(v) => match v {
-                    ConstValue::String(s) => {
-                        let c = str::from_utf8(s).unwrap_or("?");
-                        format!("\"{c}\"")
-                    }
-                    other => other.to_string(),
-                },
-                Ty::Function(ft) =>
-                    if let Some(ft) = ft {
-                        ft.to_string()
-                    } else {
-                        ctype::FUN.to_owned()
-                    },
-                Ty::Any => ctype::ANY.to_owned(),
-                Ty::Unknown => ctype::UNK.to_owned(),
-                Ty::Coroutine => ctype::COR.to_owned(),
-                Ty::UserData { name, .. } => {
-                    if name.is_empty() {
-                        ctype::USERDATA.to_owned()
-                    } else {
-                        format!("{} {name}", ctype::USERDATA)
-                    }
-                }
-                Ty::Union(items) => {
-                    let render = |i: &Ty<L>| {
-                        if matches!(i, Ty::Function(..) | Ty::Union(..) | Ty::Brand(..)) {
-                            format!("({i})")
-                        } else {
-                            i.to_string()
-                        }
-                    };
-                    // `T | nil` is what a default-nilable annotation means, and
-                    // the language already spells that `T?`, so show that
-                    let rest: Vec<&Ty<L>> =
-                        items.iter().filter(|i| !matches!(i, Ty::Nil)).collect();
-                    if rest.len() == 1 && rest.len() < items.len() {
-                        format!("{}?", render(rest[0]))
-                    } else {
-                        items.iter().map(render).collect::<Vec<_>>().join(" | ")
-                    }
-                }
-                Ty::Never => ctype::NEV.to_owned(),
-                Ty::Brand(b) => format!("{} {}", b.base, b.label),
-                Ty::Pattern(p) => format!("{} {}", p.base, p.pred),
-                Ty::Modified(modified) => {
-                    let mut rendered = render_type_kind(&modified.kind);
-                    for mark in &modified.modifiers.marks {
-                        rendered = match mark {
-                            TypeMark::Brand(label) => format!("{rendered} {label}"),
-                            TypeMark::Pattern(pred) => format!("{rendered} & {pred}"),
-                        };
-                    }
-                    if let Some(readonly) = modified.modifiers.readonly {
-                        rendered = match readonly {
-                            ReadonlyKind::Shallow => format!("readonly(shallow) {rendered}"),
-                            ReadonlyKind::Deep => format!("readonly {rendered}"),
-                        };
-                    }
-                    rendered
-                }
-                Ty::Ext(ext) => format!("{ext}"),
-            }
-        )
-    }
-}
-
 /// Check a quantified predicate against a container written as a literal. A
 /// non-literal container carries no element values to inspect, so it is
 /// trusted the way a scalar pattern trusts a non-literal value.
 fn quant_holds(q: Quant, inner: &Pred, actual: &Type) -> bool {
-    let Type::TypeTuple(items, _) = actual else {
+    let TypeKind::Tuple(items, _) = &actual.kind else {
         return true;
     };
     let mut unknown = false;
     let mut any_satisfies = false;
     for item in items {
-        match item {
-            Type::Literal(cv) if inner.holds(cv) => any_satisfies = true,
-            Type::Literal(_) if q == Quant::ForAll => return false,
-            Type::Literal(_) => {}
+        match &item.kind {
+            TypeKind::Literal(cv) if inner.holds(cv) => any_satisfies = true,
+            TypeKind::Literal(_) if q == Quant::ForAll => return false,
+            TypeKind::Literal(_) => {}
             _ => unknown = true,
         }
     }
@@ -2658,42 +2768,27 @@ fn quant_holds(q: Quant, inner: &Pred, actual: &Type) -> bool {
 }
 
 impl Type {
-    pub fn readonly(self, kind: ReadonlyKind) -> Self {
-        let mut modified = ModifiedType::from_type(&self);
-        modified.modifiers.readonly = Some(kind);
-        Type::Modified(Box::new(modified))
-    }
-
     pub fn modifiers(&self) -> Option<&TypeModifiers> {
-        match self {
-            Type::Modified(modified) => Some(&modified.modifiers),
-            _ => None,
-        }
+        (!self.modifiers.eq(&TypeModifiers::default())).then_some(&self.modifiers)
     }
 
     pub fn is_readonly(&self) -> Option<ReadonlyKind> {
-        match self {
-            Type::Modified(modified) => modified.modifiers.readonly,
-            _ => None,
-        }
+        self.modifiers
+            .readonly
+            .filter(|kind| matches!(kind, ReadonlyKind::Shallow | ReadonlyKind::Deep))
     }
 
     #[inline]
     pub fn base(&self) -> &Type {
-        let mut ty = self;
-        loop {
-            match ty {
-                Type::Brand(b) => ty = &b.base,
-                Type::Pattern(p) => ty = &p.base,
-                Type::Modified(_) => return ty,
-                _ => return ty,
-            }
-        }
+        self
     }
 
     #[inline(always)]
     pub fn is_branded(&self) -> bool {
-        matches!(self, Type::Brand(_))
+        self.modifiers
+            .marks
+            .iter()
+            .any(|mark| matches!(mark, TypeMark::Brand(_)))
     }
 
     /// The type a `rec` alias wraps, if this is one.
@@ -2702,24 +2797,34 @@ impl Type {
     /// variant where all the caller wants is what it stands for.
     #[inline]
     pub fn rec_inner(&self) -> Option<&Type> {
-        match self {
-            Type::Rec(inner) => Some(inner),
+        match &self.kind {
+            TypeKind::Recursive(inner) => Some(inner),
             _ => None,
         }
     }
     #[inline]
-    pub fn brand(&self) -> Option<&Brand> {
-        match self {
-            Type::Brand(b) => Some(b),
-            _ => None,
-        }
+    pub fn brand(&self) -> Option<Brand> {
+        let label = self.brand_mark()?;
+        let mut base = self.clone();
+        base.modifiers
+            .marks
+            .retain(|mark| !matches!(mark, TypeMark::Brand(_)));
+        Some(Brand { base, label })
     }
     #[inline]
-    pub fn pattern(&self) -> Option<&Pattern> {
-        match self {
-            Type::Pattern(p) => Some(p),
+    pub fn pattern(&self) -> Option<Pattern> {
+        let pred = self.pattern_mark()?;
+        let mut base = self.clone();
+        base.modifiers
+            .marks
+            .retain(|mark| !matches!(mark, TypeMark::Pattern(_)));
+        Some(Pattern { base, pred })
+    }
+    pub fn pattern_pred(&self) -> Option<&Pred> {
+        self.modifiers.marks.iter().find_map(|mark| match mark {
+            TypeMark::Pattern(pred) => Some(pred),
             _ => None,
-        }
+        })
     }
 
     /// The type of a named field, if this is a record that has one.
@@ -2730,16 +2835,16 @@ impl Type {
     pub fn field(&self, name: &str) -> Option<Type> {
         // A `Self`-recursive table is a `Rec`; a field read off it is read from
         // the table inside, with `Self` standing for the recursive type itself.
-        let (base, whole) = match self.base() {
-            Type::Rec(inner) => (inner.base(), self),
-            base => (base, self),
+        let (base, whole) = match &self.kind {
+            TypeKind::Recursive(inner) => (inner.as_ref(), self),
+            _ => (self, self),
         };
-        let fields = match base {
-            Type::TypeTable(fields, _) => fields,
+        let fields = match &base.kind {
+            TypeKind::Record(fields, _) => fields,
             // A userdata with a metatable carries its capabilities as fields of
             // that table; reading a member off it reads the same table.
-            Type::UserData { mt, .. } => match mt.as_deref().map(Type::base) {
-                Some(Type::TypeTable(fields, _)) => fields,
+            TypeKind::UserData { mt, .. } => match mt.as_deref().map(|mt| &mt.kind) {
+                Some(TypeKind::Record(fields, _)) => fields,
                 _ => return None,
             },
             _ => return None,
@@ -2766,10 +2871,7 @@ impl Type {
             ctype::UNK => Type::Unknown,
             ctype::NEV => Type::Never,
             ctype::COR => Type::Coroutine,
-            ctype::USERDATA => Type::UserData {
-                name: "".into(),
-                mt: None,
-            },
+            ctype::USERDATA => Type::UserData("".into(), None),
             _ => return None,
         })
     }
@@ -2795,22 +2897,22 @@ impl Type {
     }
     /// 展开为成员列表并去掉所有 nil(递归把嵌套 union 展平)
     fn into_vec_non_nil(self) -> Vec<Type> {
-        match self {
-            Type::Nil => vec![],
-            Type::Union(ts) => ts
+        match self.kind {
+            TypeKind::Nil => vec![],
+            TypeKind::Union(ts) => ts
                 .into_vec()
                 .into_iter()
                 .flat_map(Type::into_vec_non_nil)
                 .collect(),
-            other => vec![other],
+            _ => vec![self],
         }
     }
     pub fn nilable(self) -> Self {
         self | Type::Nil
     }
     pub fn is_var_arg(&self) -> bool {
-        match self {
-            Type::Function(Some(ft)) => ft.return_var_arg.is_some(),
+        match &self.kind {
+            TypeKind::Function(Some(ft)) => ft.return_var_arg.is_some(),
             _ => false,
         }
     }
@@ -2834,257 +2936,78 @@ impl Type {
     /// assert!(Type::Any.accepts(&str_lit));
     /// assert!(!Type::Never.accepts(&int_lit));
     /// ```
-    pub fn accepts(&self, actual: &Type) -> bool {
-        match self {
-            a if matches!(actual, Type::Union(_)) => match actual {
-                Type::Union(us) => us.iter().all(|m| a.accepts(m)),
-                _ => true,
-            },
-            Type::Pattern(pat) => match actual {
-                Type::Pattern(pat2) => pat.accepts(pat2),
-                Type::Literal(cv) => pat.check(cv),
-                _ => pat.base.accepts(actual.base()),
-            },
-            Type::Brand(b) => match actual {
-                Type::Any => true,
-                Type::Never => false,
-                Type::Brand(a) => b.label == a.label && b.base.accepts(&a.base),
-                _ => false,
-            },
-            a if matches!(actual, Type::Brand(_) | Type::Pattern(_)) => a.accepts(actual.base()),
-            a if matches!(actual, Type::Unknown) => matches!(a, Type::Any),
-            Type::Unknown => true,
-            Type::Never => false,
-            Type::Any => true,
-            Type::Function(None) => matches!(actual, Type::Function(..) | Type::Any),
-            Type::Function(Some(ft)) => match actual {
-                Type::Any => true,
-                Type::Function(Some(ft2)) => ft.accepts(ft2),
-                // an untyped function signature says nothing about what it
-                // takes or returns, so it cannot stand in for a typed one
-                Type::Function(None) => false,
-                _ => false,
-            },
-            Type::Int if matches!(actual, Type::Literal(ConstValue::Int(..))) => true,
-            Type::String if matches!(actual, Type::Literal(ConstValue::String(..))) => true,
-            Type::Bool if matches!(actual, Type::Literal(ConstValue::Bool(..))) => true,
-            Type::Nil if matches!(actual, Type::Literal(ConstValue::Nil)) => true,
-            Type::Float => matches!(
-                actual,
-                Type::Int
-                    | Type::Float
-                    | Type::Any
-                    | Type::Literal(ConstValue::Float(..))
-                    | Type::Literal(ConstValue::Int(..))
-            ),
-            Type::Array(inner) => match actual {
-                Type::Array(a) => match (inner, a) {
-                    (None, _) => true,
-                    // a typed element slot cannot take an untyped array: that
-                    // array may hold a value of any element type
-                    (Some(_), None) => false,
-                    (Some(ai), Some(aa)) => ai.accepts(aa),
-                },
-                Type::TypeTuple(tys, rest) => {
-                    let fits = |t: &Type| inner.as_ref().is_none_or(|ty| ty.accepts(t));
-                    tys.iter().all(fits) && rest.as_ref().is_none_or(|t| fits(t))
-                }
-                _ => *actual == Type::Any,
-            },
-            Type::Table(k, v, mt) => match actual {
-                Type::Table(ak, av, amt) => {
-                    let k_ok = match (k, ak) {
-                        (None, _) => true,
-                        (Some(_), None) => false,
-                        (Some(ki), Some(ak)) => ki.accepts(ak),
-                    };
-                    let v_ok = match (v, av) {
-                        (None, _) => true,
-                        (Some(_), None) => false,
-                        (Some(vi), Some(av)) => vi.accepts(av),
-                    };
-                    let mt_ok = match (mt.as_deref(), amt.as_deref()) {
-                        (None, _) => true,
-                        (Some(expected), Some(actual)) => expected == actual,
-                        (Some(_), None) => false,
-                    };
-                    k_ok && v_ok && mt_ok
-                }
-                Type::Object { .. } => {
-                    k.as_deref().is_none_or(|v| matches!(v, Type::Any))
-                        && v.as_deref().is_none_or(|v| matches!(v, Type::Any))
-                }
-                Type::TypeTable(..) => {
-                    k.as_deref().is_none_or(|k| k.accepts(&Type::String))
-                        && v.as_deref().is_none_or(|v| matches!(v, Type::Any))
-                }
-                _ => *actual == Type::Any,
-            },
-            Type::Param(name) => {
-                matches!(actual, Type::Param(n) if n == name) || *actual == Type::Any
-            }
-            Type::Var(index) => {
-                matches!(actual, Type::Var(i) if i == index) || *actual == Type::Any
-            }
-            Type::Literal(lv) => {
-                matches!(actual, Type::Literal(av) if lv == av) || *actual == Type::Any
-            }
-            Type::Object {
-                id,
-                base,
-                args,
-                module,
-                ..
-            } => match actual {
-                Type::Any => true,
-                Type::Object {
-                    id: aid,
-                    base: abase,
-                    args: aargs,
-                    module: amodule,
-                    ..
-                } => {
-                    if module == amodule && id == aid {
-                        args.iter()
-                            .zip(aargs.iter())
-                            .all(|(a, b)| a.is_top() || b.is_top() || a.accepts(b))
-                    } else if module == amodule {
-                        // A base is acceptable where a derived class is wanted,
-                        // but only within one table: the chain is a walk through
-                        // that table's own `base` links and there is no table here
-                        // to walk, so a class declared in another module is only
-                        // ever the same class as itself.
-                        matches!(abase, Some(b) if b == id) || matches!(base, Some(b) if b == aid)
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            },
-            Type::Enum {
-                id,
-                args,
-                module,
-                variant,
-                ..
-            } => match actual {
-                Type::Any => true,
-                Type::Enum {
-                    id: aid,
-                    args: aargs,
-                    module: amodule,
-                    variant: avariant,
-                    ..
-                } => {
-                    module == amodule
-                        && id == aid
-                        && variant
-                            .as_ref()
-                            .is_none_or(|v| avariant.as_ref() == Some(v))
-                        && args
-                            .iter()
-                            .zip(aargs.iter())
-                            .all(|(a, b)| a.is_top() || b.is_top() || a.accepts(b))
-                }
-                _ => false,
-            },
-            Type::TypeTable(fields, _) => match actual {
-                Type::TypeTable(af, _) => fields.iter().all(|(k, dv)| {
-                    af.iter()
-                        .find(|(ak, _)| ak == k)
-                        .is_some_and(|(_, av)| dv.accepts(av))
-                        || dv.accepts(&Type::Nil)
-                }),
-                // `{}` is a record with nothing to check: every table is one
-                Type::Table(..) if fields.is_empty() => true,
-                _ => *actual == Type::Any,
-            },
-            Type::TypeTuple(items, rest) => match actual {
-                Type::Array(Some(inner)) => {
-                    let members: &[Type] = match &**inner {
-                        Type::Union(us) => us,
-                        other => std::slice::from_ref(other),
-                    };
-                    members.iter().all(|m| items.iter().any(|i| i.accepts(m)))
-                }
-                Type::Array(None) => true,
-                Type::TypeTuple(items2, rest2) => {
-                    // The expected prefix has to be there: a tail means the
-                    // sequence may stop early, so it cannot fill a fixed slot.
-                    let prefix = items.len() <= items2.len()
-                        && items.iter().zip(items2).all(|(a, b)| a.accepts(b));
-                    let tail = match rest {
-                        // A closed tuple is exactly as long as it says.
-                        None => items2.len() == items.len() && rest2.is_none(),
-                        // Every slot past the prefix and the actual tail, if
-                        // any, are elements of the expected tail.
-                        Some(e) => {
-                            items2.iter().skip(items.len()).all(|t| e.accepts(t))
-                                && rest2.as_deref().is_none_or(|t| e.accepts(t))
-                        }
-                    };
-                    prefix && tail
-                }
-                _ => *actual == Type::Any,
-            },
-            // A coroutine is a coroutine: nothing else stands in for one, and
-            // one stands in for nothing else.
-            Type::Coroutine => matches!(actual, Type::Coroutine | Type::Any),
-            // A userdata is the userdata it names. An unnamed one is a userdata
-            // of any kind, and takes any of them.
-            Type::UserData { name, .. } => match actual {
-                Type::Any => true,
-                Type::UserData { name: other, .. } => name.is_empty() || *name == *other,
-                _ => false,
-            },
-            Type::Union(u) => match actual {
-                Type::Any => true,
-                Type::Union(u2) => u2
-                    .iter()
-                    .all(|i| u.contains(i) || u.iter().any(|v| v.accepts(i))),
-                c => u.contains(c) || u.iter().any(|v| v.accepts(c)),
-            },
-            Type::Rec(inner) => rec_accepts(inner, actual),
-            _ => actual == self || matches!(actual, Type::Any | Type::Never),
-        }
-    }
-
     /// Like `accepts`, but Literal members additionally compare against a
     /// compile-time constant (so `local f: Flag = "read"` works while a
     /// runtime string value is rejected).
     pub fn accepts_value(&self, actual: &Type, cv: Option<&ConstValue>) -> bool {
-        match self {
-            Type::Pattern(p) => {
-                if let Pred::Quant(q, inner) = &p.pred {
-                    return quant_holds(*q, inner, actual);
+        if let Some(pred) = self.pattern_pred() {
+            let mut base = self.clone();
+            base.modifiers
+                .marks
+                .retain(|m| !matches!(m, TypeMark::Pattern(_)));
+            let pattern = Pattern {
+                base,
+                pred: pred.clone(),
+            };
+            if let Pred::Quant(q, inner) = pred {
+                return quant_holds(*q, inner, actual);
+            }
+            return match cv {
+                Some(value) => pattern.check(value),
+                None => match actual.pattern_pred() {
+                    Some(other) => {
+                        let mut other_base = actual.clone();
+                        other_base
+                            .modifiers
+                            .marks
+                            .retain(|m| !matches!(m, TypeMark::Pattern(_)));
+                        pattern.accepts(&Pattern {
+                            base: other_base,
+                            pred: other.clone(),
+                        })
+                    }
+                    None => pattern.base.accepts_value(actual, None),
+                },
+            };
+        }
+        if let Some(label) = self.modifiers.marks.iter().find_map(|mark| match mark {
+            TypeMark::Brand(label) => Some(label),
+            _ => None,
+        }) {
+            let mut base = self.clone();
+            base.modifiers
+                .marks
+                .retain(|m| !matches!(m, TypeMark::Brand(_)));
+            let actual_label = actual.modifiers.marks.iter().find_map(|mark| match mark {
+                TypeMark::Brand(label) => Some(label),
+                _ => None,
+            });
+            return match actual_label {
+                Some(other) => {
+                    if label != other {
+                        return false;
+                    }
+                    let mut actual_base = actual.clone();
+                    actual_base
+                        .modifiers
+                        .marks
+                        .retain(|m| !matches!(m, TypeMark::Brand(_)));
+                    base.accepts_value(&actual_base, cv)
                 }
-                return match cv {
-                    Some(value) => p.check(value),
-                    None => match actual {
-                        Type::Pattern(other) => p.accepts(other),
-                        _ => p.base.accepts_value(actual.base(), None),
-                    },
-                };
-            }
-            Type::Brand(b) => {
-                return match actual {
-                    Type::Brand(a) => b.label == a.label && b.base.accepts_value(&a.base, cv),
-                    Type::Any => true,
-                    _ => cv.is_some_and(|value| match b.label {
-                        Label::Unit(_) => b.base.accepts(&Type::Literal(value.clone())),
-                        Label::Nominal(_) => false,
-                    }),
-                };
-            }
-            _ => {}
+                None if actual.kind == TypeKind::Any => true,
+                None => cv.is_some_and(|value| match label {
+                    Label::Unit(_) => base.accepts(&Type::Literal(value.clone())),
+                    Label::Nominal(_) => false,
+                }),
+            };
         }
 
-        if matches!(actual, Type::Unknown) {
-            return matches!(self, Type::Any);
+        if actual.kind == TypeKind::Unknown {
+            return self.kind == TypeKind::Any;
         }
 
-        match self {
-            Type::Literal(lv) => match cv {
+        match &self.kind {
+            TypeKind::Literal(lv) => match cv {
                 Some(cv) => lv == cv,
                 // A value whose type is this literal says as much as the value
                 // itself would, and a value can carry that type without being
@@ -3092,21 +3015,21 @@ impl Type {
                 // and it is still `1`.
                 None => self.accepts(actual),
             },
-            Type::Union(u) => match actual {
-                Type::Any => true,
-                Type::Union(u2) => u2
+            TypeKind::Union(u) => match &actual.kind {
+                TypeKind::Any => true,
+                TypeKind::Union(u2) => u2
                     .iter()
                     .all(|i| u.contains(i) || u.iter().any(|m| m.accepts_value(i, cv))),
-                c => u.contains(c) || u.iter().any(|m| m.accepts_value(c, cv)),
+                _ => u.contains(actual) || u.iter().any(|m| m.accepts_value(actual, cv)),
             },
-            Type::Rec(inner) => {
+            TypeKind::Recursive(inner) => {
                 let mut visited = std::collections::HashSet::new();
                 rec_bisim(inner, actual, &mut visited)
             }
-            ty if ty.is_top() => true,
-            Type::Never => false,
-            Type::Nil => matches!(actual, Type::Nil | Type::Any),
-            other => other.accepts(actual),
+            _ if self.is_top() => true,
+            TypeKind::Never => false,
+            TypeKind::Nil => matches!(actual.kind, TypeKind::Nil | TypeKind::Any),
+            _ => self.accepts(actual),
         }
     }
 }
@@ -3118,15 +3041,15 @@ impl BitAnd for Type {
         if self == rhs {
             return self;
         }
-        match (self, rhs) {
-            (Type::Literal(ConstValue::Bool(b)), Type::Literal(ConstValue::Bool(b2)))
+        match (self.kind, rhs.kind) {
+            (TypeKind::Literal(ConstValue::Bool(b)), TypeKind::Literal(ConstValue::Bool(b2)))
                 if b != b2 =>
             {
                 Type::Bool
             }
-            (Type::Never, _) | (_, Type::Never) => Type::Never,
-            (Type::Any, _) | (_, Type::Any) => Type::Any,
-            (Type::TypeTable(a, _), Type::TypeTable(b, _)) => {
+            (TypeKind::Never, _) | (_, TypeKind::Never) => Type::Never,
+            (TypeKind::Any, _) | (_, TypeKind::Any) => Type::Any,
+            (TypeKind::Record(a, _), TypeKind::Record(b, _)) => {
                 let mut items = HashMap::new();
                 for (k, v) in a.into_iter().chain(b) {
                     if items.insert(k, v).is_some() {
@@ -3135,12 +3058,12 @@ impl BitAnd for Type {
                 }
                 Type::TypeTable(items.into_iter().collect(), None)
             }
-            (Type::Float, Type::Int) | (Type::Int, Type::Float) => Type::Int,
-            (Type::Array(i1), Type::Array(i2)) => match (i1, i2) {
+            (TypeKind::Float, TypeKind::Int) | (TypeKind::Int, TypeKind::Float) => Type::Int,
+            (TypeKind::Array(i1), TypeKind::Array(i2)) => match (i1, i2) {
                 (None, _) | (_, None) => Type::Array(None),
                 (Some(i1), Some(i2)) => Type::Array(Some(Box::new(*i1 | *i2))),
             },
-            (Type::Table(i1, j1, m1), Type::Table(i2, j2, m2)) => Type::Table(
+            (TypeKind::Table(i1, j1, m1), TypeKind::Table(i2, j2, m2)) => Type::Table(
                 match (i1, i2) {
                     (None, _) | (_, None) => None,
                     (Some(i1), Some(i2)) => Some(Box::new(*i1 | *i2)),
@@ -3167,19 +3090,14 @@ impl Type {
         // a `T | nil` that solved to `X | nil` has to read as one nil, not two
         let mut flat: Vec<Type> = vec![];
         for ty in kept {
-            match ty {
-                Type::Union(us) => {
-                    for member in us {
-                        if !flat.contains(&member) {
-                            flat.push(member);
-                        }
+            if let TypeKind::Union(us) = ty.kind {
+                for member in us {
+                    if !flat.contains(&member) {
+                        flat.push(member);
                     }
                 }
-                other => {
-                    if !flat.contains(&other) {
-                        flat.push(other);
-                    }
-                }
+            } else if !flat.contains(&ty) {
+                flat.push(ty);
             }
         }
         let mut kept = flat.into_iter();
@@ -3206,18 +3124,19 @@ impl Type {
 impl BitOr for Type {
     type Output = Type;
     fn bitor(self, rhs: Self) -> Self::Output {
-        match (self, rhs) {
-            (Type::Never, a) | (a, Type::Never) => a,
-            (Type::TypeTable(..), Type::Table(None, None, m))
-            | (Type::Table(None, None, m), Type::TypeTable(..)) => Type::Table(None, None, m),
-            (Type::TypeTable(..), Type::Table(k, None, m))
-            | (Type::Table(k, None, m), Type::TypeTable(..))
-                if matches!(k.as_deref(), Some(Type::String)) =>
+        match (self.kind.clone(), rhs.kind.clone()) {
+            (TypeKind::Never, _) => rhs,
+            (_, TypeKind::Never) => self,
+            (TypeKind::Record(..), TypeKind::Table(None, None, m))
+            | (TypeKind::Table(None, None, m), TypeKind::Record(..)) => Type::Table(None, None, m),
+            (TypeKind::Record(..), TypeKind::Table(k, None, m))
+            | (TypeKind::Table(k, None, m), TypeKind::Record(..))
+                if matches!(k.as_deref().map(|k| &k.kind), Some(TypeKind::String)) =>
             {
                 Type::Table(Some(Box::new(Type::String)), None, m)
             }
-            (Type::Any, _) | (_, Type::Any) => Type::Any,
-            (Type::Union(a), Type::Union(b)) => {
+            (TypeKind::Any, _) | (_, TypeKind::Any) => Type::Any,
+            (TypeKind::Union(a), TypeKind::Union(b)) => {
                 let mut vec = a.into_vec();
                 for bi in b {
                     if !vec.contains(&bi) {
@@ -3226,21 +3145,23 @@ impl BitOr for Type {
                 }
                 Type::Union(vec.into_boxed_slice())
             }
-            (Type::Union(a), b) => {
+            (TypeKind::Union(a), _) => {
                 let mut vec = a.into_vec();
-                if !vec.contains(&b) {
-                    vec.push(b);
+                if !vec.contains(&rhs) {
+                    vec.push(rhs);
                 }
                 Type::Union(vec.into_boxed_slice())
             }
-            (Type::Float, Type::Int) | (Type::Int, Type::Float) => Type::Float,
-            (a, b) if a == b => a,
-            (Type::Literal(ConstValue::Bool(a)), Type::Literal(ConstValue::Bool(b))) if a != b => {
+            (TypeKind::Float, TypeKind::Int) | (TypeKind::Int, TypeKind::Float) => Type::Float,
+            _ if self == rhs => self,
+            (TypeKind::Literal(ConstValue::Bool(a)), TypeKind::Literal(ConstValue::Bool(b)))
+                if a != b =>
+            {
                 Type::Bool
             }
-            (a, b) if a.accepts(&b) && folds_into(&a, &b) => a,
-            (a, b) if b.accepts(&a) && folds_into(&b, &a) => b,
-            (a, b) => Type::Union([a, b].into()),
+            _ if self.accepts(&rhs) && folds_into(&self, &rhs) => self,
+            _ if rhs.accepts(&self) && folds_into(&rhs, &self) => rhs,
+            _ => Type::Union([self, rhs].into()),
         }
     }
 }
@@ -3272,15 +3193,15 @@ fn rec_bisim_ctx<'a>(
         return true;
     }
 
-    match (expected, actual) {
-        (Type::Rec(inner), _) => {
+    match (&expected.kind, &actual.kind) {
+        (TypeKind::Recursive(inner), _) => {
             binders.push((String::new().into_boxed_str(), inner));
             let r = rec_bisim_ctx(inner, actual, visited, binders);
             binders.pop();
             r
         }
-        (_, Type::Rec(ainner)) => rec_bisim_ctx(expected, ainner, visited, binders),
-        (Type::Param(name), _) => {
+        (_, TypeKind::Recursive(ainner)) => rec_bisim_ctx(expected, ainner, visited, binders),
+        (TypeKind::Param(name), _) => {
             // Only the markers a recursion introduced stand for its back edge.
             // A generic `T` that happens to sit inside the same `Rec` is still a
             // free variable, and the solver is what compares it.
@@ -3293,36 +3214,35 @@ fn rec_bisim_ctx<'a>(
                 _ => true,
             }
         }
-        (_, Type::Param(_)) => true,
-        (Type::Union(us), _) => {
+        (_, TypeKind::Param(_)) => true,
+        (TypeKind::Union(us), _) => {
             us.iter()
                 .any(|u| rec_bisim_ctx(u, actual, visited, binders))
-                || *actual == Type::Any
+                || actual.kind == TypeKind::Any
         }
-        (_, Type::Union(aus)) => {
+        (_, TypeKind::Union(aus)) => {
             aus.iter()
                 .all(|au| rec_bisim_ctx(expected, au, visited, binders))
-                || *expected == Type::Any
+                || expected.kind == TypeKind::Any
         }
-        (Type::Array(Some(inner)), Type::Array(a)) => a
+        (TypeKind::Array(Some(inner)), TypeKind::Array(a)) => a
             .as_deref()
             .is_none_or(|aa| rec_bisim_ctx(inner, aa, visited, binders)),
-        (Type::Array(None), Type::Array(_)) => true,
-        (Type::TypeTuple(items, rest), Type::Array(Some(inner))) => {
-            let members: Vec<&Type> = match &**inner {
-                Type::Union(us) => us.iter().collect(),
-                other => vec![other],
+        (TypeKind::Array(None), TypeKind::Array(_)) => true,
+        (TypeKind::Tuple(items, rest), TypeKind::Array(Some(inner))) => {
+            let members: Vec<&Type> = match &inner.kind {
+                TypeKind::Union(us) => us.iter().collect(),
+                _ => vec![inner.as_ref()],
             };
             let slots: Vec<&Type> = items.iter().chain(rest.as_deref()).collect();
             members
                 .iter()
                 .all(|m| slots.iter().any(|i| rec_bisim_ctx(i, m, visited, binders)))
         }
-        (Type::TypeTuple(_, _), Type::Array(None)) => true,
-        (Type::Function(None), Type::Function(_)) | (Type::Function(_), Type::Function(None)) => {
-            true
-        }
-        (Type::Function(Some(ef)), Type::Function(Some(af))) => {
+        (TypeKind::Tuple(_, _), TypeKind::Array(None)) => true,
+        (TypeKind::Function(None), TypeKind::Function(_))
+        | (TypeKind::Function(_), TypeKind::Function(None)) => true,
+        (TypeKind::Function(Some(ef)), TypeKind::Function(Some(af))) => {
             ef.var_arg == af.var_arg
                 && ef.return_var_arg.is_some() == af.return_var_arg.is_some()
                 && ef.params.len() == af.params.len()
@@ -3338,7 +3258,7 @@ fn rec_bisim_ctx<'a>(
                     .zip(af.returns.iter())
                     .all(|(e, a)| rec_bisim_ctx(e, a, visited, binders))
         }
-        (Type::TypeTable(fields, _), Type::TypeTable(af, _)) => fields.iter().all(|(k, dv)| {
+        (TypeKind::Record(fields, _), TypeKind::Record(af, _)) => fields.iter().all(|(k, dv)| {
             af.iter()
                 .find(|(ak, _)| ak == k)
                 .is_some_and(|(_, av)| rec_bisim_ctx(dv, av, visited, binders))
@@ -3414,8 +3334,8 @@ impl Constraint {
 #[cfg(test)]
 mod tests {
     use super::{
-        Brand, CmpOp, FunctionType, Label, ModifiedType, NumPred, NumSet, Pattern, Pred,
-        ReadonlyKind, TextPred, Type, TypeMark, Units,
+        Brand, CmpOp, DukaType, FunctionType, Label, NumPred, NumSet, Pattern, Pred, ReadonlyKind,
+        TextPred, Type, TypeKind, TypeMark, TypeModifiers, Units,
     };
     use crate::value::{ConstValue, DukaInt};
 
@@ -3449,10 +3369,80 @@ mod tests {
     }
 
     #[test]
+    fn type_kind_children_keep_their_modifiers() {
+        let legacy = Type::Array(Some(Box::new(Type::Int.readonly(ReadonlyKind::Deep))));
+        let migrated = DukaType::from_type(&legacy);
+        let TypeKind::Array(Some(inner)) = migrated.kind else {
+            panic!("expected array type");
+        };
+
+        assert_eq!(inner.modifiers.readonly, Some(ReadonlyKind::Deep));
+        assert_eq!(
+            DukaType {
+                kind: TypeKind::Array(Some(inner)),
+                modifiers: TypeModifiers::default(),
+            },
+            legacy
+        );
+    }
+
+    #[test]
+    fn mutable_modifier_rejects_readonly_values() {
+        let mutable = Type::Array(Some(Box::new(Type::Int))).readonly(ReadonlyKind::Mutable);
+        let shallow_readonly =
+            Type::Array(Some(Box::new(Type::Int))).readonly(ReadonlyKind::Shallow);
+        let deep_readonly = Type::Array(Some(Box::new(Type::Int))).readonly(ReadonlyKind::Deep);
+        let plain = Type::Array(Some(Box::new(Type::Int)));
+
+        assert!(mutable.accepts(&plain));
+        assert!(!mutable.accepts(&shallow_readonly));
+        assert!(!mutable.accepts(&deep_readonly));
+        assert!(
+            Type::Array(Some(Box::new(Type::Int)))
+                .readonly(ReadonlyKind::Shallow)
+                .accepts(&mutable)
+        );
+        assert!(
+            !Type::Array(Some(Box::new(Type::Int)))
+                .readonly(ReadonlyKind::Deep)
+                .accepts(&shallow_readonly)
+        );
+        assert!(plain.accepts(&deep_readonly));
+    }
+
+    #[test]
+    fn duka_type_assignability_checks_nested_modifiers_and_unions() {
+        let mutable = DukaType::new(TypeKind::Array(Some(Box::new(DukaType::new(
+            TypeKind::Int,
+        )))))
+        .readonly(ReadonlyKind::Mutable);
+        let readonly = DukaType::new(TypeKind::Array(Some(Box::new(DukaType::new(
+            TypeKind::Int,
+        )))))
+        .readonly(ReadonlyKind::Deep);
+        assert!(!mutable.accepts(&readonly));
+
+        let brand = |name: &str| {
+            let mut ty = DukaType::new(TypeKind::Int);
+            ty.modifiers
+                .push_mark(TypeMark::Brand(Label::Nominal(name.into())));
+            ty
+        };
+        assert!(!brand("meters").accepts(&brand("seconds")));
+
+        let expected = DukaType::new(TypeKind::Union([DukaType::new(TypeKind::Int)].into()));
+        assert!(expected.accepts(&DukaType::new(TypeKind::Literal(ConstValue::Int(1)))));
+    }
+
+    #[test]
     fn modifiers_support_multiple_marks_and_one_unit() {
-        let mut modified = ModifiedType::from_type(&Type::Int);
-        modified.modifiers.push_mark(TypeMark::Brand(Label::Nominal("user".into())));
-        modified.modifiers.push_mark(TypeMark::Brand(Label::Nominal("key".into())));
+        let mut modified = DukaType::from_type(&Type::Int);
+        modified
+            .modifiers
+            .push_mark(TypeMark::Brand(Label::Nominal("user".into())));
+        modified
+            .modifiers
+            .push_mark(TypeMark::Brand(Label::Nominal("key".into())));
         modified.modifiers.push_mark(TypeMark::Brand(Label::Unit(
             Units::parse("m").expect("unit"),
         )));
@@ -3506,14 +3496,7 @@ mod tests {
     #[test]
     fn table_accepts_object() {
         let table = Type::Table(None, None, None);
-        let obj = Type::Object {
-            id: 0,
-            name: "A".into(),
-            base: None,
-            args: [].into(),
-            module: None,
-            mt: None,
-        };
+        let obj = Type::Object(0, "A".into(), None, [].into(), None, None);
         assert!(table.accepts(&obj));
         assert!(!obj.accepts(&table));
         assert!(obj.accepts(&obj.clone()));
@@ -3521,24 +3504,17 @@ mod tests {
 
     #[test]
     fn a_class_in_another_module_is_only_itself() {
-        let here = Type::Object {
-            id: 0,
-            name: "Point".into(),
-            base: None,
-            args: [].into(),
-            module: None,
-            mt: None,
-        };
+        let here = Type::Object(0, "Point".into(), None, [].into(), None, None);
         // the same id and the same name, declared elsewhere: two analyses number
         // their classes from zero, so this is a different class
-        let there = Type::Object {
-            id: 0,
-            name: "Point".into(),
-            base: None,
-            args: [].into(),
-            module: Some("m.duka".into()),
-            mt: None,
-        };
+        let there = Type::Object(
+            0,
+            "Point".into(),
+            None,
+            [].into(),
+            Some("m.duka".into()),
+            None,
+        );
         assert!(!here.accepts(&there), "a name is not a class");
         assert!(!there.accepts(&here));
         assert!(there.accepts(&Type::Any), "and `any` still stands in");
@@ -3563,26 +3539,26 @@ mod tests {
             ],
             Some(Box::new(Type::Param("V".into()))),
         );
-        let mapped = super::map_type(&t, &mut |leaf| match leaf {
-            Type::Param(_) => Some(Type::Int),
+        let mapped = super::map_type(&t, &mut |leaf| match &leaf.kind {
+            TypeKind::Param(_) => Some(Type::Int),
             _ => None,
         });
-        let Type::TypeTuple(items, rest) = &mapped else {
+        let TypeKind::Tuple(items, rest) = &mapped.kind else {
             panic!("the shape is kept");
         };
-        assert!(matches!(rest.as_deref(), Some(Type::Int)));
-        let Type::TypeTable(fields, mt) = &items[0] else {
+        assert!(matches!(rest.as_deref(), Some(t) if t.kind == TypeKind::Int));
+        let TypeKind::Record(fields, mt) = &items[0].kind else {
             panic!("a record stays a record");
         };
-        assert!(matches!(*fields[0].1, Type::Int));
-        let Some(Type::Array(Some(inner))) = mt.as_deref() else {
+        assert!(matches!(fields[0].1.kind, TypeKind::Int));
+        let Some(TypeKind::Array(Some(inner))) = mt.as_deref().map(|mt| &mt.kind) else {
             panic!("the metatable is walked too");
         };
-        assert!(matches!(**inner, Type::Int));
-        let Type::Function(Some(sig)) = &items[1] else {
+        assert!(matches!(inner.kind, TypeKind::Int));
+        let TypeKind::Function(Some(sig)) = &items[1].kind else {
             panic!("a function stays a function");
         };
-        assert!(matches!(sig.params[0], Type::Int));
+        assert!(matches!(sig.params[0].kind, TypeKind::Int));
     }
 
     fn ft(params: &[Type], var_arg: bool, returns: &[Type], return_var_arg: bool) -> FunctionType {
@@ -3658,22 +3634,15 @@ mod tests {
         assert_eq!(with, Type::Table(None, None, Some(Box::new(meta()))));
         assert_ne!(plain, with);
         assert_ne!(
-            Type::Object {
-                id: 0,
-                name: "A".into(),
-                base: None,
-                args: [].into(),
-                module: None,
-                mt: None,
-            },
-            Type::Object {
-                id: 0,
-                name: "A".into(),
-                base: None,
-                args: [].into(),
-                module: None,
-                mt: Some(Box::new(meta())),
-            }
+            Type::Object(0, "A".into(), None, [].into(), None, None),
+            Type::Object(
+                0,
+                "A".into(),
+                None,
+                [].into(),
+                None,
+                Some(Box::new(meta()))
+            )
         );
     }
 
@@ -3681,7 +3650,7 @@ mod tests {
     fn a_union_keeps_tables_that_differ_only_by_metatable() {
         let union = Type::Table(None, None, None) | Type::Table(None, None, Some(Box::new(meta())));
         assert!(
-            matches!(&union, Type::Union(ms) if ms.len() == 2),
+            matches!(&union.kind, TypeKind::Union(ms) if ms.len() == 2),
             "{union:?}"
         );
         assert_eq!(
@@ -3725,17 +3694,31 @@ mod tests {
             "table + metatable int"
         );
         assert_eq!(
-            Type::Object {
-                id: 0,
-                name: "A".into(),
-                base: None,
-                args: [].into(),
-                module: None,
-                mt: Some(Box::new(Type::Int)),
-            }
+            Type::Object(
+                0,
+                "A".into(),
+                None,
+                [].into(),
+                None,
+                Some(Box::new(Type::Int))
+            )
             .to_string(),
             "A + metatable int"
         );
+
+        for ty in [
+            Type::Table(None, None, Some(Box::new(Type::Int))),
+            Type::Object(
+                0,
+                "A".into(),
+                None,
+                [].into(),
+                None,
+                Some(Box::new(Type::Int))
+            ),
+        ] {
+            assert_eq!(DukaType::from_type(&ty).to_string(), ty.to_string());
+        }
     }
 
     fn brand(base: Type, label: &str) -> Type {

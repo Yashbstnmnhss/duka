@@ -90,6 +90,8 @@ pub mod cpar {
         // SUPER = "super"
     );
 
+    const_str!(PAT_QUAT_ALL = "forall");
+    const_str!(PAT_QUAT_ANY = "exists");
     const_str!(PAT_LEN_ID = "len");
     const_str!(
         [TYPE_PATS; 16]
@@ -187,7 +189,7 @@ pub mod csugar {
     const_str!(NEW_FUNC = "new");
 
     const_str!(ENUM_TAG = "tag");
-    const_str!(ENUM_VAUE = "value");
+    const_str!(ENUM_VALUE = "value");
 
     // The receiver the generated `new` binds. It is `self` under a generated
     // name, because `self` itself is reserved and the scope pass reads this

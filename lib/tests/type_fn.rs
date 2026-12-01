@@ -1942,6 +1942,9 @@ return a
     )
     .unwrap_err();
     let message = err.to_string();
-    assert!(message.contains("left operand is not a concrete type"), "{message}");
+    assert!(
+        message.contains("left operand is not a concrete type"),
+        "{message}"
+    );
     assert!(message.contains("3:5-3:17"), "operand span: {message}");
 }

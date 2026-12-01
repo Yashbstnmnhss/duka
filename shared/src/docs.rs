@@ -8,7 +8,7 @@ use std::fmt::Display;
 use crate::{
     attributes::{self, AttrReturns, Attributes},
     constants::ctype,
-    dtype::{FunctionType, Type, TypeVar},
+    dtype::{DukaType, FunctionType, ReadonlyKind, Type, TypeKind, TypeVar},
     value::ConstValue,
 };
 
@@ -140,17 +140,17 @@ pub fn keyword_doc(name: &str) -> Option<&'static Doc> {
 }
 
 pub fn type_doc(ty: &Type) -> Option<&'static Doc> {
-    let name = match ty {
-        Type::Coroutine => "Coroutine",
-        Type::Nil => "Nil",
-        Type::Bool => "Bool",
-        Type::Int => "Int",
-        Type::Float => "Float",
-        Type::String => "String",
-        Type::Array(_) => "Array",
-        Type::Table(..) => "Table",
-        Type::Any => "Any",
-        Type::Never => "Never",
+    let name = match &ty.kind {
+        TypeKind::Coroutine => "Coroutine",
+        TypeKind::Nil => "Nil",
+        TypeKind::Bool => "Bool",
+        TypeKind::Int => "Int",
+        TypeKind::Float => "Float",
+        TypeKind::String => "String",
+        TypeKind::Array(_) => "Array",
+        TypeKind::Table(..) => "Table",
+        TypeKind::Any => "Any",
+        TypeKind::Never => "Never",
         _ => return None,
     };
     TYPE_DOCS.iter().find_map(|d| match d {
@@ -287,8 +287,8 @@ impl MetaInfo {
 
     /// A return protocol fills an empty declaration; slots written out win
     fn apply_returns(&self, ty: Type) -> Type {
-        let written = match ty {
-            Type::Function(Some(ref ft)) => !ft.returns.is_empty(),
+        let written = match &ty.kind {
+            TypeKind::Function(Some(ft)) => !ft.returns.is_empty(),
             _ => false,
         };
         let (returns, return_var_arg) = match attributes::get_returns(self.flags) {
@@ -297,13 +297,16 @@ impl MetaInfo {
             Some(AttrReturns::Exit) => ([].into(), None),
             None => return ty,
         };
-        match ty {
-            Type::Function(Some(ft)) => Type::Function(Some(FunctionType {
-                returns,
-                return_var_arg,
-                ..ft
-            })),
-            other => other,
+        match ty.kind {
+            TypeKind::Function(Some(ft)) => DukaType {
+                kind: TypeKind::Function(Some(FunctionType {
+                    returns,
+                    return_var_arg,
+                    ..ft
+                })),
+                modifiers: ty.modifiers,
+            },
+            _ => ty,
         }
     }
 
@@ -499,6 +502,7 @@ pub struct ParamMeta {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DocType {
     Base(Type),
+    Modified(&'static DocType, ReadonlyKind),
     /// This is special for compile-time
     StringLiteral(&'static str),
     /// A type parameter the signature declares, written as the bare name. A
@@ -536,6 +540,7 @@ impl DocType {
             DocType::Named(..) => true,
             DocType::Union(ts) => ts.iter().any(DocType::calls_a_type_fn),
             DocType::Array(inner) => inner.calls_a_type_fn(),
+            DocType::Modified(inner, _) => inner.calls_a_type_fn(),
             DocType::Table(k, v) => {
                 k.is_some_and(DocType::calls_a_type_fn) || v.is_some_and(DocType::calls_a_type_fn)
             }
@@ -557,11 +562,11 @@ impl DocType {
                 sl.to_owned().into_bytes().into_boxed_slice(),
             )),
             DocType::Base(t) => t,
+            DocType::Modified(inner, kind) => {
+                (*inner).clone().into_type_with(resolve).readonly(kind)
+            }
             DocType::Param(name) => Type::Param((*name).into()),
-            DocType::UserData(name) => Type::UserData {
-                name: (*name).into(),
-                mt: None,
-            },
+            DocType::UserData(name) => Type::UserData((*name).into(), None),
             DocType::Named(name, args) => {
                 let args: Vec<Type> = args
                     .iter()
@@ -642,6 +647,11 @@ impl Display for DocType {
             match self {
                 DocType::StringLiteral(sl) => format!("{sl:?}"),
                 DocType::Base(t) => t.to_string(),
+                DocType::Modified(inner, ReadonlyKind::Shallow) => {
+                    format!("readonly(shallow) {inner}")
+                }
+                DocType::Modified(inner, ReadonlyKind::Deep) => format!("readonly {inner}"),
+                DocType::Modified(inner, ReadonlyKind::Mutable) => format!("mutable {inner}"),
                 DocType::Param(name) => (*name).to_owned(),
                 DocType::Named(name, params) =>
                     if params.is_empty() {
@@ -726,12 +736,10 @@ mod tests {
 
     #[test]
     fn doc_type_function_carries_vararg_flags() {
-        let doc = DocType::Function(
-            &[DocType::Base(Type::Int), DocType::VarArg(None)],
-            &[DocType::VarArg(None)],
-            &[],
-        );
-        let Type::Function(Some(ft)) = Type::from(doc) else {
+        static PARAMS: &[DocType] = &[DocType::Base(Type::Int), DocType::VarArg(None)];
+        static RETURNS: &[DocType] = &[DocType::VarArg(None)];
+        let doc = DocType::Function(PARAMS, RETURNS, &[]);
+        let TypeKind::Function(Some(ft)) = Type::from(doc).kind else {
             panic!("expected a function type");
         };
         assert!(ft.var_arg);
@@ -771,7 +779,7 @@ mod tests {
             },
             flags: FLAGS,
         };
-        let Type::Function(Some(ft)) = MEMBER.get_type() else {
+        let TypeKind::Function(Some(ft)) = MEMBER.get_type().kind else {
             panic!("expected a function type");
         };
         assert_eq!(
@@ -804,7 +812,7 @@ mod tests {
             },
             flags: FLAGS,
         };
-        let Type::Function(Some(ft)) = MEMBER.get_type() else {
+        let TypeKind::Function(Some(ft)) = MEMBER.get_type().kind else {
             panic!("expected a function type");
         };
         let effects = ft.effects.expect("effects");
@@ -829,7 +837,7 @@ mod tests {
             pack: false,
         }];
         let doc = DocType::Function(&[DocType::Param("T")], &[DocType::Param("T")], VARS);
-        let Type::Function(Some(ft)) = Type::from(doc) else {
+        let TypeKind::Function(Some(ft)) = Type::from(doc).kind else {
             panic!("expected a function type");
         };
         assert_eq!(ft.type_vars.len(), 1);
@@ -857,7 +865,8 @@ mod tests {
     /// applies it.
     #[test]
     fn a_named_type_carries_what_it_is_applied_to() {
-        let doc = DocType::Named("Optional", &[DocType::Base(Type::Int)]);
+        static OPTIONAL_ARGS: &[DocType] = &[DocType::Base(Type::Int)];
+        let doc = DocType::Named("Optional", OPTIONAL_ARGS);
         let resolved = doc.into_type_with(&|name, args| {
             assert_eq!(name, "Optional");
             assert_eq!(args, &[Type::Int]);
@@ -896,7 +905,7 @@ mod tests {
             },
             flags: &[],
         };
-        let Type::Function(Some(ft)) = INFO.get_type() else {
+        let TypeKind::Function(Some(ft)) = INFO.get_type().kind else {
             panic!("expected a function type");
         };
         assert_eq!(ft.type_vars.len(), 1);

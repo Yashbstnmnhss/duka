@@ -397,5 +397,8 @@ fn same_enum_variant_name_in_two_modules_has_distinct_runtime_tag() {
     let ta = s_in(&vm, r#"return require("a").E.Red.tag"#).unwrap();
     let tb = s_in(&vm, r#"return require("b").E.Red.tag"#).unwrap();
     assert_ne!(ta, tb, "tags must carry their module");
-    assert!(ta.contains("E::Red") && tb.contains("E::Red"), "{ta} / {tb}");
+    assert!(
+        ta.contains("E::Red") && tb.contains("E::Red"),
+        "{ta} / {tb}"
+    );
 }

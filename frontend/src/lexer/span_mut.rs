@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use duka_shared::{
-    dtype::{Kind, KindShape, Ty},
+    dtype::{DukaType, Kind, KindShape},
     effects::EffectSet,
     errors::Span,
     types::{BinOp, LogicDatabase, Pipeline, SourceInfo, SysCall, UnOp},
@@ -107,7 +107,7 @@ impl<L> SpanMut for Kind<L> {
     fn span_mut(&mut self, _f: &mut dyn FnMut(&mut Span)) {}
 }
 
-impl<L> SpanMut for Ty<L> {
+impl<L> SpanMut for DukaType<L> {
     fn span_mut(&mut self, _f: &mut dyn FnMut(&mut Span)) {}
 }
 

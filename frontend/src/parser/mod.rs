@@ -12,7 +12,7 @@ use ast::{
 use duka_shared::{
     config::DukaParserConfig,
     constants::{catt, clex, cpar, csugar, ctype},
-    dtype::{CmpOp, KindShape, Quant, Type},
+    dtype::{CmpOp, DukaType, KindShape, Quant, Type, TypeKind},
     errors::{DukaLexerError, DukaParserError, DukaSpannedError, Span},
     types::{
         BinOp, DukaParser, Fact, Goal, LogicDatabase, LogicOp, Query, QueryCount, Rule, SourceInfo,
@@ -1000,7 +1000,7 @@ impl Parser<Token> {
                         None => must!(self.expr())?,
                     };
                     self.must_token(TokenKind::Do)?;
-                    let mut body = self.block([TokenKind::End])?;
+                    let body = self.block([TokenKind::End])?;
                     let (cond, body) = if let Some((cond, destruct, value)) = local_cond {
                         let span = value.1;
                         let temp = csugar::MATCHEE.to_owned();
@@ -1122,37 +1122,37 @@ impl Parser<Token> {
         Ok(body)
     }
 
-    fn where_pat(&mut self) -> Result<PatternDesc, DukaSpannedError> {
-        let mut left = self.where_pat_and()?;
+    fn pattern_type(&mut self) -> Result<PatternDesc, DukaSpannedError> {
+        let mut left = self.pattern_type_and()?;
         while self.then(TokenKind::Or)? {
-            let right = self.where_pat_and()?;
+            let right = self.pattern_type_and()?;
             let span = left.span() + right.span();
             left = PatternDesc::Or(Box::new(left), Box::new(right), span);
         }
         Ok(left)
     }
 
-    fn where_pat_and(&mut self) -> Result<PatternDesc, DukaSpannedError> {
-        let mut left = self.where_pat_atom()?;
+    fn pattern_type_and(&mut self) -> Result<PatternDesc, DukaSpannedError> {
+        let mut left = self.pattern_type_atom()?;
         while self.then(TokenKind::And)? {
-            let right = self.where_pat_atom()?;
+            let right = self.pattern_type_atom()?;
             let span = left.span() + right.span();
             left = PatternDesc::And(Box::new(left), Box::new(right), span);
         }
         Ok(left)
     }
 
-    fn where_pat_atom(&mut self) -> Result<PatternDesc, DukaSpannedError> {
+    fn pattern_type_atom(&mut self) -> Result<PatternDesc, DukaSpannedError> {
         let start = self.current_span;
         // `forall <pred>` / `exists <pred>` quantify over the base's elements.
         let quant = match &self.peek_token(0)?.0 {
-            TokenKind::Ident(n) if n == "forall" => Some(Quant::ForAll),
-            TokenKind::Ident(n) if n == "exists" => Some(Quant::Exists),
+            TokenKind::Ident(n) if n == cpar::PAT_QUAT_ALL => Some(Quant::ForAll),
+            TokenKind::Ident(n) if n == cpar::PAT_QUAT_ANY => Some(Quant::Exists),
             _ => None,
         };
         if let Some(q) = quant {
             self.next_token()?;
-            let inner = self.where_pat_atom()?;
+            let inner = self.pattern_type_atom()?;
             return Ok(PatternDesc::Quant(
                 q,
                 Box::new(inner),
@@ -1160,12 +1160,12 @@ impl Parser<Token> {
             ));
         }
         if self.then(TokenKind::Not)? {
-            let inner = self.where_pat_atom()?;
+            let inner = self.pattern_type_atom()?;
             return Ok(PatternDesc::Not(Box::new(inner), start + self.current_span));
         }
         // A parenthesized predicate groups `and`/`or` the way the reader expects.
         if self.then(TokenKind::LParen)? {
-            let inner = self.where_pat()?;
+            let inner = self.pattern_type()?;
             self.must_token(TokenKind::RParen)?;
             return Ok(inner);
         }
@@ -3227,16 +3227,6 @@ impl Parser<Token> {
     }
 
     /// without function keyword
-    ///
-    /// `declared` is the `@declare` written on the function. A declaration says
-    /// what exists rather than what to build, so the signature is the whole of
-    /// it: there is no body to read, because the function it describes belongs
-    /// to whoever provides it at runtime.
-    ///
-    /// The `= expr` shorthand is still read, and still reaches the checker with
-    /// a body under it. Swallowing it here would turn a declaration that was
-    /// written with something in it into a stray `=`, which says nothing about
-    /// what the writer got wrong.
     fn function_body(&mut self, declared: bool) -> Result<FuncBody, DukaSpannedError> {
         let generics = self.opt_ty_par_def_list()?;
 
@@ -3506,6 +3496,16 @@ impl Parser<Token> {
         let start = self.current_span;
         if self.typing_context {
             oneof! {
+                if self.then(TokenKind::Where)? {
+                    let start = self.current_span;
+                    self.must_token(TokenKind::LParen)?;
+                    let pred = self.pattern_type()?;
+                    self.must_token(TokenKind::RParen)?;
+                    let span = start + self.current_span;
+                    return self.finish_member(TypeDesc::Pattern(Box::new(pred), span))
+                        .map(|v| v.map(|i| self.expr_end(NodeKind::TypeLit(i), start)));
+                }
+
                 if self.then(TokenKind::Type)? {
                     if self.then(TokenKind::LParen)? {
                         let start_span = self.current_span;
@@ -4029,14 +4029,16 @@ impl Parser<Token> {
             );
             return self.finish_member(TypeDesc::Expr(Box::new(node)));
         }
+
         if self.then(TokenKind::Where)? {
             let start = self.current_span;
             self.must_token(TokenKind::LParen)?;
-            let pred = self.where_pat()?;
+            let pred = self.pattern_type()?;
             self.must_token(TokenKind::RParen)?;
             let span = start + self.current_span;
             return self.finish_member(TypeDesc::Pattern(Box::new(pred), span));
         }
+
         if self.then(TokenKind::Type)? {
             let ty_span = self.current_span;
             if self.then(TokenKind::LParen)? {
@@ -4388,8 +4390,11 @@ impl Parser<Token> {
         span: Span,
     ) -> Result<TypeDesc, DukaSpannedError> {
         let named = matches!(
-            &member,
-            TypeDesc::Pure(Type::Literal(ConstValue::String(_)))
+            &(member),
+            TypeDesc::Pure(DukaType {
+                kind: TypeKind::Literal(ConstValue::String(_)),
+                ..
+            })
         );
         if named && self.config.type_annotations && self.then(TokenKind::Less)? {
             let saved = self.config.default_nonnilable;
@@ -4399,10 +4404,14 @@ impl Parser<Token> {
             // `>` -- the `=` of a binding -- and asks for another `>`.
             let args = self.ty_par_list()?;
             self.config.default_nonnilable = saved;
-            let TypeDesc::Pure(Type::Literal(ConstValue::String(name))) = &member else {
+            let TypeDesc::Pure(DukaType {
+                kind: TypeKind::Literal(ConstValue::String(name)),
+                ..
+            }) = &(member)
+            else {
                 unreachable!("`named` said so")
             };
-            let name = String::from_utf8_lossy(name).into_owned();
+            let name = String::from_utf8_lossy(&name).into_owned();
             let base = crate::parser::ast::path_of(base, span);
             let path = Path::Chain(
                 Box::new(Path::Chain(Box::new(base), PathSuffix::Dot((name, span)))),
@@ -4505,9 +4514,8 @@ impl Parser<Token> {
                 ty.nonnilable()
             } else if self.then(TokenKind::Question)? {
                 ty.nilable()
-            }             else if matches!(
-                ty,
-                TypeDesc::Pure(Type::Literal(_))
+            }             else if matches!( &(ty),
+                TypeDesc::Pure(DukaType { kind: TypeKind::Literal(_), .. })
                     | TypeDesc::Expr(_)
                     | TypeDesc::TypeOf(..)
             ) || self.config.default_nonnilable

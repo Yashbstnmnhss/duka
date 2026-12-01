@@ -137,7 +137,9 @@ impl Parse for TypeFnEntry {
                             let ty = &b.ty;
                             ParamSpec {
                                 name,
-                                kind: Some(quote!(::duka_shared::dtype::Kind::OfType(#ty))),
+                                kind: Some(
+                                    quote!(::duka_shared::dtype::Kind::OfType((#ty).into())),
+                                ),
                                 spelling: crate::attr::type_spelling(
                                     &syn::parse2::<syn::Expr>(ty.clone())
                                         .unwrap_or_else(|_| syn::parse_quote!(Type::Any)),
@@ -466,7 +468,7 @@ impl BuiltinTypeDef {
                 quote! {
                     b = b.register(
                         #name_lit,
-                        ::duka_shared::dtype::Ty::Ext(crate::analyzer::tyval::TypeLeaf::Closure(
+                        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Closure(
                             Box::new(crate::analyzer::tyval::TypeClosure::rust(
                                 #name_lit,
                                 crate::analyzer::builtin::TypeFunctionBuiltin::Env(
@@ -486,7 +488,7 @@ impl BuiltinTypeDef {
                 quote! {
                     b = b.register(
                         #name_lit,
-                        ::duka_shared::dtype::Ty::Ext(crate::analyzer::tyval::TypeLeaf::Closure(
+                        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Closure(
                             Box::new(crate::analyzer::tyval::TypeClosure::rust(
                                 #name_lit,
                                 crate::analyzer::builtin::TypeFunctionBuiltin::Plain(
@@ -509,7 +511,7 @@ impl BuiltinTypeDef {
             let ident = &e.konst.ident;
             let name_lit = LitStr::new(&e.name, ident.span());
             quote! {
-                b = b.register(#name_lit, ::duka_shared::dtype::Ty::Ext(crate::analyzer::tyval::TypeLeaf::Final(#ident)));
+                b = b.register(#name_lit, ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Final(#ident)));
             }
         });
 

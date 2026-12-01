@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use duka_lib::duka_shared::{
-    dtype::Type,
+    dtype::{Type, TypeKind},
     errors::{DukaDiagnose, Severity, Span},
     utils::{Symbol, SymbolTable, SymbolType},
     value::ConstValue,
@@ -667,16 +667,16 @@ fn utf16_len(index: &LineIndex, text: &str, span: Span) -> u32 {
 /// back apart is how a member ends up wrong about a field whose type happens to
 /// contain a brace.
 pub fn record_members(ty: &Type) -> Vec<(String, String)> {
-    let fields = match ty {
-        Type::TypeTable(fields, _) => fields,
+    let fields = match &ty.kind {
+        TypeKind::Record(fields, _) => fields,
         // A userdata carries its capabilities as fields of its metatable.
-        Type::UserData { mt, .. } => match mt.as_deref().map(Type::base) {
-            Some(Type::TypeTable(fields, _)) => fields,
+        TypeKind::UserData { mt, .. } => match mt.as_deref().map(|t| &t.kind) {
+            Some(TypeKind::Record(fields, _)) => fields,
             _ => return Vec::new(),
         },
         // A value inferred from a call is nilable in the default configuration,
         // and its members are the ones the non-nil arm of the union carries.
-        Type::Union(items) => {
+        TypeKind::Union(items) => {
             return items
                 .iter()
                 .map(record_members)

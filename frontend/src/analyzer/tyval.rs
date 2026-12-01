@@ -3,7 +3,8 @@ use std::{collections::HashMap, fmt::Display};
 use duka_shared::{
     constants::ctype,
     dtype::{
-        Brand, Constraint, Kind, KindShape, ModifiedType, NoExt, Pattern, Pred, Ty, Type, Units,
+        Brand, Constraint, DukaType, Kind, KindShape, NoExt, Pattern, Pred, Type, TypeKind,
+        TypeMark, Units,
     },
     types::{BinOp, UnOp},
     value::ConstValue,
@@ -81,7 +82,7 @@ impl TypeUserDataPayload for Pred {
             .is_some_and(|p| p == self)
     }
     fn as_type(&self) -> Type {
-        Ty::Pattern(Box::new(Pattern {
+        DukaType::Pattern(Box::new(Pattern {
             base: Type::Any,
             pred: self.clone(),
         }))
@@ -101,12 +102,12 @@ impl TypeUserDataPayload for Pred {
 }
 
 fn units_from(value: &TypeValue) -> Option<Units> {
-    match value.untag() {
-        Ty::Ext(TypeLeaf::UserData(d)) if d.payload.type_name() == ctype::UNIT_UD => {
-            d.payload.as_any().downcast_ref::<Units>().cloned()
-        }
-        other => crate::analyzer::builtin::units_of(other).ok(),
+    if let TypeKind::Ext(TypeLeaf::UserData(d)) = &value.untag().kind
+        && d.payload.type_name() == ctype::UNIT_UD
+    {
+        return d.payload.as_any().downcast_ref::<Units>().cloned();
     }
+    crate::analyzer::builtin::units_of(value).ok()
 }
 
 impl TypeUserDataPayload for Units {
@@ -132,11 +133,11 @@ impl TypeUserDataPayload for Units {
         format!("<{self}>")
     }
     fn binary(&self, op: BinOp, other: &TypeValue) -> Option<TypeValue> {
-        let result = match op {
+        let result = match &(op) {
             BinOp::Multiply => Units::mul(self, &units_from(other)?),
             BinOp::Divide => Units::div(self, &units_from(other)?),
-            BinOp::Pow => match other.to_type() {
-                Type::Literal(ConstValue::Int(n)) => self.pow(i32::try_from(n).ok()?),
+            BinOp::Pow => match &(other.to_type()).kind {
+                TypeKind::Literal(ConstValue::Int(n)) => self.pow(i32::try_from(*n).ok()?),
                 _ => return None,
             },
             _ => return None,
@@ -162,7 +163,7 @@ impl TypeUserDataPayload for Brand {
             .is_some_and(|b| b == self)
     }
     fn as_type(&self) -> Type {
-        Ty::Brand(Box::new(self.clone()))
+        DukaType::Brand(Box::new(self.clone()))
     }
 }
 
@@ -190,14 +191,14 @@ impl PartialEq for TypeLeaf {
 
 /// The context the evaluator works in: every container slot is a
 /// `TypeContext`, so a closure survives being put into a record or a tuple.
-pub type TypeContext = Ty<TypeLeaf>;
+pub type TypeContext = DukaType<TypeLeaf>;
 
 impl TypeLeaf {
     pub fn kind_of(&self) -> Kind<NoExt> {
         match self {
-            Self::Final(ty) => Kind::OfType(ty.clone()),
+            Self::Final(ty) => Kind::OfType(ty.clone().into()),
             Self::Closure(_) => Kind::TypeFn(None),
-            Self::UserData(d) => Kind::OfType(d.payload.as_type()),
+            Self::UserData(d) => Kind::OfType(d.payload.as_type().into()),
             _ => Kind::AnyType,
         }
     }
@@ -221,24 +222,40 @@ impl Default for TypeLeaf {
     }
 }
 
-pub fn as_pattern(value: &TypeValue) -> Option<&Pattern> {
-    match value.untag() {
-        Ty::Pattern(p) => Some(p),
-        _ => None,
-    }
+pub fn as_pattern(value: &TypeValue) -> Option<Pattern> {
+    let ty = value.to_type();
+    let pred = ty.pattern_mark()?;
+    let mut base = ty.clone();
+    base.modifiers
+        .marks
+        .retain(|mark| !matches!(mark, TypeMark::Pattern(_)));
+    Some(Pattern { base, pred })
 }
 
 pub fn pred_value(pred: Pred) -> TypeValue {
-    Ty::Ext(TypeLeaf::UserData(TypeUserData {
+    DukaType::Ext(TypeLeaf::UserData(TypeUserData {
         name: ctype::PRED_UD.into(),
         payload: Box::new(pred),
     }))
 }
 
 pub fn as_pred(value: &TypeValue) -> Option<&Pred> {
-    match value.untag() {
-        Ty::Pattern(p) => Some(&p.pred),
-        Ty::Ext(TypeLeaf::UserData(d)) if &*d.name == ctype::PRED_UD => {
+    if let Some(pred) = value.modifiers.marks.iter().find_map(|mark| match mark {
+        TypeMark::Pattern(pred) => Some(pred),
+        _ => None,
+    }) {
+        return Some(pred);
+    }
+    if let TypeKind::Ext(TypeLeaf::Final(ty)) = &value.kind
+        && let Some(pred) = ty.modifiers.marks.iter().find_map(|mark| match mark {
+            TypeMark::Pattern(pred) => Some(pred),
+            _ => None,
+        })
+    {
+        return Some(pred);
+    }
+    match &(value.untag()).kind {
+        TypeKind::Ext(TypeLeaf::UserData(d)) if &*d.name == ctype::PRED_UD => {
             d.payload.as_any().downcast_ref::<Pred>()
         }
         _ => None,
@@ -246,14 +263,14 @@ pub fn as_pred(value: &TypeValue) -> Option<&Pred> {
 }
 
 pub fn unit_value(units: Units) -> TypeValue {
-    Ty::Ext(TypeLeaf::UserData(TypeUserData {
+    DukaType::Ext(TypeLeaf::UserData(TypeUserData {
         name: ctype::UNIT_UD.into(),
         payload: Box::new(units),
     }))
 }
 
 pub fn brand_value(brand: Brand) -> TypeValue {
-    Ty::Ext(TypeLeaf::UserData(TypeUserData {
+    DukaType::Ext(TypeLeaf::UserData(TypeUserData {
         name: ctype::BRAND_UD.into(),
         payload: Box::new(brand),
     }))
@@ -263,38 +280,42 @@ pub fn brand_value(brand: Brand) -> TypeValue {
 /// closure is `any` because there is no table to intern it into, and the
 /// containers are rebuilt around that.
 pub fn to_type_lossy(value: &TypeContext) -> Type {
-    match value {
-        Ty::Ext(TypeLeaf::Final(ty)) => ty.clone(),
-        Ty::Ext(TypeLeaf::Tagged { ty, .. }) => to_type_lossy(ty),
-        Ty::Ext(TypeLeaf::Closure(_)) | Ty::Ext(TypeLeaf::Constraints(_)) => Ty::Any,
-        Ty::Ext(TypeLeaf::UserData(d)) => d.payload.as_type(),
-        Ty::Union(ts) => Ty::Union(ts.iter().map(to_type_lossy).collect()),
-        Ty::TypeTuple(items, rest) => Ty::TypeTuple(
+    let kind = match &value.kind {
+        TypeKind::Ext(TypeLeaf::Final(ty)) => return ty.clone(),
+        TypeKind::Ext(TypeLeaf::Tagged { ty, .. }) => return to_type_lossy(ty),
+        TypeKind::Ext(TypeLeaf::Closure(_)) | TypeKind::Ext(TypeLeaf::Constraints(_)) => {
+            return Type::Any;
+        }
+        TypeKind::Ext(TypeLeaf::UserData(d)) => return d.payload.as_type(),
+        TypeKind::Union(ts) => TypeKind::Union(ts.iter().map(to_type_lossy).collect()),
+        TypeKind::Tuple(items, rest) => TypeKind::Tuple(
             items.iter().map(to_type_lossy).collect(),
             rest.as_deref().map(|t| Box::new(to_type_lossy(t))),
         ),
-        Ty::Array(inner) => Ty::Array(inner.as_deref().map(|t| Box::new(to_type_lossy(t)))),
-        Ty::Table(k, v, mt) => Ty::Table(
+        TypeKind::Array(inner) => {
+            TypeKind::Array(inner.as_deref().map(|t| Box::new(to_type_lossy(t))))
+        }
+        TypeKind::Table(k, v, mt) => TypeKind::Table(
             k.as_deref().map(|t| Box::new(to_type_lossy(t))),
             v.as_deref().map(|t| Box::new(to_type_lossy(t))),
             mt.as_deref().map(|t| Box::new(to_type_lossy(t))),
         ),
-        Ty::TypeTable(items, mt) => Ty::TypeTable(
+        TypeKind::Record(items, mt) => TypeKind::Record(
             items
                 .iter()
                 .map(|(k, v)| (k.clone(), Box::new(to_type_lossy(v))))
                 .collect(),
             mt.as_deref().map(|t| Box::new(to_type_lossy(t))),
         ),
-        Ty::Rec(inner) => Ty::Rec(Box::new(to_type_lossy(inner))),
-        Ty::Object {
+        TypeKind::Recursive(inner) => TypeKind::Recursive(Box::new(to_type_lossy(inner))),
+        TypeKind::Object {
             id,
             name,
             base,
             args,
             module,
             mt,
-        } => Ty::Object {
+        } => TypeKind::Object {
             id: *id,
             name: name.clone(),
             base: *base,
@@ -302,87 +323,90 @@ pub fn to_type_lossy(value: &TypeContext) -> Type {
             module: module.clone(),
             mt: mt.as_deref().map(|t| Box::new(to_type_lossy(t))),
         },
-        Ty::Enum {
+        TypeKind::Enum {
             id,
             name,
             args,
             module,
             variant,
-        } => Ty::Enum {
+        } => TypeKind::Enum {
             id: *id,
             name: name.clone(),
             args: args.iter().map(to_type_lossy).collect(),
             module: module.clone(),
             variant: variant.clone(),
         },
-        Ty::Any => Ty::Any,
-        Ty::Unknown => Ty::Unknown,
-        Ty::Never => Ty::Never,
-        Ty::Nil => Ty::Nil,
-        Ty::Bool => Ty::Bool,
-        Ty::Int => Ty::Int,
-        Ty::Float => Ty::Float,
-        Ty::String => Ty::String,
-        Ty::Coroutine => Ty::Coroutine,
-        Ty::UserData { name, mt } => Ty::UserData {
+        TypeKind::Any => TypeKind::Any,
+        TypeKind::Unknown => TypeKind::Unknown,
+        TypeKind::Never => TypeKind::Never,
+        TypeKind::Nil => TypeKind::Nil,
+        TypeKind::Bool => TypeKind::Bool,
+        TypeKind::Int => TypeKind::Int,
+        TypeKind::Float => TypeKind::Float,
+        TypeKind::String => TypeKind::String,
+        TypeKind::Coroutine => TypeKind::Coroutine,
+        TypeKind::UserData { name, mt } => TypeKind::UserData {
             name: name.clone(),
             mt: mt.as_deref().map(|t| Box::new(to_type_lossy(t))),
         },
-        Ty::Param(name) => Ty::Param(name.clone()),
-        Ty::Var(index) => Ty::Var(*index),
-        Ty::Literal(value) => Ty::Literal(value.clone()),
-        Ty::Function(ft) => Ty::Function(ft.clone()),
-        Ty::Brand(brand) => Ty::Brand(brand.clone()),
-        Ty::Pattern(pattern) => Ty::Pattern(pattern.clone()),
-        Ty::Modified(modified) => {
-            let mut base = to_type_lossy(&modified.kind.to_type());
-            let mut normalized = ModifiedType::from_type(&base);
-            normalized.modifiers = modified.modifiers.clone();
-            Ty::Modified(Box::new(normalized))
-        }
+        TypeKind::Param(name) => TypeKind::Param(name.clone()),
+        TypeKind::Var(index) => TypeKind::Var(*index),
+        TypeKind::Literal(value) => TypeKind::Literal(value.clone()),
+        TypeKind::Function(ft) => TypeKind::Function(ft.clone()),
+    };
+    DukaType {
+        kind,
+        modifiers: value.modifiers.clone(),
     }
 }
 
 pub fn kind_undecided(value: &TypeValue) -> bool {
     let value = untag(value);
     if let Some(ty) = value.as_type() {
-        return matches!(ty, Ty::Any | Ty::Unknown | Ty::Param(_) | Ty::Var(_));
+        return matches!(
+            &(ty).kind,
+            TypeKind::Any | TypeKind::Unknown | TypeKind::Param(_) | TypeKind::Var(_)
+        );
     }
     matches!(
-        value,
-        Ty::Param(_) | Ty::Var(_) | Ty::Unknown | Ty::Any | Ty::Ext(TypeLeaf::Constraints(_))
+        &(value).kind,
+        TypeKind::Param(_)
+            | TypeKind::Var(_)
+            | TypeKind::Unknown
+            | TypeKind::Any
+            | TypeKind::Ext(TypeLeaf::Constraints(_))
     )
 }
 
 fn explode(ty: &Type) -> TypeValue {
-    match ty {
-        Ty::Union(ts) => Ty::Union(ts.iter().map(explode).collect()),
-        Ty::TypeTuple(items, rest) => Ty::TypeTuple(
+    let kind = match &ty.kind {
+        TypeKind::Union(ts) => TypeKind::Union(ts.iter().map(explode).collect()),
+        TypeKind::Tuple(items, rest) => TypeKind::Tuple(
             items.iter().map(explode).collect(),
             rest.as_deref().map(|x| Box::new(explode(x))),
         ),
-        Ty::Array(inner) => Ty::Array(inner.as_deref().map(|x| Box::new(explode(x)))),
-        Ty::Table(k, v, mt) => Ty::Table(
+        TypeKind::Array(inner) => TypeKind::Array(inner.as_deref().map(|x| Box::new(explode(x)))),
+        TypeKind::Table(k, v, mt) => TypeKind::Table(
             k.as_deref().map(|x| Box::new(explode(x))),
             v.as_deref().map(|x| Box::new(explode(x))),
             mt.as_deref().map(|x| Box::new(explode(x))),
         ),
-        Ty::TypeTable(items, mt) => Ty::TypeTable(
+        TypeKind::Record(items, mt) => TypeKind::Record(
             items
                 .iter()
                 .map(|(k, v)| (k.clone(), Box::new(explode(v))))
                 .collect(),
             mt.as_deref().map(|x| Box::new(explode(x))),
         ),
-        Ty::Rec(inner) => Ty::Rec(Box::new(explode(inner))),
-        Ty::Object {
+        TypeKind::Recursive(inner) => TypeKind::Recursive(Box::new(explode(inner))),
+        TypeKind::Object {
             id,
             name,
             base,
             args,
             module,
             mt,
-        } => Ty::Object {
+        } => TypeKind::Object {
             id: *id,
             name: name.clone(),
             base: *base,
@@ -390,17 +414,32 @@ fn explode(ty: &Type) -> TypeValue {
             module: module.clone(),
             mt: mt.as_deref().map(|x| Box::new(explode(x))),
         },
-        Ty::Brand(b) => Ty::Brand(b.clone()),
-        Ty::Pattern(p) => Ty::Pattern(p.clone()),
-        other => Ty::Ext(TypeLeaf::Final(other.clone())),
+        TypeKind::Enum {
+            id,
+            name,
+            args,
+            module,
+            variant,
+        } => TypeKind::Enum {
+            id: *id,
+            name: name.clone(),
+            args: args.iter().map(explode).collect(),
+            module: module.clone(),
+            variant: variant.clone(),
+        },
+        _ => return DukaType::Ext(TypeLeaf::Final(ty.clone())),
+    };
+    DukaType {
+        kind,
+        modifiers: ty.modifiers.clone(),
     }
 }
 
 /// Whether a value is a type function, in any evaluator shape.
 pub fn has_typefn_value(value: &TypeValue) -> bool {
-    match untag(value) {
-        Ty::Ext(TypeLeaf::Closure(_)) => true,
-        Ty::Union(items) => items.iter().all(has_typefn_value),
+    match &(untag(value)).kind {
+        TypeKind::Ext(TypeLeaf::Closure(_)) => true,
+        TypeKind::Union(items) => items.iter().all(has_typefn_value),
         _ => false,
     }
 }
@@ -447,8 +486,14 @@ fn kind_compatible(want: &Kind<NoExt>, have: &Kind<NoExt>) -> bool {
             (Some(x), Some(y)) => {
                 x.params.len() == y.params.len()
                     && x.returns.len() == y.returns.len()
-                    && x.params.iter().zip(y.params.iter()).all(|(p, q)| kind_compatible(p, q))
-                    && x.returns.iter().zip(y.returns.iter()).all(|(p, q)| kind_compatible(p, q))
+                    && x.params
+                        .iter()
+                        .zip(y.params.iter())
+                        .all(|(p, q)| kind_compatible(p, q))
+                    && x.returns
+                        .iter()
+                        .zip(y.returns.iter())
+                        .all(|(p, q)| kind_compatible(p, q))
             }
         },
         (Kind::Either(ws), h) => ws.iter().any(|w| kind_compatible(w, h)),
@@ -459,25 +504,25 @@ fn kind_compatible(want: &Kind<NoExt>, have: &Kind<NoExt>) -> bool {
 
 pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String> {
     let expanded;
-    let value = match untag(value) {
-        Ty::Ext(TypeLeaf::Final(ty)) => {
+    let value: &TypeValue = match &untag(value).kind {
+        TypeKind::Ext(TypeLeaf::Final(ty)) => {
             expanded = explode(ty);
             &expanded
         }
-        other => other,
+        _ => value,
     };
     // TypeFn is a real constraint; the undecided rule would pass everything.
     if !matches!(kind, Kind::TypeFn(_)) && kind_undecided(value) {
         return Ok(());
     }
     let ty = value;
-    match kind {
+    match &(kind) {
         Kind::AnyType => Ok(()),
         Kind::OfType(bound) => {
             if bound.is_top() {
                 return Ok(());
             }
-            if matches!(ty, Ty::Ext(TypeLeaf::Closure(_))) {
+            if matches!(&(ty).kind, TypeKind::Ext(TypeLeaf::Closure(_))) {
                 return Err(format!("expected {bound}, got a type function"));
             }
             let arg = value.to_type();
@@ -487,9 +532,9 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
                 Err(format!("expected {bound}, got {arg}"))
             }
         }
-        Kind::LiteralType(bound) => match value.to_type() {
-            Ty::Literal(lit) => {
-                let arg = Ty::Literal(lit);
+        Kind::LiteralType(bound) => match &(value.to_type()).kind {
+            TypeKind::Literal(lit) => {
+                let arg = DukaType::Literal(lit.clone());
                 if bound.accepts(&arg) {
                     Ok(())
                 } else {
@@ -498,9 +543,9 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
             }
             other => Err(format!("expected a literal type, got {other}")),
         },
-        Kind::Shape(shape, args) => shape_accepts(*shape, args, value),
+        Kind::Shape(shape, args) => shape_accepts(*shape, &args, value),
         Kind::TypeFn(signature) => {
-            let Ty::Ext(TypeLeaf::Closure(c)) = value.untag() else {
+            let TypeKind::Ext(TypeLeaf::Closure(c)) = &value.untag().kind else {
                 return Err(format!("expected a type function, got {}", value.to_type()));
             };
             let Some(sig) = signature.as_deref() else {
@@ -524,7 +569,7 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
                     ));
                 }
             }
-            let have: Vec<Type> = closure_return(c);
+            let have: Vec<Type> = closure_return(&c);
             if have.len() != sig.returns.len() {
                 return Err(format!(
                     "expected a type function returning {} value(s), got {}",
@@ -533,7 +578,7 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
                 ));
             }
             for (want, have) in sig.returns.iter().zip(have.iter()) {
-                let have_kind = Kind::OfType(have.clone());
+                let have_kind = Kind::OfType(have.clone().into());
                 if !kind_compatible(want, &have_kind) {
                     return Err(format!(
                         "expected a type function returning {want}, got {have}"
@@ -555,9 +600,9 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
 
 fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> Result<(), String> {
     let ty = untag(value);
-    match (shape, ty) {
-        (KindShape::Enum, Ty::Enum { .. }) => Ok(()),
-        (KindShape::Object, Ty::Object { args: slots, .. }) => {
+    match (shape, &ty.kind) {
+        (KindShape::Enum, TypeKind::Enum { .. }) => Ok(()),
+        (KindShape::Object, TypeKind::Object { args: slots, .. }) => {
             if args.is_empty() {
                 return Ok(());
             }
@@ -577,11 +622,11 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
             if args.len() > 1 {
                 return Err("expected at most one kind argument for type array".to_owned());
             }
-            let element = match ty {
-                Ty::Array(inner) => inner.as_deref(),
+            let element = match &(ty).kind {
+                TypeKind::Array(inner) => inner.as_deref(),
                 // `[int]` is a tuple literal but is the array the same way
                 // `array<int>` is: check every element against the kind.
-                Ty::TypeTuple(items, rest) => {
+                TypeKind::Tuple(items, rest) => {
                     for item in items.iter().chain(rest.iter().map(|r| r.as_ref())) {
                         if let Some(kind) = args.first() {
                             kind_accepts(kind, item)?;
@@ -598,7 +643,7 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
                 (Some(_), None) | (None, _) => Ok(()),
             }
         }
-        (KindShape::Table, Ty::Table(k, v, _)) => {
+        (KindShape::Table, TypeKind::Table(k, v, _)) => {
             if args.len() > 2 {
                 return Err("expected at most two kind arguments for type table".to_owned());
             }
@@ -614,16 +659,16 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
             }
             Ok(())
         }
-        (KindShape::Record, Ty::TypeTable(..))
-        | (KindShape::Record, Ty::Object { .. })
-        | (KindShape::Record, Ty::Table(..)) => {
+        (KindShape::Record, TypeKind::Record(..))
+        | (KindShape::Record, TypeKind::Object { .. })
+        | (KindShape::Record, TypeKind::Table(..)) => {
             if args.is_empty() {
                 Ok(())
             } else {
                 Err("expected no kind arguments for type record".to_owned())
             }
         }
-        (KindShape::Tuple, Ty::TypeTuple(items, _)) => {
+        (KindShape::Tuple, TypeKind::Tuple(items, _)) => {
             if args.len() > items.len() {
                 return Err(format!(
                     "expected type tuple with at most {} members, got {} kinds",
@@ -636,14 +681,14 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
             }
             Ok(())
         }
-        (KindShape::Union, Ty::Union(_)) => {
+        (KindShape::Union, TypeKind::Union(_)) => {
             if args.is_empty() {
                 Ok(())
             } else {
                 Err("expected no kind arguments for type union".to_owned())
             }
         }
-        (KindShape::Pattern, other) if as_pattern(other).is_some() => {
+        (KindShape::Pattern, _) if ty.pattern_mark().is_some() => {
             if args.is_empty() {
                 Ok(())
             } else {
@@ -662,39 +707,41 @@ pub fn collapse(value: &TypeContext) -> Type {
     let leaf = |value: &TypeLeaf| match value {
         TypeLeaf::Final(ty) => ty.clone(),
         TypeLeaf::Tagged { ty, .. } => collapse(ty),
-        TypeLeaf::Closure(_) => Ty::Function(None), // FIXME
-        TypeLeaf::Constraints(_) => Ty::Any,
+        TypeLeaf::Closure(_) => DukaType::Function(None), // FIXME
+        TypeLeaf::Constraints(_) => DukaType::Any,
         TypeLeaf::UserData(d) => d.payload.as_type(),
     };
-    match value {
-        Ty::Ext(ext) => leaf(ext),
-        Ty::Union(ts) => Ty::Union(ts.iter().map(collapse).collect()),
-        Ty::TypeTuple(items, rest) => Ty::TypeTuple(
+    if let TypeKind::Ext(ext) = &value.kind {
+        return leaf(ext);
+    }
+    let kind = match &value.kind {
+        TypeKind::Union(ts) => TypeKind::Union(ts.iter().map(collapse).collect()),
+        TypeKind::Tuple(items, rest) => TypeKind::Tuple(
             items.iter().map(collapse).collect(),
             rest.as_deref().map(|x| Box::new(collapse(x))),
         ),
-        Ty::Array(inner) => Ty::Array(inner.as_deref().map(|x| Box::new(collapse(x)))),
-        Ty::Table(k, v, mt) => Ty::Table(
+        TypeKind::Array(inner) => TypeKind::Array(inner.as_deref().map(|x| Box::new(collapse(x)))),
+        TypeKind::Table(k, v, mt) => TypeKind::Table(
             k.as_deref().map(|x| Box::new(collapse(x))),
             v.as_deref().map(|x| Box::new(collapse(x))),
             mt.as_deref().map(|x| Box::new(collapse(x))),
         ),
-        Ty::TypeTable(items, mt) => Ty::TypeTable(
+        TypeKind::Record(items, mt) => TypeKind::Record(
             items
                 .iter()
                 .map(|(k, v)| (k.clone(), Box::new(collapse(v))))
                 .collect(),
             mt.as_deref().map(|x| Box::new(collapse(x))),
         ),
-        Ty::Rec(inner) => Ty::Rec(Box::new(collapse(inner))),
-        Ty::Object {
+        TypeKind::Recursive(inner) => TypeKind::Recursive(Box::new(collapse(inner))),
+        TypeKind::Object {
             id,
             name,
             base,
             args,
             module,
             mt,
-        } => Ty::Object {
+        } => TypeKind::Object {
             id: *id,
             name: name.clone(),
             base: *base,
@@ -702,51 +749,48 @@ pub fn collapse(value: &TypeContext) -> Type {
             module: module.clone(),
             mt: mt.as_deref().map(|x| Box::new(collapse(x))),
         },
-        Ty::Enum {
+        TypeKind::Enum {
             id,
             name,
             args,
             module,
             variant,
-        } => Ty::Enum {
+        } => TypeKind::Enum {
             id: *id,
             name: name.clone(),
             args: args.iter().map(collapse).collect(),
             module: module.clone(),
             variant: variant.clone(),
         },
-        Ty::Any => Ty::Any,
-        Ty::Unknown => Ty::Unknown,
-        Ty::Never => Ty::Never,
-        Ty::Nil => Ty::Nil,
-        Ty::Bool => Ty::Bool,
-        Ty::Int => Ty::Int,
-        Ty::Float => Ty::Float,
-        Ty::String => Ty::String,
-        Ty::Coroutine => Ty::Coroutine,
-        Ty::UserData { name, mt } => Ty::UserData {
+        TypeKind::Any => TypeKind::Any,
+        TypeKind::Unknown => TypeKind::Unknown,
+        TypeKind::Never => TypeKind::Never,
+        TypeKind::Nil => TypeKind::Nil,
+        TypeKind::Bool => TypeKind::Bool,
+        TypeKind::Int => TypeKind::Int,
+        TypeKind::Float => TypeKind::Float,
+        TypeKind::String => TypeKind::String,
+        TypeKind::Coroutine => TypeKind::Coroutine,
+        TypeKind::UserData { name, mt } => TypeKind::UserData {
             name: name.clone(),
             mt: mt.as_deref().map(|x| Box::new(collapse(x))),
         },
-        Ty::Param(name) => Ty::Param(name.clone()),
-        Ty::Var(index) => Ty::Var(*index),
-        Ty::Literal(value) => Ty::Literal(value.clone()),
-        Ty::Function(ft) => Ty::Function(ft.clone()),
-        Ty::Brand(brand) => Ty::Brand(brand.clone()),
-        Ty::Pattern(pattern) => Ty::Pattern(pattern.clone()),
-        Ty::Modified(modified) => {
-            let mut base = collapse(&modified.kind.to_type());
-            let mut normalized = ModifiedType::from_type(&base);
-            normalized.modifiers = modified.modifiers.clone();
-            Ty::Modified(Box::new(normalized))
-        }
+        TypeKind::Param(name) => TypeKind::Param(name.clone()),
+        TypeKind::Var(index) => TypeKind::Var(*index),
+        TypeKind::Literal(value) => TypeKind::Literal(value.clone()),
+        TypeKind::Function(ft) => TypeKind::Function(ft.clone()),
+        TypeKind::Ext(_) => unreachable!(),
+    };
+    DukaType {
+        kind,
+        modifiers: value.modifiers.clone(),
     }
 }
 
 #[inline]
 /// Embeds a final type into the type context unchanged.
 pub fn lift(value: &Type) -> TypeContext {
-    Ty::Ext(TypeLeaf::Final(value.clone()))
+    DukaType::Ext(TypeLeaf::Final(value.clone()))
 }
 
 #[inline]
@@ -794,9 +838,9 @@ mod tests {
             base: Type::Int,
             pred: Pred::Int(NumPred::cmp(CmpOp::Gt, 0)),
         };
-        let value = Ty::Pattern(Box::new(p.clone()));
-        assert_eq!(value.to_type(), Ty::Pattern(Box::new(p.clone())));
-        assert_eq!(as_pattern(&value), Some(&p));
+        let value = tv(DukaType::Pattern(Box::new(p.clone())));
+        assert_eq!(value.to_type(), DukaType::Pattern(Box::new(p.clone())));
+        assert_eq!(as_pattern(&value), Some(p));
     }
 
     #[test]
@@ -808,8 +852,8 @@ mod tests {
             label: Label::Unit(duka_shared::dtype::Units::default()),
         };
         let value = brand_value(b.clone());
-        assert!(matches!(value, Ty::Ext(TypeLeaf::UserData(_))));
-        assert_eq!(value.to_type(), Ty::Brand(Box::new(b)));
+        assert!(matches!(value.kind, TypeKind::Ext(TypeLeaf::UserData(_))));
+        assert_eq!(value.to_type(), DukaType::Brand(Box::new(b)));
     }
 
     #[test]
@@ -817,18 +861,20 @@ mod tests {
         let record = TypeContext::TypeTable(
             vec![(
                 ConstValue::String(b"__mul".to_vec().into_boxed_slice()),
-                Box::new(Ty::Ext(TypeLeaf::Closure(Box::new(TypeClosure::rust(
-                    "MulUnit",
-                    crate::analyzer::builtin::TypeFunctionBuiltin::Plain(unit_mul),
-                ))))),
+                Box::new(DukaType::Ext(TypeLeaf::Closure(Box::new(
+                    TypeClosure::rust(
+                        "MulUnit",
+                        crate::analyzer::builtin::TypeFunctionBuiltin::Plain(unit_mul),
+                    ),
+                )))),
             )],
             None,
         );
         let ty = collapse(&record);
-        let Ty::TypeTable(fields, _) = ty else {
+        let TypeKind::Record(fields, _) = ty.kind else {
             panic!("the record shape is kept");
         };
-        assert_eq!(*fields[0].1, Ty::Function(None));
+        assert_eq!(*fields[0].1, DukaType::Function(None));
     }
 
     #[test]
@@ -836,25 +882,25 @@ mod tests {
         let inner = TypeContext::TypeTable(
             vec![(
                 ConstValue::String(b"a".to_vec().into_boxed_slice()),
-                Box::new(Ty::Ext(TypeLeaf::Final(Ty::Int))),
+                Box::new(DukaType::Ext(TypeLeaf::Final(DukaType::Int))),
             )],
             None,
         );
-        let value = TypeContext::TypeTuple(vec![inner], Some(Box::new(Ty::String)));
+        let value = TypeContext::TypeTuple(vec![inner], Some(Box::new(DukaType::String)));
         let ty = collapse(&value);
-        let Ty::TypeTuple(items, rest) = ty else {
+        let TypeKind::Tuple(items, rest) = ty.kind else {
             panic!("the tuple shape is kept");
         };
-        assert!(matches!(items[0], Ty::TypeTable(..)));
-        assert!(matches!(rest.as_deref(), Some(Ty::String)));
+        assert!(matches!(items[0].kind, TypeKind::Record(..)));
+        assert!(rest.as_deref().is_some_and(|t| t.kind == TypeKind::String));
     }
 
     #[test]
     fn lift_then_collapse_is_the_same_type() {
-        let ty = Ty::TypeTable(
+        let ty = DukaType::TypeTable(
             vec![(
                 ConstValue::String(b"a".to_vec().into_boxed_slice()),
-                Box::new(Ty::Int),
+                Box::new(DukaType::Int),
             )],
             None,
         );
@@ -867,17 +913,17 @@ pub type TypeValue = TypeContext;
 
 #[inline(always)]
 pub fn tv(value: Type) -> TypeValue {
-    Ty::Ext(TypeLeaf::Final(value))
+    DukaType::Ext(TypeLeaf::Final(value))
 }
 
 #[inline(always)]
 pub fn closure(value: Box<TypeClosure>) -> TypeValue {
-    Ty::Ext(TypeLeaf::Closure(value))
+    DukaType::Ext(TypeLeaf::Closure(value))
 }
 
 #[inline(always)]
 pub fn tagged(ty: TypeContext, id: usize) -> TypeValue {
-    Ty::Ext(TypeLeaf::Tagged {
+    DukaType::Ext(TypeLeaf::Tagged {
         ty: Box::new(ty),
         id,
     })
@@ -887,14 +933,17 @@ pub fn tagged(ty: TypeContext, id: usize) -> TypeValue {
 /// value, not what the value is, so reading one never depends on it.
 pub fn untag(value: &TypeValue) -> &TypeValue {
     match value {
-        Ty::Ext(TypeLeaf::Tagged { ty, .. }) => untag(ty),
+        DukaType {
+            kind: TypeKind::Ext(TypeLeaf::Tagged { ty, .. }),
+            ..
+        } => untag(ty),
         other => other,
     }
 }
 
 #[inline(always)]
 pub fn constraints(value: Box<[Constraint]>) -> TypeValue {
-    Ty::Ext(TypeLeaf::Constraints(value))
+    DukaType::Ext(TypeLeaf::Constraints(value))
 }
 
 pub trait TypeValueExt {
@@ -902,6 +951,7 @@ pub trait TypeValueExt {
     fn without_tag(self) -> Self;
     fn untag(&self) -> &Self;
     fn as_type(&self) -> Option<&Type>;
+    fn as_literal(&self) -> Option<&duka_shared::value::ConstValue>;
     fn to_type(&self) -> Type;
     fn to_type_in(&self) -> Type;
 }
@@ -910,7 +960,7 @@ impl TypeValueExt for TypeValue {
     #[inline]
     fn accepts(&self, other: &TypeValue) -> bool {
         // A TypeValue is the same skeleton as Type with evaluator-only leaves in
-        // `Ext`. The final forms (Pattern, Int, Array, ...) live directly in Ty,
+        // `Ext`. The final forms (Pattern, Int, Array, ...) live directly in DukaType,
         // so `as_type` misses them; `to_type_lossy` maps every form to a pure Type
         // (closures become `any`), which is what `accepts` has to compare.
         to_type_lossy(self).accepts(&to_type_lossy(other))
@@ -918,8 +968,11 @@ impl TypeValueExt for TypeValue {
     #[inline]
     fn without_tag(self) -> Self {
         match self {
-            Ty::Ext(TypeLeaf::Tagged { ty, .. }) => *ty,
-            other => other,
+            DukaType {
+                kind: TypeKind::Ext(TypeLeaf::Tagged { ty, .. }),
+                ..
+            } => TypeValue::clone(&*ty),
+            other => other.clone(),
         }
     }
     #[inline]
@@ -927,10 +980,14 @@ impl TypeValueExt for TypeValue {
         untag(self)
     }
     #[inline]
+    fn as_literal(&self) -> Option<&duka_shared::value::ConstValue> {
+        self.untag().literal_value()
+    }
+    #[inline]
     fn as_type(&self) -> Option<&Type> {
-        match self {
-            Ty::Ext(TypeLeaf::Final(ty)) => Some(ty),
-            Ty::Ext(TypeLeaf::Tagged { ty, .. }) => ty.as_type(),
+        match &(self).kind {
+            TypeKind::Ext(TypeLeaf::Final(ty)) => Some(ty),
+            TypeKind::Ext(TypeLeaf::Tagged { ty, .. }) => ty.as_type(),
             _ => None,
         }
     }

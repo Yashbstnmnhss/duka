@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use duka_shared::dtype::{FunctionType, Type};
+use duka_shared::dtype::{DukaType, FunctionType, Type, TypeKind};
 use duka_shared::errors::Span;
 
 use crate::analyzer::objects::{self, ObjectType};
@@ -223,30 +223,32 @@ impl<'a> Solver<'a> {
     /// Whether a type carries enough information to constrain a variable, an
     /// opaque argument can neither infer nor be checked against a formal type
     pub fn has_info(ty: &Type) -> bool {
-        match ty {
-            Type::Any | Type::Unknown | Type::Nil | Type::Never | Type::Array(None) => false,
-            Type::Table(None, None, None) => false,
+        match &(ty).kind {
+            TypeKind::Any
+            | TypeKind::Unknown
+            | TypeKind::Nil
+            | TypeKind::Never
+            | TypeKind::Array(None) => false,
+            TypeKind::Table(None, None, None) => false,
             _ => true,
         }
     }
 
     /// Whether a type mentions any declared variable
     fn mentions(&self, ty: &Type) -> bool {
-        match ty {
-            Type::Param(name) => self.is_var(name),
-            Type::Array(inner) => inner.as_deref().is_some_and(|t| self.mentions(t)),
-            Type::Table(k, v, mt) => {
+        match &(ty).kind {
+            TypeKind::Param(name) => self.is_var(name),
+            TypeKind::Array(inner) => inner.as_deref().is_some_and(|t| self.mentions(t)),
+            TypeKind::Table(k, v, mt) => {
                 k.as_deref().is_some_and(|t| self.mentions(t))
                     || v.as_deref().is_some_and(|t| self.mentions(t))
                     || mt.as_deref().is_some_and(|t| self.mentions(t))
             }
-            Type::Union(ts) => ts.iter().any(|t| self.mentions(t)),
-            Type::Brand(b) => self.mentions(&b.base),
-            Type::Pattern(p) => self.mentions(&p.base),
-            Type::TypeTuple(ts, rest) => ts.iter().chain(rest.as_deref()).any(|t| self.mentions(t)),
-            Type::TypeTable(fields, _) => fields.iter().any(|(_, t)| self.mentions(t)),
-            Type::Object { args, .. } => args.iter().any(|t| self.mentions(t)),
-            Type::Function(Some(ft)) => {
+            TypeKind::Union(ts) => ts.iter().any(|t| self.mentions(t)),
+            TypeKind::Tuple(ts, rest) => ts.iter().chain(rest.as_deref()).any(|t| self.mentions(t)),
+            TypeKind::Record(fields, _) => fields.iter().any(|(_, t)| self.mentions(t)),
+            TypeKind::Object { args, .. } => args.iter().any(|t| self.mentions(t)),
+            TypeKind::Function(Some(ft)) => {
                 ft.params
                     .iter()
                     .chain(ft.returns.iter())
@@ -257,7 +259,7 @@ impl<'a> Solver<'a> {
                         .as_deref()
                         .is_some_and(|b| self.is_var(b))
             }
-            Type::Rec(inner) => self.mentions(inner),
+            TypeKind::Recursive(inner) => self.mentions(inner),
             _ => false,
         }
     }
@@ -268,10 +270,10 @@ impl<'a> Solver<'a> {
     /// type: the union says the argument may be nothing at all, not that it
     /// holds nothing.
     fn array_elements(actual: &Type) -> Vec<Type> {
-        match actual.base() {
-            Type::Array(Some(inner)) => vec![(**inner).clone()],
-            Type::TypeTuple(items, _) => items.clone(),
-            Type::Union(members) => members.iter().flat_map(Self::array_elements).collect(),
+        match &(actual.structural_base()).kind {
+            TypeKind::Array(Some(inner)) => vec![*(*inner).clone()],
+            TypeKind::Tuple(items, _) => items.clone(),
+            TypeKind::Union(members) => members.iter().flat_map(Self::array_elements).collect(),
             _ => vec![],
         }
     }
@@ -279,10 +281,12 @@ impl<'a> Solver<'a> {
     /// The key and value types a table argument holds, one pair per member of
     /// a union, so that a nilable table is read as the table it wraps.
     fn table_parts(actual: &Type) -> Vec<(Option<Type>, Option<Type>)> {
-        match actual.base() {
-            Type::Table(k, v, _) => vec![(k.as_deref().cloned(), v.as_deref().cloned())],
-            Type::TypeTable(fields, _) => vec![(None, Some(Type::TypeTable(fields.clone(), None)))],
-            Type::Union(members) => members.iter().flat_map(Self::table_parts).collect(),
+        match &(actual.structural_base()).kind {
+            TypeKind::Table(k, v, _) => vec![(k.as_deref().cloned(), v.as_deref().cloned())],
+            TypeKind::Record(fields, _) => {
+                vec![(None, Some(Type::TypeTable(fields.clone(), None)))]
+            }
+            TypeKind::Union(members) => members.iter().flat_map(Self::table_parts).collect(),
             _ => vec![],
         }
     }
@@ -295,15 +299,15 @@ impl<'a> Solver<'a> {
         if !Self::has_info(actual) {
             return;
         }
-        match formal {
-            Type::Param(name) if self.is_var(name) => {
+        match &(formal).kind {
+            TypeKind::Param(name) if self.is_var(name) => {
                 self.equalities.push(Equality {
                     var: name.clone(),
                     candidate: actual.clone(),
                     span,
                 });
             }
-            Type::Array(formal_inner) => {
+            TypeKind::Array(formal_inner) => {
                 let elements = Self::array_elements(actual);
                 if let Some(formal_inner) = formal_inner
                     && !elements.is_empty()
@@ -314,7 +318,7 @@ impl<'a> Solver<'a> {
                     self.collect(formal_inner, &element, span);
                 }
             }
-            Type::Table(formal_k, formal_v, _) => {
+            TypeKind::Table(formal_k, formal_v, _) => {
                 let key_info = formal_k.as_deref().is_some_and(Self::has_info);
                 let value_info = formal_v.as_deref().is_some_and(Self::has_info);
                 for (actual_k, actual_v) in Self::table_parts(actual) {
@@ -330,8 +334,8 @@ impl<'a> Solver<'a> {
                     }
                 }
             }
-            Type::TypeTable(formals, _) => {
-                if let Type::TypeTable(actuals, _) = actual {
+            TypeKind::Record(formals, _) => {
+                if let TypeKind::Record(actuals, _) = &(actual).kind {
                     for (key, formal) in formals.iter() {
                         if let Some((_, actual)) = actuals.iter().find(|(k, _)| k == key) {
                             self.collect(formal, actual, span);
@@ -339,16 +343,16 @@ impl<'a> Solver<'a> {
                     }
                 }
             }
-            Type::TypeTuple(formals, _) => match actual {
-                Type::TypeTuple(actuals, _) => {
+            TypeKind::Tuple(formals, _) => match &(actual).kind {
+                TypeKind::Tuple(actuals, _) => {
                     for (formal, actual) in formals.iter().zip(actuals.iter()) {
                         self.collect(formal, actual, span);
                     }
                 }
-                Type::Array(Some(actual)) => {
-                    let actuals = match &**actual {
-                        Type::Union(members) => members.to_vec(),
-                        other => vec![other.clone()],
+                TypeKind::Array(Some(actual)) => {
+                    let actuals = match &(**actual).kind {
+                        TypeKind::Union(members) => members.to_vec(),
+                        other => vec![DukaType::new(other.clone())],
                     };
                     for (formal, actual) in formals.iter().zip(actuals.iter()) {
                         self.collect(formal, actual, span);
@@ -356,16 +360,16 @@ impl<'a> Solver<'a> {
                 }
                 _ => {}
             },
-            Type::Object {
+            TypeKind::Object {
                 id: formal_id,
                 args: formal_args,
                 ..
             } => {
-                if let Type::Object {
+                if let TypeKind::Object {
                     id: actual_id,
                     args: actual_args,
                     ..
-                } = actual
+                } = &(actual).kind
                     && formal_id == actual_id
                 {
                     for (formal, actual) in formal_args.iter().zip(actual_args.iter()) {
@@ -373,8 +377,8 @@ impl<'a> Solver<'a> {
                     }
                 }
             }
-            Type::Function(Some(formal_fn)) => {
-                if let Type::Function(Some(actual_fn)) = actual {
+            TypeKind::Function(Some(formal_fn)) => {
+                if let TypeKind::Function(Some(actual_fn)) = &(actual).kind {
                     if let Some(eq) = self.return_pack_equality(formal_fn, actual_fn, span) {
                         self.equalities.push(eq);
                     }
@@ -388,14 +392,14 @@ impl<'a> Solver<'a> {
             }
             // a union contributes whichever member carries variables, `nil`
             // members and concrete members simply produce nothing
-            Type::Union(formals) => {
+            TypeKind::Union(formals) => {
                 for formal in formals.clone() {
                     if self.mentions(&formal) {
                         self.collect(&formal, actual, span);
                     }
                 }
             }
-            Type::Rec(inner) => self.collect(inner, actual, span),
+            TypeKind::Recursive(inner) => self.collect(inner, actual, span),
             _ => {}
         }
     }
@@ -521,21 +525,21 @@ impl<'a> Solver<'a> {
         span: Span,
         out: &mut Vec<Equality>,
     ) {
-        match template {
-            Type::Param(name) if self.is_var(name) => out.push(Equality {
+        match &(template).kind {
+            TypeKind::Param(name) if self.is_var(name) => out.push(Equality {
                 var: name.clone(),
                 candidate: concrete.clone(),
                 span,
             }),
-            Type::Array(template_inner) => {
-                if let Type::Array(Some(concrete_inner)) = concrete
+            TypeKind::Array(template_inner) => {
+                if let TypeKind::Array(Some(concrete_inner)) = &(concrete).kind
                     && let Some(template_inner) = template_inner
                 {
                     self.match_template(template_inner, concrete_inner, span, out);
                 }
             }
-            Type::Table(template_k, template_v, _) => {
-                if let Type::Table(concrete_k, concrete_v, _) = concrete {
+            TypeKind::Table(template_k, template_v, _) => {
+                if let TypeKind::Table(concrete_k, concrete_v, _) = &(concrete).kind {
                     if let (Some(tk), Some(ck)) = (template_k.as_deref(), concrete_k.as_deref()) {
                         self.match_template(tk, ck, span, out);
                     }
@@ -544,20 +548,20 @@ impl<'a> Solver<'a> {
                     }
                 }
             }
-            Type::Union(templates) => {
+            TypeKind::Union(templates) => {
                 for template in templates.clone() {
                     self.match_template(&template, concrete, span, out);
                 }
             }
-            Type::TypeTuple(templates, _) => {
-                if let Type::TypeTuple(concretes, _) = concrete {
+            TypeKind::Tuple(templates, _) => {
+                if let TypeKind::Tuple(concretes, _) = &(concrete).kind {
                     for (template, concrete) in templates.iter().zip(concretes.iter()) {
                         self.match_template(template, concrete, span, out);
                     }
                 }
             }
-            Type::TypeTable(templates, _) => {
-                if let Type::TypeTable(concretes, _) = concrete {
+            TypeKind::Record(templates, _) => {
+                if let TypeKind::Record(concretes, _) = &(concrete).kind {
                     for (key, template) in templates.iter() {
                         if let Some((_, concrete)) = concretes.iter().find(|(k, _)| k == key) {
                             self.match_template(template, concrete, span, out);
@@ -565,16 +569,16 @@ impl<'a> Solver<'a> {
                     }
                 }
             }
-            Type::Object {
+            TypeKind::Object {
                 id: template_id,
                 args: template_args,
                 ..
             } => {
-                if let Type::Object {
+                if let TypeKind::Object {
                     id: concrete_id,
                     args: concrete_args,
                     ..
-                } = concrete
+                } = &(concrete).kind
                     && template_id == concrete_id
                 {
                     for (template, concrete) in template_args.iter().zip(concrete_args.iter()) {
@@ -582,8 +586,8 @@ impl<'a> Solver<'a> {
                     }
                 }
             }
-            Type::Function(Some(template_fn)) => {
-                if let Type::Function(Some(concrete_fn)) = concrete {
+            TypeKind::Function(Some(template_fn)) => {
+                if let TypeKind::Function(Some(concrete_fn)) = &(concrete).kind {
                     if let Some(eq) = self.return_pack_equality(template_fn, concrete_fn, span) {
                         out.push(eq);
                     }
@@ -599,7 +603,7 @@ impl<'a> Solver<'a> {
                     }
                 }
             }
-            Type::Rec(inner) => self.match_template(inner, concrete, span, out),
+            TypeKind::Recursive(inner) => self.match_template(inner, concrete, span, out),
             _ => {}
         }
     }
@@ -636,47 +640,43 @@ impl Solution {
     /// being answered with `any`: an undecided variable is still a question, and
     /// answering it would make every check that reads the result pass.
     pub fn substitute(&self, ty: &Type) -> Type {
-        match ty {
-            Type::Param(name) => self
+        if let TypeKind::Param(name) = &ty.kind {
+            return self
                 .bindings
                 .get(name)
                 .cloned()
-                .unwrap_or_else(|| ty.clone()),
-            Type::Array(Some(inner)) => Type::Array(Some(Box::new(self.substitute(inner)))),
-            Type::Array(None) => Type::Array(None),
-            Type::Table(k, v, mt) => Type::Table(
+                .unwrap_or_else(|| ty.clone());
+        }
+        let kind = match &ty.kind {
+            TypeKind::Array(Some(inner)) => TypeKind::Array(Some(Box::new(self.substitute(inner)))),
+            TypeKind::Array(None) => TypeKind::Array(None),
+            TypeKind::Table(k, v, mt) => TypeKind::Table(
                 k.as_deref().map(|k| Box::new(self.substitute(k))),
                 v.as_deref().map(|v| Box::new(self.substitute(v))),
                 mt.as_deref().map(|m| Box::new(self.substitute(m))),
             ),
-            Type::Union(ts) => flatten(ts.iter().map(|t| self.substitute(t)).collect()),
-            Type::Brand(b) => Type::Brand(Box::new(duka_shared::dtype::Brand {
-                base: self.substitute(&b.base),
-                label: b.label.clone(),
-            })),
-            Type::Pattern(p) => Type::Pattern(Box::new(duka_shared::dtype::Pattern {
-                base: self.substitute(&p.base),
-                pred: p.pred.clone(),
-            })),
-            Type::TypeTuple(ts, rest) => Type::TypeTuple(
+            TypeKind::Union(ts) => {
+                return flatten(ts.iter().map(|t| self.substitute(t)).collect());
+            }
+            TypeKind::Tuple(ts, rest) => TypeKind::Tuple(
                 ts.iter().map(|t| self.substitute(t)).collect(),
                 rest.clone(),
             ),
-            Type::TypeTable(fields, mt) => Type::TypeTable(
+            TypeKind::Record(fields, mt) => TypeKind::Record(
                 fields
                     .iter()
                     .map(|(k, v)| (k.clone(), Box::new(self.substitute(v))))
                     .collect(),
                 mt.as_ref().map(|m| Box::new(self.substitute(m))),
             ),
-            Type::Object {
+            TypeKind::Object {
                 id,
                 name,
                 base,
                 args,
                 module,
                 mt,
-            } => Type::Object {
+            } => TypeKind::Object {
                 id: *id,
                 name: name.clone(),
                 base: *base,
@@ -684,9 +684,9 @@ impl Solution {
                 module: module.clone(),
                 mt: mt.as_deref().map(|m| Box::new(self.substitute(m))),
             },
-            Type::Function(Some(ft)) => {
+            TypeKind::Function(Some(ft)) => {
                 let (returns, return_var_arg) = self.returns_of(ft);
-                Type::Function(Some(FunctionType {
+                TypeKind::Function(Some(FunctionType {
                     params: ft.params.iter().map(|t| self.substitute(t)).collect(),
                     required_params: ft.required_params,
                     var_arg: ft.var_arg,
@@ -694,30 +694,36 @@ impl Solution {
                     returns: returns.into(),
                     return_var_arg,
                     // a name already read into the returns is spent
-                    return_var_arg_bind: ft
-                        .return_var_arg_bind
-                        .clone()
-                        .filter(|b| !matches!(self.bindings.get(&**b), Some(Type::TypeTuple(..)))),
+                    return_var_arg_bind: ft.return_var_arg_bind.clone().filter(|b| {
+                        !matches!(
+                            self.bindings.get(&**b).map(|t| &t.kind),
+                            Some(TypeKind::Tuple(..))
+                        )
+                    }),
                     type_vars: ft.type_vars.clone(),
                     decl: ft.decl.clone(),
                     effects: ft.effects,
                 }))
             }
-            Type::Enum {
+            TypeKind::Enum {
                 id,
                 name,
                 args,
                 module,
                 variant,
-            } => Type::Enum {
+            } => TypeKind::Enum {
                 id: *id,
                 name: name.clone(),
                 args: args.iter().map(|t| self.substitute(t)).collect(),
                 module: module.clone(),
                 variant: variant.clone(),
             },
-            Type::Rec(inner) => Type::Rec(Box::new(self.substitute(inner))),
+            TypeKind::Recursive(inner) => TypeKind::Recursive(Box::new(self.substitute(inner))),
             other => other.clone(),
+        };
+        DukaType {
+            kind,
+            modifiers: ty.modifiers.clone(),
         }
     }
 
@@ -730,7 +736,7 @@ impl Solution {
             .map(|t| self.substitute(t))
             .collect::<Vec<_>>();
         if let Some(bind) = &ft.return_var_arg_bind
-            && let Some(Type::TypeTuple(tail, rest)) = self.bindings.get(&**bind)
+            && let Some(TypeKind::Tuple(tail, rest)) = self.bindings.get(&**bind).map(|t| &t.kind)
         {
             let mut returns = declared;
             returns.extend(tail.iter().map(|t| self.substitute(t)));
@@ -745,15 +751,16 @@ impl Solution {
 fn flatten(types: Vec<Type>) -> Type {
     let mut flat: Vec<Type> = vec![];
     for ty in types {
-        match ty {
-            Type::Union(members) => {
-                for member in members.into_vec() {
+        match &(ty).kind {
+            TypeKind::Union(members) => {
+                for member in members.clone().into_vec() {
                     if !flat.contains(&member) {
                         flat.push(member);
                     }
                 }
             }
             other => {
+                let other = DukaType::new(other.clone());
                 if !flat.contains(&other) {
                     flat.push(other);
                 }
@@ -818,6 +825,18 @@ mod tests {
 
     fn array(inner: Type) -> Type {
         Type::Array(Some(Box::new(inner)))
+    }
+
+    #[test]
+    fn mutable_array_parameter_still_infers_its_element_type() {
+        let formal = array(param("T")).readonly(duka_shared::dtype::ReadonlyKind::Mutable);
+        let mut solver = Solver::new(vec![var("T")]);
+        solver.constrain_call(&[formal], &[array(Type::Int)], span());
+
+        assert_eq!(
+            solver.solve(vec![], span()).bindings.get("T"),
+            Some(&Type::Int)
+        );
     }
 
     fn record(field: &str, ty: Type) -> Type {
@@ -944,22 +963,8 @@ mod tests {
 
     #[test]
     fn object_args_pair_on_the_same_id() {
-        let formal = Type::Object {
-            id: 1,
-            name: "Box".into(),
-            base: None,
-            args: [param("T")].into(),
-            module: None,
-            mt: None,
-        };
-        let actual = Type::Object {
-            id: 1,
-            name: "Box".into(),
-            base: None,
-            args: [Type::Int].into(),
-            module: None,
-            mt: None,
-        };
+        let formal = Type::Object(1, "Box".into(), None, [param("T")].into(), None, None);
+        let actual = Type::Object(1, "Box".into(), None, [Type::Int].into(), None, None);
         assert_eq!(pairs(&formal, &actual), vec![("T".into(), Type::Int)]);
     }
 

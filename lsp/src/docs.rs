@@ -17,7 +17,7 @@ use duka_lib::duka_frontend::analyzer::prelude::type_prelude_meta;
 use duka_lib::duka_shared::attributes::attr_doc;
 use duka_lib::duka_shared::docs::{Doc, MetaInfo, MetaItemInfo, keyword_doc, type_doc};
 use duka_lib::duka_shared::dtype::FunctionType;
-use duka_lib::duka_shared::dtype::Type;
+use duka_lib::duka_shared::dtype::{Type, TypeKind};
 use duka_lib::duka_shared::effects::{Effect, EffectSet};
 
 /// What a hover shows, independent of where the documentation came from.
@@ -214,12 +214,6 @@ pub fn value_builtin_members(path: &str) -> Vec<DocView<'static>> {
 
 /// The type context builtins, both kinds.
 ///
-/// There are two, and they are not interchangeable. Most are Rust and come from
-/// `TYPE_BUILTINS_META`; the rest are written in DUKA, in the type prelude, and
-/// come from reading that file. Both are callable in a type position and neither
-/// is a type, so both belong here -- and a builtin that completion cannot offer is
-/// a builtin that does not exist as far as a reader is concerned.
-///
 /// A name is only listed once. The two can collide in principle, and the DUKA half
 /// is the one that wins: a program that defines its own `Pick` shadows both, and
 /// the prelude only declares what is not already there.
@@ -269,7 +263,7 @@ pub fn value_builtin_signature(path: &str) -> Option<(String, Vec<String>)> {
         },
         _ => return None,
     };
-    let Type::Function(Some(sig)) = &ty else {
+    let TypeKind::Function(Some(sig)) = &ty.kind else {
         return None;
     };
     let names: Vec<String> = params
@@ -346,11 +340,11 @@ pub fn value_builtin_effects(path: &str) -> Option<EffectSet> {
     } else {
         core_member(metas, path)?
     };
-    let FunctionType { effects, .. } = match meta.get_type() {
-        Type::Function(Some(ft)) => ft,
-        _ => return None,
-    };
-    effects
+    let ty = meta.get_type();
+    match &ty.kind {
+        TypeKind::Function(Some(ft)) => ft.effects,
+        _ => None,
+    }
 }
 
 pub fn function_parameters(sig: &FunctionType, names: &[String]) -> Vec<String> {
@@ -425,8 +419,8 @@ fn signature_of(meta: &MetaInfo) -> Option<String> {
                     }
                 })
                 .collect();
-            match &ty {
-                Type::Function(Some(ft)) => {
+            match &ty.kind {
+                TypeKind::Function(Some(ft)) => {
                     function_signature("function ", meta.name, None, &names, ft)
                 }
                 _ => format!("function {}", meta.name),

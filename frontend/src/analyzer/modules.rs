@@ -4,7 +4,7 @@ use duka_shared::docs::BuiltinInfo;
 use duka_shared::types::SourceName;
 use duka_shared::{
     config::{DukaAnalyzerConfig, DukaLexerConfig, DukaParserConfig},
-    dtype::Type,
+    dtype::{DukaType, Type, TypeKind},
     errors::{DukaSemanticError, DukaSpannedError, Span},
     types::{DukaAnalyzer, DukaLexer, SourceInfo},
     utils::{SymbolTableViewer, SymbolType},
@@ -379,7 +379,9 @@ fn collect_module(
     // pipeline, which a dependency does not go through. Seed them here too so
     // their symbols exist for export collection and type checking.
     let mut enum_defs = vec![];
-    chunk.visit(&mut EnumCollector { out: &mut enum_defs });
+    chunk.visit(&mut EnumCollector {
+        out: &mut enum_defs,
+    });
     data.1.enum_defs = enum_defs.clone();
     if let Err((kind, span, msg)) = crate::analyzer::seed_enums(&mut data.1, &enum_defs) {
         errors.push(DukaSpannedError {
@@ -636,7 +638,7 @@ fn walk_if_clause(clause: &IfClause, out: &mut Vec<(String, Span)>) {
 }
 
 fn walk_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
-    match &expr.0 {
+    match &(expr.0) {
         NodeKind::BangDo(n) => {
             walk_expr(&n.context, out);
             walk_block(&n.body, out);
@@ -653,12 +655,15 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
                 && (name.as_str() == cpar::REQUIRE || name.as_str() == ctype::REQUIRE)
                 && let [
                     Node(
-                        NodeKind::TypeLit(TypeDesc::Pure(Type::Literal(ConstValue::String(bytes)))),
+                        NodeKind::TypeLit(TypeDesc::Pure(DukaType {
+                            kind: TypeKind::Literal(ConstValue::String(bytes)),
+                            ..
+                        })),
                         _,
                     ),
-                ] = &args[..]
+                ] = &(args[..])
             {
-                out.push((String::from_utf8_lossy(bytes).into_owned(), expr.1));
+                out.push((String::from_utf8_lossy(&bytes).into_owned(), expr.1));
             }
             if let NodeKind::Access(p) = &f.0
                 && let Path::Base((name, _)) = p.as_ref()
@@ -667,13 +672,13 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
             {
                 out.push((String::from_utf8_lossy(bytes).into_owned(), expr.1));
             }
-            walk_expr(f, out);
+            walk_expr(&f, out);
             for a in args.iter() {
                 walk_expr(a, out);
             }
         }
-        NodeKind::Access(path) => walk_path(path, out),
-        NodeKind::Do(block, ..) => walk_block(block, out),
+        NodeKind::Access(path) => walk_path(&path, out),
+        NodeKind::Do(block, ..) => walk_block(&block, out),
         NodeKind::Table(fields) => {
             for f in fields.iter() {
                 match f {
@@ -691,16 +696,16 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
                 walk_expr(e, out);
             }
         }
-        NodeKind::Function(body, _) => walk_func_body(body, out),
-        NodeKind::Unary(e, _) => walk_expr(e, out),
+        NodeKind::Function(body, _) => walk_func_body(&body, out),
+        NodeKind::Unary(e, _) => walk_expr(&e, out),
         NodeKind::Binary(a, b, _) => {
-            walk_expr(a, out);
-            walk_expr(b, out);
+            walk_expr(&a, out);
+            walk_expr(&b, out);
         }
-        NodeKind::If(if_) => walk_if(if_, out),
-        NodeKind::Match(m) => walk_match(m, out),
-        NodeKind::Linq(l) => walk_linq(l, out),
-        NodeKind::TypeLit(tv) => walk_type_value(tv, out),
+        NodeKind::If(if_) => walk_if(&if_, out),
+        NodeKind::Match(m) => walk_match(&m, out),
+        NodeKind::Linq(l) => walk_linq(&l, out),
+        NodeKind::TypeLit(tv) => walk_type_value(&tv, out),
         NodeKind::Empty
         | NodeKind::VarArg
         | NodeKind::Literal(_)
@@ -843,7 +848,7 @@ fn collect_exports_stmt(
     let NodeKind::Export(inner) = &stmt.0 else {
         return;
     };
-    match &inner.0 {
+    match &(inner.0) {
         NodeKind::TypeAlias((name, _), _) => {
             if let Some(sym) = viewer.lookup_anywhere(&name.0.0)
                 && let SymbolType::TypeAlias(id) = sym.symbol_type
@@ -914,7 +919,7 @@ fn collect_exports_stmt(
 ///
 /// ```
 /// use duka_frontend::analyzer::modules::sanitize_foreign;
-/// use duka_shared::dtype::Type;
+/// use duka_shared::dtype::{Type, TypeKind};
 ///
 /// let obj = Type::Object {
 ///     id: 0,
@@ -948,11 +953,13 @@ fn collect_exports_stmt(
 /// assert_eq!(sanitize_foreign(Type::Array(None)), Type::Array(None));
 /// ```
 pub fn sanitize_foreign(t: Type) -> Type {
-    duka_shared::dtype::map_type(&t, &mut |leaf| match leaf {
+    duka_shared::dtype::map_type(&t, &mut |leaf| match &(leaf).kind {
         // a class with no module was never stamped with one, so nothing on this
         // side can say which table its id indexes -- and answering `any` is the
         // reading that never rejects a call the other side would accept
-        Type::Object { module: None, .. } | Type::Enum { module: None, .. } => Some(Type::Any),
+        TypeKind::Object { module: None, .. } | TypeKind::Enum { module: None, .. } => {
+            Some(Type::Any)
+        }
         _ => None,
     })
 }

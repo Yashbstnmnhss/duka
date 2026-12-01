@@ -14,7 +14,7 @@ return Color.Red.tag
 "#,
     )
     .unwrap();
-    assert_eq!(v.eval_to_string(), "Red");
+    assert_eq!(v.eval_to_string(), "Color::Red");
     let v = simple_run_last(
         r#"
 enum Color
@@ -38,7 +38,7 @@ return Color.Red().tag
 "#,
     )
     .unwrap();
-    assert_eq!(v.eval_to_string(), "Red");
+    assert_eq!(v.eval_to_string(), "Color::Red");
 }
 
 #[test]
@@ -98,7 +98,7 @@ return N.Magic.value
 fn the_compact_form_also_needs_end() {
     simple_run(
         r#"
-enum Color(Red, Green, Blue = 3) end
+enum Color Red, Green, Blue = 3 end
 local c: Color = Color.Green
 return c
 "#,
@@ -106,7 +106,7 @@ return c
     .unwrap();
     simple_run(
         r#"
-enum Result(Ok(int), Err(string)) end
+enum Result Ok(int), Err(string) end
 local r: Result = Result.Ok(1)
 return r
 "#,
@@ -163,26 +163,26 @@ local x: A = SSS.Ok(1)
     )
     .unwrap();
     // the argument is checked: a value built for int is not SSS<string>
-    assert!(simple_run(
-        r#"
+    assert!(
+        simple_run(
+            r#"
 enum SSS<T>
     Ok(T)
 end
 type A = enum SSS<string>
 local x: A = SSS.Ok(1)
 "#,
-    )
-    .is_err());
+        )
+        .is_err()
+    );
 }
 
 #[test]
-fn a_userdata_qualified_name_resolves() {
-    // `userdata` prefixes a name the way `enum` and `object` do, and accepts a
-    // dotted path so module-owned userdata can be named without promotion.
+fn a_builtin_userdata_name_resolves() {
+    // Builtin userdata names are registered globally and can be used directly.
     simple_run(
         r#"
 local ok, f: userdata File = io.open("a.txt", "r")
-local ok2, g: userdata io.File = io.open("b.txt", "r")
 return 1
 "#,
     )
@@ -191,16 +191,18 @@ return 1
 
 #[test]
 fn an_enum_refuses_a_value_it_did_not_make() {
-    assert!(simple_run(
-        r#"
+    assert!(
+        simple_run(
+            r#"
 enum Color
     Red
 end
 local x: Color = 1
 return x
 "#,
-    )
-    .is_err());
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -222,18 +224,21 @@ return a
 "#,
     )
     .unwrap();
-    assert!(simple_run(
-        r#"
+    assert!(
+        simple_run(
+            r#"
 enum SSS<T>
     Ok(T)
 end
 local x: SSS<int> = SSS.Ok("no")
 return x
 "#,
-    )
-    .is_err());
-    assert!(simple_run(
-        r#"
+        )
+        .is_err()
+    );
+    assert!(
+        simple_run(
+            r#"
 enum A<T>
     X(T)
 end
@@ -243,8 +248,9 @@ end
 local x: A<int> = B.Y(1)
 return x
 "#,
-    )
-    .is_err());
+        )
+        .is_err()
+    );
 }
 
 #[test]

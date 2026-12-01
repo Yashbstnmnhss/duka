@@ -10,8 +10,9 @@ use duka_shared::constants::{ccallish, cpar, ctype};
 use duka_shared::types::UnOp;
 use duka_shared::{
     dtype::{
-        CmpOp, Constraint, FunctionType, Kind, NoExt, NumPred, Pattern, Pred, REC_PARAM_PREFIX,
-        SELF_MARKER, Subject, TextPred, Ty, Type, rec_marker, self_marker, substitute_self,
+        CmpOp, Constraint, DukaType, FunctionType, Kind, NoExt, NumPred, Pattern, Pred,
+        REC_PARAM_PREFIX, SELF_MARKER, Subject, TextPred, Type, TypeKind, TypeMark, rec_marker,
+        self_marker, substitute_self,
     },
     errors::{DukaSemanticError, DukaSpannedError, Span},
     types::{BinOp, DukaAnalyzer, SourceInfo},
@@ -254,21 +255,21 @@ impl From<ExprReturn<TypeValue>> for TypeValue {
 #[inline]
 /// Numeric predicate from a comparison against a literal type.
 fn num_pred(op: CmpOp, t: &Type) -> Pred {
-    match t {
-        Type::Literal(ConstValue::Int(i)) => Pred::Int(NumPred::cmp(op, *i)),
-        Type::Literal(ConstValue::Float(f)) => Pred::Num(NumPred::cmp(op, (*f).into())),
+    match &(t).kind {
+        TypeKind::Literal(ConstValue::Int(i)) => Pred::Int(NumPred::cmp(op, *i)),
+        TypeKind::Literal(ConstValue::Float(f)) => Pred::Num(NumPred::cmp(op, (*f).into())),
         _ => Pred::Int(NumPred::default()),
     }
 }
 
 fn range_pred(lo: Option<&Type>, hi: Option<&Type>, inclusive: bool) -> Pred {
-    let as_int = |t: Option<&Type>| match t {
-        Some(Type::Literal(ConstValue::Int(i))) => Some(*i),
+    let as_int = |t: Option<&Type>| match t.map(|t| &t.kind) {
+        Some(TypeKind::Literal(ConstValue::Int(i))) => Some(*i),
         _ => None,
     };
-    let as_float = |t: Option<&Type>| match t {
-        Some(Type::Literal(ConstValue::Float(f))) => Some(DukaFloatWrapper(*f)),
-        Some(Type::Literal(ConstValue::Int(i))) => Some(DukaFloatWrapper(*i as DukaFloat)),
+    let as_float = |t: Option<&Type>| match t.map(|t| &t.kind) {
+        Some(TypeKind::Literal(ConstValue::Float(f))) => Some(DukaFloatWrapper(*f)),
+        Some(TypeKind::Literal(ConstValue::Int(i))) => Some(DukaFloatWrapper(*i as DukaFloat)),
         _ => None,
     };
     if let (Some(a), Some(b)) = (as_int(lo), as_int(hi)) {
@@ -293,17 +294,17 @@ fn range_pred(lo: Option<&Type>, hi: Option<&Type>, inclusive: bool) -> Pred {
 }
 
 fn string_of(t: Option<&Type>) -> Box<str> {
-    match t {
-        Some(Type::Literal(ConstValue::String(s))) => {
-            String::from_utf8_lossy(s).into_owned().into()
+    match t.map(|t| &t.kind) {
+        Some(TypeKind::Literal(ConstValue::String(s))) => {
+            String::from_utf8_lossy(&s).into_owned().into()
         }
         _ => Box::from(""),
     }
 }
 
 fn int_of(t: Option<&Type>) -> DukaInt {
-    match t {
-        Some(Type::Literal(ConstValue::Int(i))) => *i,
+    match t.map(|t| &t.kind) {
+        Some(TypeKind::Literal(ConstValue::Int(i))) => *i,
         _ => 0,
     }
 }
@@ -386,17 +387,17 @@ impl<'a> EvalCtx<'a> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         name.hash(&mut h);
         for a in args {
-            match a {
-                tv!(t) => {
+            match &(a).kind {
+                tvp!(t) => {
                     format!("{t}").hash(&mut h);
                 }
-                tagged! { ty: _, id } => {
+                taggedp! { ty: _, id } => {
                     id.hash(&mut h);
                 }
-                closure!(c) => {
+                closurep!(c) => {
                     c.hash_identity(&mut h);
                 }
-                constraints!(cs) => {
+                constraintsp!(cs) => {
                     format!("{cs:?}").hash(&mut h);
                 }
                 other => {
@@ -547,20 +548,20 @@ impl<'a> EvalCtx<'a> {
         self.module_stack.push(module.key.clone());
         let mut fields: Vec<(ConstValue, Box<TypeValue>)> = Vec::new();
         for (name, kind) in module.exported.iter() {
-            let value: TypeValue = match kind {
+            let value: TypeValue = match &(kind) {
                 ExportedTypeKind::Object(id) => module
                     .analysis
                     .objects
                     .get(*id)
                     .map(|class| {
-                        tv!(sanitize_foreign(Type::Object {
+                        tv!(sanitize_foreign(DukaType::new(TypeKind::Object {
                             id: *id,
                             name: class.name.clone(),
                             base: class.base,
                             args: Box::new([]),
                             module: Some(module.key.clone()),
                             mt: None,
-                        }))
+                        })))
                     })
                     .unwrap_or_else(|| tv!(Type::Any)),
                 ExportedTypeKind::Enum(id) => module
@@ -568,13 +569,13 @@ impl<'a> EvalCtx<'a> {
                     .enums
                     .get(*id)
                     .map(|e| {
-                        tv!(sanitize_foreign(Type::Enum {
+                        tv!(sanitize_foreign(DukaType::new(TypeKind::Enum {
                             id: *id,
                             name: e.name.clone(),
                             args: Box::new([]),
                             module: Some(module.key.clone()),
                             variant: None,
-                        }))
+                        })))
                     })
                     .unwrap_or_else(|| tv!(Type::Any)),
                 ExportedTypeKind::Alias(id) => {
@@ -625,7 +626,7 @@ impl<'a> EvalCtx<'a> {
             ));
         }
         self.module_stack.pop();
-        Ty::TypeTable(fields, None)
+        DukaType::TypeTable(fields, None)
     }
 
     /// The class a type names, wherever it was declared.
@@ -636,7 +637,7 @@ impl<'a> EvalCtx<'a> {
     /// class rather than a failure.
     #[inline]
     pub(crate) fn object_class(&self, ty: &Type) -> Option<&'a ObjectType> {
-        let Type::Object { id, module, .. } = ty else {
+        let TypeKind::Object { id, module, .. } = &(ty).kind else {
             return None;
         };
         match module {
@@ -646,9 +647,9 @@ impl<'a> EvalCtx<'a> {
     }
 
     pub(crate) fn eval_type_assign(&mut self, fn_name: &str, path: &Path, expr: &Expr, span: Span) {
-        match path {
+        match &(path) {
             Path::Base((key, _)) => {
-                let Some(idx) = self.find_frame(key) else {
+                let Some(idx) = self.find_frame(&key) else {
                     self.err(fn_name, format!("unknown type local '{key}'"), span);
                     return;
                 };
@@ -690,7 +691,7 @@ impl<'a> EvalCtx<'a> {
                             Path::Expr(_) => None,
                         }
                     }
-                    collect(base, suffix)
+                    collect(&base, &suffix)
                 };
                 let Some((root_key, suffixes)) = root_key else {
                     self.err(
@@ -712,10 +713,10 @@ impl<'a> EvalCtx<'a> {
                 let mut cur = root_tv.to_type();
 
                 for s in &suffixes[..suffixes.len().saturating_sub(1)] {
-                    match s {
+                    match &(s) {
                         PathSuffix::NilCheck(_) => continue, // HACK
                         PathSuffix::Dot((name, _)) | PathSuffix::Colon((name, _)) => {
-                            let Type::TypeTable(fields, _) = &cur else {
+                            let TypeKind::Record(fields, _) = &(cur).kind else {
                                 self.err(fn_name, "intermediate layer is not a table", span);
                                 return;
                             };
@@ -728,9 +729,9 @@ impl<'a> EvalCtx<'a> {
                         }
                         PathSuffix::Index(idx_expr) => {
                             let idx_tv: TypeValue =
-                                self.eval_expr_to_type(fn_name, idx_expr, span).into();
-                            match &cur {
-                                Type::TypeTable(items, _) => {
+                                self.eval_expr_to_type(fn_name, &idx_expr, span).into();
+                            match &(cur).kind {
+                                TypeKind::Record(items, _) => {
                                     if items.is_empty() {
                                         self.err(
                                             fn_name,
@@ -739,9 +740,9 @@ impl<'a> EvalCtx<'a> {
                                         );
                                         return;
                                     }
-                                    let s = match idx_tv {
-                                        tv!(Type::Literal(ConstValue::String(s))) => {
-                                            ConstValue::String(s)
+                                    let s = match &(idx_tv).kind {
+                                        tvp!(TypeKind::Literal(ConstValue::String(s))) => {
+                                            ConstValue::String(s.clone())
                                         }
                                         b => ConstValue::String(
                                             b.to_type().to_string().into_bytes().into_boxed_slice(),
@@ -757,9 +758,11 @@ impl<'a> EvalCtx<'a> {
                                     };
                                     cur = *items[idx].1.clone();
                                 }
-                                Type::TypeTuple(items, rest) => {
-                                    if let tv!(Type::Literal(ConstValue::Int(i))) = idx_tv {
-                                        let i = i as usize;
+                                TypeKind::Tuple(items, rest) => {
+                                    if let tvp!(TypeKind::Literal(ConstValue::Int(i))) =
+                                        &(idx_tv).kind
+                                    {
+                                        let i = *i as usize;
                                         if i >= items.len() {
                                             // an open tail goes on as far as the
                                             // index asks; a closed one does not
@@ -803,34 +806,34 @@ impl<'a> EvalCtx<'a> {
                 let new_val =
                     TypeValue::from(self.eval_expr_to_type(fn_name, expr, expr.1)).to_type();
 
-                match terminal {
+                match &(terminal) {
                     PathSuffix::NilCheck(span) => {
                         self.err(fn_name, "'?' is invalid here", *span);
                         return;
                     }
                     PathSuffix::Dot((name, _)) | PathSuffix::Colon((name, _)) => {
-                        let Type::TypeTable(fields, mt) = cur else {
+                        let TypeKind::Record(fields, mt) = &(cur).kind else {
                             self.err(fn_name, "assignment target is not a table", span);
                             return;
                         };
                         let key = ConstValue::String(name.as_bytes().to_vec().into_boxed_slice());
-                        let mut fields_vec = fields;
+                        let mut fields_vec = fields.clone();
                         if let Some((_, f)) = fields_vec.iter_mut().find(|(k, _)| *k == key) {
                             **f = new_val;
                         } else {
                             fields_vec.push((key, Box::new(new_val)));
                         }
-                        cur = Type::TypeTable(fields_vec, mt);
+                        cur = Type::TypeTable(fields_vec, mt.clone());
                     }
                     PathSuffix::Index(idx_expr) => {
-                        match cur {
-                            Type::TypeTable(items, mt) => {
-                                let mut items_vec = items;
+                        match &(cur).kind {
+                            TypeKind::Record(items, mt) => {
+                                let mut items_vec = items.clone();
                                 let idx_tv: TypeValue =
-                                    self.eval_expr_to_type(fn_name, idx_expr, span).into();
-                                let s = match idx_tv {
-                                    tv!(Type::Literal(ConstValue::String(s))) => {
-                                        ConstValue::String(s)
+                                    self.eval_expr_to_type(fn_name, &idx_expr, span).into();
+                                let s = match &(idx_tv).kind {
+                                    tvp!(TypeKind::Literal(ConstValue::String(s))) => {
+                                        ConstValue::String(s.clone())
                                     }
                                     b => ConstValue::String(
                                         b.to_type().to_string().into_bytes().into_boxed_slice(),
@@ -840,14 +843,15 @@ impl<'a> EvalCtx<'a> {
                                     Some(idx) => *items_vec[idx].1 = new_val,
                                     None => items_vec.push((s, Box::new(new_val))),
                                 };
-                                cur = Type::TypeTable(items_vec, mt);
+                                cur = Type::TypeTable(items_vec, mt.clone());
                             }
-                            Type::TypeTuple(items, rest) => {
-                                let mut items_vec: Vec<Type> = items;
+                            TypeKind::Tuple(items, rest) => {
+                                let mut items_vec: Vec<Type> = items.to_vec();
                                 let idx_tv: TypeValue =
-                                    self.eval_expr_to_type(fn_name, idx_expr, span).into();
-                                if let tv!(Type::Literal(ConstValue::Int(i))) = idx_tv {
-                                    let i = i as usize;
+                                    self.eval_expr_to_type(fn_name, &idx_expr, span).into();
+                                if let tvp!(TypeKind::Literal(ConstValue::Int(i))) = &(idx_tv).kind
+                                {
+                                    let i = *i as usize;
                                     if i > items_vec.len() {
                                         self.err(fn_name, "index out of bounds", span);
                                         return;
@@ -856,7 +860,7 @@ impl<'a> EvalCtx<'a> {
                                     } else {
                                         items_vec[i] = new_val;
                                     }
-                                    cur = Type::TypeTuple(items_vec, rest);
+                                    cur = Type::TypeTuple(items_vec, rest.clone());
                                 } else {
                                     self.err(fn_name, "index must be integer literal", span);
                                     return;
@@ -886,24 +890,24 @@ impl<'a> EvalCtx<'a> {
         member: TypeValue,
         span: Span,
     ) -> Option<TypeValue> {
-        let key = match member.untag() {
-            Ty::Ext(TypeLeaf::Final(Type::Literal(key))) | Ty::Literal(key) => Some(key.clone()),
+        let key = match &(member.untag()).kind {
+            tvp!(TypeKind::Literal(key)) | TypeKind::Literal(key) => Some(key.clone()),
             _ => None,
         };
         if let Some(key) = key {
-            match base.untag() {
-                Ty::TypeTable(items, _) => {
+            match &(base.untag()).kind {
+                TypeKind::Record(items, _) => {
                     if let Some((_, value)) = items.iter().find(|(k, _)| *k == key) {
                         return Some((**value).clone());
                     }
                 }
-                Ty::Table(_, Some(value), _) => return Some((**value).clone()),
-                Ty::Array(Some(inner)) => {
+                TypeKind::Table(_, Some(value), _) => return Some((**value).clone()),
+                TypeKind::Array(Some(inner)) => {
                     if matches!(key, ConstValue::Int(_)) {
                         return Some((**inner).clone());
                     }
                 }
-                Ty::TypeTuple(items, _) => {
+                TypeKind::Tuple(items, _) => {
                     if let ConstValue::Int(index) = key {
                         let at = if index < 0 {
                             (items.len() as i64 + index).max(0)
@@ -936,22 +940,22 @@ impl<'a> EvalCtx<'a> {
     }
 
     fn type_access_inner(ctx: &mut EvalCtx, b: &Type, m: &Type) -> Option<TypeValue> {
-        if let Type::Rec(inner) = b {
+        if let TypeKind::Recursive(inner) = &(b).kind {
             // A field read off the recursive table is read from the table
             // inside, with `Self` standing for the recursive type itself.
             let found = Self::type_access_inner(ctx, inner, m)?;
             return Some(tv!(substitute_self(&found.to_type(), b)));
         }
-        if let Type::Union(us) = b {
+        if let TypeKind::Union(us) = &(b).kind {
             return us.iter().find_map(|u| Self::type_access_inner(ctx, u, m));
         }
-        match (b, m) {
-            (Type::Any, _) => Some(tv!(Type::Any)),
-            (Type::TypeTable(items, _), Type::Literal(key)) => items
+        match (&b.kind, &m.kind) {
+            (TypeKind::Any, _) => Some(tv!(Type::Any)),
+            (TypeKind::Record(items, _), TypeKind::Literal(key)) => items
                 .iter()
                 .find(|(k, _)| *k == *key)
                 .map(|(_, v)| tv!(*v.clone())),
-            (Type::TypeTuple(items, rest), Type::Literal(ConstValue::Int(idx))) => {
+            (TypeKind::Tuple(items, rest), TypeKind::Literal(ConstValue::Int(idx))) => {
                 // the runtime counts a negative index back from the tail, and a
                 // far negative one lands on the first member
                 let at = if *idx < 0 {
@@ -970,18 +974,18 @@ impl<'a> EvalCtx<'a> {
             // An array of types is read by position, the same way a tuple is.
             // Every position has the same type and the length is not part of the
             // type, so any position answers with the element.
-            (Type::Array(Some(inner)), Type::Literal(ConstValue::Int(_))) => {
+            (TypeKind::Array(Some(inner)), TypeKind::Literal(ConstValue::Int(_))) => {
                 Some(tv!(*inner.clone()))
             }
             (
-                ty @ Type::Enum {
+                ty @ TypeKind::Enum {
                     id,
                     name: ename,
                     args,
                     module,
                     ..
                 },
-                Type::Literal(ConstValue::String(key)),
+                TypeKind::Literal(ConstValue::String(key)),
             ) => {
                 // An enum value table's variants. The enum's `module` says which
                 // analysis owns `id`, so a variant reached through `require` reads
@@ -994,13 +998,13 @@ impl<'a> EvalCtx<'a> {
                     None => ctx.enums.get(*id),
                 }?;
                 let variant = en.variants.iter().find(|v| v.name.as_bytes() == &**key)?;
-                let value = Type::Enum {
+                let value = DukaType::new(TypeKind::Enum {
                     id: *id,
                     name: ename.clone(),
                     args: args.clone(),
                     module: module.clone(),
                     variant: Some(variant.name.clone()),
-                };
+                });
                 match &variant.params {
                     None => Some(tv!(value)),
                     Some(params) => Some(tv!(Type::Function(Some(FunctionType {
@@ -1010,11 +1014,17 @@ impl<'a> EvalCtx<'a> {
                     })))),
                 }
             }
-            (ty @ Type::Object { .. }, Type::Literal(ConstValue::String(key))) => {
-                let members: Vec<_> = ctx.object_class(ty)?.members.to_vec();
-                let methods: Vec<_> = ctx.object_class(ty)?.methods.to_vec();
+            (ty @ TypeKind::Object { .. }, TypeKind::Literal(ConstValue::String(key))) => {
+                let members: Vec<_> = ctx
+                    .object_class(&DukaType::new(ty.clone()))?
+                    .members
+                    .to_vec();
+                let methods: Vec<_> = ctx
+                    .object_class(&DukaType::new(ty.clone()))?
+                    .methods
+                    .to_vec();
                 // `Self` in an object member or method means this class.
-                let saved = ctx.self_ty.replace(tv!(ty.clone()));
+                let saved = ctx.self_ty.replace(tv!(DukaType::new(ty.clone())));
                 let found = members
                     .iter()
                     .map(|v| (v.name.clone(), ctx.eval_type(&v.ty)))
@@ -1022,7 +1032,10 @@ impl<'a> EvalCtx<'a> {
                         (
                             v.name.clone(),
                             tv!(Type::Function(Some(
-                                crate::analyzer::typechecker::resolve_self_in_sig(&v.sig, ty)
+                                crate::analyzer::typechecker::resolve_self_in_sig(
+                                    &v.sig,
+                                    &DukaType::new(ty.clone())
+                                )
                             ))),
                         )
                     }))
@@ -1119,7 +1132,7 @@ impl<'a> EvalCtx<'a> {
     }
 
     fn qualified_local(&self, kind: QualKind, local: &str, args: &[Type]) -> Option<TypeValue> {
-        match kind {
+        match &(kind) {
             QualKind::Enum => {
                 if let Some(id) = self.enums.iter().position(|e| &*e.name == local) {
                     let e = &self.enums[id];
@@ -1128,13 +1141,13 @@ impl<'a> EvalCtx<'a> {
                     } else {
                         args.into()
                     };
-                    return Some(tv!(Type::Enum {
+                    return Some(tv!(DukaType::new(TypeKind::Enum {
                         id,
                         name: e.name.clone(),
                         args: a,
                         module: self.module.clone(),
                         variant: None,
-                    }));
+                    })));
                 }
                 self.enums
                     .iter()
@@ -1146,13 +1159,13 @@ impl<'a> EvalCtx<'a> {
                         } else {
                             args.into()
                         };
-                        tv!(Type::Enum {
+                        tv!(DukaType::new(TypeKind::Enum {
                             id,
                             name: e.name.clone(),
                             args: a,
                             module: self.module.clone(),
                             variant: Some(local.to_owned().into_boxed_str()),
-                        })
+                        }))
                     })
             }
             QualKind::Object => self
@@ -1161,20 +1174,20 @@ impl<'a> EvalCtx<'a> {
                 .position(|o| &*o.name == local)
                 .map(|id| {
                     let o = &self.objects[id];
-                    tv!(Type::Object {
+                    tv!(DukaType::new(TypeKind::Object {
                         id,
                         name: o.name.clone(),
                         base: o.base,
                         args: args.into(),
                         module: self.module.clone(),
                         mt: None,
-                    })
+                    }))
                 }),
             QualKind::UserData => self.userdata_types.contains_key(local).then(|| {
-                tv!(Type::UserData {
+                tv!(DukaType::new(TypeKind::UserData {
                     name: local.into(),
-                    mt: None
-                })
+                    mt: None,
+                }))
             }),
         }
     }
@@ -1208,21 +1221,21 @@ impl<'a> EvalCtx<'a> {
         {
             return v;
         }
-        match ty {
+        match &(ty) {
             // a general type-level expression, evaluated by this same
             // evaluator rather than by a second one
             TypeDesc::Expr(expr) => {
-                if let Some(offender) = TypeLevelGate::first_offender(expr) {
+                if let Some(offender) = TypeLevelGate::first_offender(&expr) {
                     self.diag(DukaSemanticError::TypePositionUnsupported, offender);
                     return tv!(Type::Any);
                 }
-                self.eval_expr_to_type("annotation", expr, expr.1).into()
+                self.eval_expr_to_type("annotation", &expr, expr.1).into()
             }
             // A standalone pattern is a bare predicate userdata. `&` later
             // attaches it to a base type and materializes `Type::Pattern`.
-            TypeDesc::Pattern(pred, _) => pred_value(self.build_pred(pred)),
+            TypeDesc::Pattern(pred, _) => pred_value(self.build_pred(&pred)),
             // `...Ts` read on its own is the pack that was collected into it
-            TypeDesc::Splice(inner, _) => self.eval_type(inner),
+            TypeDesc::Splice(inner, _) => self.eval_type(&inner),
             // `Self` was answered above, before the hook: reaching here means
             // the match was asked for an arm rather than the evaluator.
             TypeDesc::SelfType(_) => tv!(Type::Unknown),
@@ -1243,7 +1256,7 @@ impl<'a> EvalCtx<'a> {
             }
             TypeDesc::ConstLitKind(bound, _) => {
                 if let Some(bound) = bound {
-                    let _ = self.eval_type(bound);
+                    let _ = self.eval_type(&bound);
                 }
                 tv!(Type::Any)
             }
@@ -1258,7 +1271,7 @@ impl<'a> EvalCtx<'a> {
                         let _ = self.eval_type(t);
                     }
                 }
-                let name = crate::analyzer::tyval::anon_closure_name(params, body, &self.frames);
+                let name = crate::analyzer::tyval::anon_closure_name(&params, &body, &self.frames);
                 closure!(Box::new(TypeClosure::duka(
                     &name,
                     params.clone(),
@@ -1267,17 +1280,17 @@ impl<'a> EvalCtx<'a> {
                 )))
             }
             TypeDesc::NonNil(inner) => {
-                let v = self.eval_type(inner);
+                let v = self.eval_type(&inner);
                 let t = self.to_type(&v);
                 tv!(t.nonnilable())
             }
             TypeDesc::Nilable(inner) => {
-                let v = self.eval_type(inner);
+                let v = self.eval_type(&inner);
                 let t = self.to_type(&v);
                 tv!(t.nilable())
             }
             TypeDesc::Rec(inner) => {
-                let v = self.eval_type(inner);
+                let v = self.eval_type(&inner);
                 let t = self.to_type(&v);
                 tv!(Type::Rec(Box::new(t)))
             }
@@ -1290,8 +1303,10 @@ impl<'a> EvalCtx<'a> {
             // goes in as a `Type` and has to come out as the same thing. A type
             // function among them is interned rather than dropped, which is what
             // lets a record field or an array element hold one.
-            TypeDesc::Array(e) => Ty::Array(e.as_deref().map(|e| Box::new(self.eval_type(e)))),
-            TypeDesc::Table(k, v) => Ty::Table(
+            TypeDesc::Array(e) => {
+                DukaType::Array(e.as_deref().map(|e| Box::new(self.eval_type(e))))
+            }
+            TypeDesc::Table(k, v) => DukaType::Table(
                 k.as_deref().map(|k| Box::new(self.eval_type(k))),
                 v.as_deref().map(|v| Box::new(self.eval_type(v))),
                 None,
@@ -1300,7 +1315,7 @@ impl<'a> EvalCtx<'a> {
                 // Keep the members as `TypeValue`s: a member can be a type
                 // closure, and collapsing it here would turn it into an opaque
                 // `Function(None)` that can no longer be applied.
-                Ty::Union(ts.iter().map(|t| self.eval_type(t)).collect())
+                DukaType::Union(ts.iter().map(|t| self.eval_type(t)).collect())
             }
             TypeDesc::Function(ft) => {
                 let ft = match ft.as_ref() {
@@ -1348,7 +1363,7 @@ impl<'a> EvalCtx<'a> {
                 let mut tail: Option<Box<Type>> = rest.then(|| Box::new(Type::Any));
                 let last = ts.len().saturating_sub(1);
                 for (i, t) in ts.iter().enumerate() {
-                    match t {
+                    match &(t) {
                         // `...X` unpacks X: a tuple of types gives its members,
                         // and any other type is what every value past this point
                         // has -- `...int` is zero or more ints. Only the last
@@ -1356,28 +1371,28 @@ impl<'a> EvalCtx<'a> {
                         // value each, which is what a middle splice has always
                         // been.
                         TypeDesc::Splice(inner, _) => {
-                            let v = self.eval_type(inner);
+                            let v = self.eval_type(&inner);
                             let spread = self.to_type(&v);
-                            match spread {
-                                Type::TypeTuple(list, inner_rest) => {
-                                    items.extend(list);
+                            match &(spread).kind {
+                                TypeKind::Tuple(list, inner_rest) => {
+                                    items.extend(list.iter().cloned());
                                     if i == last {
-                                        tail = inner_rest;
+                                        tail = inner_rest.clone();
                                     }
                                 }
-                                Type::Array(Some(inner)) => {
+                                TypeKind::Array(Some(inner)) => {
                                     if i == last {
-                                        tail = Some(inner);
+                                        tail = Some(inner.clone());
                                     } else {
-                                        items.push((*inner).clone());
+                                        items.push(*(*inner).clone());
                                     }
                                 }
-                                Type::Never => {}
+                                TypeKind::Never => {}
                                 other => {
                                     if i == last {
-                                        tail = Some(Box::new(other));
+                                        tail = Some(Box::new(DukaType::new(other.clone())));
                                     } else {
-                                        items.push(other);
+                                        items.push(DukaType::new(other.clone()));
                                     }
                                 }
                             }
@@ -1394,7 +1409,7 @@ impl<'a> EvalCtx<'a> {
                 // The fields are evaluated with `Self` meaning the table being
                 // built. A field that mentions it makes the table the recursive
                 // type that `Self` stands for.
-                let saved = self.self_ty.replace(Ty::Param(self_marker()));
+                let saved = self.self_ty.replace(DukaType::Param(self_marker()));
                 let mut fields = Vec::with_capacity(ts.len());
                 for f in ts.iter() {
                     let v = self.eval_type(&f.ty);
@@ -1404,38 +1419,38 @@ impl<'a> EvalCtx<'a> {
                     ));
                 }
                 self.self_ty = saved;
-                let table = Ty::TypeTable(fields, None);
+                let table = DukaType::TypeTable(fields, None);
                 let probe = self.to_type(&table);
                 if Self::mentions_self_marker(&probe) {
-                    Ty::Rec(Box::new(table))
+                    DukaType::Rec(Box::new(table))
                 } else {
                     table
                 }
             }
             TypeDesc::Generic(name, args, _) => {
                 let args: Box<[TypeValue]> = args.iter().map(|a| self.eval_type(a)).collect();
-                if let Some(sym) = self.viewer.lookup_anywhere(name)
+                if let Some(sym) = self.viewer.lookup_anywhere(&name)
                     && let SymbolType::ObjectClass(id) = sym.symbol_type.clone()
                     && let Some(o) = self.objects.get(id)
                 {
-                    return tv!(Type::Object {
+                    return tv!(DukaType::new(TypeKind::Object {
                         id,
                         name: o.name.clone(),
                         base: o.base,
                         args: args.iter().map(|a| self.to_type(a)).collect(),
                         module: self.module.clone(),
                         mt: None,
-                    });
+                    }));
                 }
                 if let Some(id) = self.enums.iter().position(|e| &*e.name == name.as_ref()) {
                     let e = &self.enums[id];
-                    return tv!(Type::Enum {
+                    return tv!(DukaType::new(TypeKind::Enum {
                         id,
                         name: e.name.clone(),
                         args: args.iter().map(|a| self.to_type(a)).collect(),
                         module: self.module.clone(),
                         variant: None,
-                    });
+                    }));
                 }
                 tv!(Type::Any)
             }
@@ -1446,20 +1461,24 @@ impl<'a> EvalCtx<'a> {
                 } else if name.modules.len() == 1
                     && let Some(base) = self.qualified_local(*kind, &name.modules[0], &args)
                 {
-                    match base.untag() {
-                        Ty::Ext(TypeLeaf::Final(Type::Enum {
-                            id,
-                            name: en,
-                            args: a,
-                            module,
+                    match &(base.untag()).kind {
+                        TypeKind::Ext(TypeLeaf::Final(DukaType {
+                            kind:
+                                TypeKind::Enum {
+                                    id,
+                                    name: en,
+                                    args: a,
+                                    module,
+                                    ..
+                                },
                             ..
-                        })) => Some(tv!(Type::Enum {
+                        })) => Some(tv!(DukaType::new(TypeKind::Enum {
                             id: *id,
                             name: en.clone(),
                             args: a.clone(),
                             module: module.clone(),
                             variant: Some(name.local().to_owned().into_boxed_str()),
-                        })),
+                        }))),
                         _ => Some(base),
                     }
                 } else {
@@ -1472,11 +1491,11 @@ impl<'a> EvalCtx<'a> {
                     key.and_then(|k| {
                         let table = self.module_table(self.modules?.get(&k)?, *span);
                         let field = ConstValue::String(name.local().as_bytes().to_vec().into());
-                        match table {
-                            Ty::TypeTable(fields, _) => fields
+                        match &(table).kind {
+                            TypeKind::Record(fields, _) => fields
                                 .into_iter()
                                 .find(|(fk, _)| *fk == field)
-                                .map(|(_, v)| *v),
+                                .map(|(_, v)| (**v).clone()),
                             _ => None,
                         }
                     })
@@ -1494,16 +1513,16 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             TypeDesc::Named(name, span) => {
-                if let Some(t) = self.lookup_frame(name) {
+                if let Some(t) = self.lookup_frame(&name) {
                     return t;
                 }
                 if let Some(symbol) = self
                     .viewer
-                    .lookup_type(name)
-                    .or_else(|| self.viewer.lookup_anywhere(name))
+                    .lookup_type(&name)
+                    .or_else(|| self.viewer.lookup_anywhere(&name))
                 {
-                    match symbol.symbol_type.clone() {
-                        SymbolType::TypeAlias(id) => match self.aliases.get(id) {
+                    match &(symbol.symbol_type.clone()) {
+                        SymbolType::TypeAlias(id) => match self.aliases.get(*id) {
                             Some((name, tv)) if self.alias_depth < 32 => {
                                 if self.expanding_aliases.contains(&id) {
                                     // the definition is still being expanded:
@@ -1514,7 +1533,7 @@ impl<'a> EvalCtx<'a> {
                                     );
                                     return tv!(Type::Unknown);
                                 }
-                                self.expanding_aliases.push(id);
+                                self.expanding_aliases.push(*id);
                                 self.alias_depth += 1;
                                 let r = self.eval_type(tv);
                                 self.alias_depth -= 1;
@@ -1524,37 +1543,37 @@ impl<'a> EvalCtx<'a> {
                             _ => tv!(Type::Any),
                         },
                         SymbolType::ObjectClass(id) => {
-                            if let Some(o) = self.objects.get(id) {
-                                tv!(Type::Object {
-                                    id,
+                            if let Some(o) = self.objects.get(*id) {
+                                tv!(DukaType::new(TypeKind::Object {
+                                    id: *id,
                                     name: o.name.clone(),
                                     base: o.base,
                                     args: Box::new([]),
                                     module: self.module.clone(),
                                     mt: None,
-                                })
+                                }))
                             } else {
                                 tv!(Type::Any)
                             }
                         }
                         SymbolType::Enum(id) => {
-                            if let Some(e) = self.enums.get(id) {
-                                tv!(Type::Enum {
-                                    id,
+                            if let Some(e) = self.enums.get(*id) {
+                                tv!(DukaType::new(TypeKind::Enum {
+                                    id: *id,
                                     name: e.name.clone(),
                                     args: vec![Type::Any; e.type_params.len()].into(),
                                     module: self.module.clone(),
                                     variant: None,
-                                })
+                                }))
                             } else {
                                 tv!(Type::Any)
                             }
                         }
                         SymbolType::Constant(cv) => tv!(cv.type_of()),
                         SymbolType::TypeFunction(id) => {
-                            if let Some(fn_def) = self.type_fns.get(id) {
+                            if let Some(fn_def) = self.type_fns.get(*id) {
                                 closure!(Box::new(TypeClosure::duka(
-                                    name,
+                                    &name,
                                     fn_def.params.clone(),
                                     fn_def.body.clone(),
                                     vec![],
@@ -1564,9 +1583,9 @@ impl<'a> EvalCtx<'a> {
                             }
                         }
                         SymbolType::InlineTypeFunction(id) => {
-                            self.inline_value(name, id).unwrap_or_default()
+                            self.inline_value(&name, *id).unwrap_or_default()
                         }
-                        SymbolType::TypeBuiltin => match self.type_values.get(name) {
+                        SymbolType::TypeBuiltin => match self.type_values.get(name.as_ref()) {
                             Some(v) => v.clone(),
                             None => tv!(Type::Any),
                         },
@@ -1574,8 +1593,8 @@ impl<'a> EvalCtx<'a> {
                         // type position: a module is a table of what it
                         // provides, and some of what it provides is a type, so
                         // `io.File` reads the file type the module holds.
-                        _ => match symbol.ty.as_deref() {
-                            Some(Type::TypeTable(..)) => {
+                        _ => match symbol.ty.as_deref().map(|t| &t.kind) {
+                            Some(TypeKind::Record(..)) => {
                                 tv!(symbol.ty.as_deref().cloned().unwrap())
                             }
                             _ => tv!(Type::Any),
@@ -1613,8 +1632,8 @@ impl<'a> EvalCtx<'a> {
             self.err(name, "unknown type function", span);
             return tv!(Type::Any);
         };
-        match symbol.symbol_type.clone() {
-            SymbolType::TypeFunction(id) => match self.type_fns.get(id) {
+        match &(symbol.symbol_type.clone()) {
+            SymbolType::TypeFunction(id) => match self.type_fns.get(*id) {
                 Some(fn_def) => {
                     let c =
                         TypeClosure::duka(name, fn_def.params.clone(), fn_def.body.clone(), vec![]);
@@ -1625,15 +1644,18 @@ impl<'a> EvalCtx<'a> {
                     tv!(Type::Any)
                 }
             },
-            SymbolType::InlineTypeFunction(id) => match self.inline_value(name, id) {
-                Some(closure!(c)) => self.apply_closure_with(&c, args, span, marks),
-                _ => {
-                    self.err(name, "type function body missing", span);
-                    tv!(Type::Any)
+            SymbolType::InlineTypeFunction(id) => {
+                let value = self.inline_value(name, *id);
+                match value.as_ref().map(|t| &t.kind) {
+                    Some(closurep!(c)) => self.apply_closure_with(c, args, span, marks),
+                    _ => {
+                        self.err(name, "type function body missing", span);
+                        tv!(Type::Any)
+                    }
                 }
-            },
+            }
             SymbolType::TypeAlias(id) => {
-                let Some((_, tv)) = self.aliases.get(id) else {
+                let Some((_, tv)) = self.aliases.get(*id) else {
                     self.err(name, "alias body missing", span);
                     return tv!(Type::Any);
                 };
@@ -1659,31 +1681,31 @@ impl<'a> EvalCtx<'a> {
     ) -> TypeValue {
         let value = value.untag().clone();
         let closures = self.closures_of_value(&value);
-        if matches!(value, Ty::Union(_)) && !closures.is_empty() && !args.is_empty() {
+        if matches!(&(value).kind, TypeKind::Union(_)) && !closures.is_empty() && !args.is_empty() {
             // A union that mixes type functions with other types: applying it
             // applies each closure and keeps the other members in the answer.
             let mut items: Vec<TypeValue> = vec![];
             for c in closures {
                 let r = self.apply_closure_with(&c, args.clone(), span, marks.clone());
-                match r.untag().clone() {
-                    Ty::Union(inner) => items.extend(inner.into_vec()),
-                    other => items.push(other),
+                match &(r.untag().clone()).kind {
+                    TypeKind::Union(inner) => items.extend(inner.iter().cloned()),
+                    other => items.push(DukaType::new(other.clone())),
                 }
             }
-            if let Ty::Union(members) = &value {
+            if let TypeKind::Union(members) = &(value).kind {
                 for m in members {
                     if self.closure_of_value(m).is_none() {
                         items.push(m.clone());
                     }
                 }
             }
-            return Ty::Union(items.into());
+            return DukaType::Union(items.into());
         }
-        match &value {
-            closure!(c) if !args.is_empty() || !c.params().is_empty() => {
+        match &(value).kind {
+            closurep!(c) if !args.is_empty() || !c.params().is_empty() => {
                 self.apply_closure_with(c, args, span, marks)
             }
-            closure!(_) => value,
+            closurep!(_) => value,
             _ if args.is_empty() => value,
             _ => {
                 self.err(name, "not a callable type function", span);
@@ -1894,9 +1916,9 @@ impl<'a> EvalCtx<'a> {
             let res = self.results.lock().unwrap_or_else(|e| e.into_inner())[idx]
                 .2
                 .clone();
-            return match res {
-                tagged! { ty, .. } => tagged((*ty).clone(), idx),
-                tv!(ty) => tagged(lift(&ty), idx),
+            return match &(res).kind {
+                taggedp! { ty, .. } => tagged(*(*ty).clone(), idx),
+                tvp!(ty) => tagged(lift(&ty), idx),
                 _ => tv!(Type::Any),
             };
         }
@@ -1919,7 +1941,15 @@ impl<'a> EvalCtx<'a> {
             );
             let tagged = tagged(lift(&Type::Any), idx);
             let mut cache = self.results.lock().unwrap_or_else(|e| e.into_inner());
-            if idx < cache.len() && matches!(cache[idx].2, tv!(Type::Any)) {
+            if idx < cache.len()
+                && matches!(
+                    &(cache[idx].2).kind,
+                    TypeKind::Ext(TypeLeaf::Final(DukaType {
+                        kind: TypeKind::Any,
+                        ..
+                    }))
+                )
+            {
                 cache[idx].2 = tagged.clone();
             }
             return tagged;
@@ -2017,16 +2047,24 @@ impl<'a> EvalCtx<'a> {
         }
         self.call_span_stack.pop();
         self.depth -= 1;
-        if let constraints!(cs) = result {
+        if let constraintsp!(cs) = &(result).kind {
             let mut cache = self.results.lock().unwrap_or_else(|e| e.into_inner());
             if idx < cache.len() {
                 cache[idx].2 = constraints!(cs.clone());
             }
-            return constraints!(cs);
+            return constraints!(cs.clone());
         }
         let tagged = tagged(result, idx);
         let mut cache = self.results.lock().unwrap_or_else(|e| e.into_inner());
-        if idx < cache.len() && matches!(cache[idx].2, tv!(Type::Any)) {
+        if idx < cache.len()
+            && matches!(
+                &(cache[idx].2).kind,
+                TypeKind::Ext(TypeLeaf::Final(DukaType {
+                    kind: TypeKind::Any,
+                    ..
+                }))
+            )
+        {
             cache[idx].2 = tagged.clone();
         }
         drop(cache);
@@ -2034,26 +2072,26 @@ impl<'a> EvalCtx<'a> {
     }
 
     fn contains_rec_param(ty: &Type) -> bool {
-        match ty {
-            Type::Param(p) => p.starts_with(REC_PARAM_PREFIX),
-            Type::Union(us) => us.iter().any(Self::contains_rec_param),
-            Type::TypeTuple(items, rest) => items
+        match &(ty).kind {
+            TypeKind::Param(p) => p.starts_with(REC_PARAM_PREFIX),
+            TypeKind::Union(us) => us.iter().any(Self::contains_rec_param),
+            TypeKind::Tuple(items, rest) => items
                 .iter()
                 .chain(rest.as_deref())
                 .any(Self::contains_rec_param),
-            Type::TypeTable(fields, _) => fields.iter().any(|(_, v)| Self::contains_rec_param(v)),
-            Type::Array(Some(inner)) => Self::contains_rec_param(inner),
-            Type::Table(k, v, mt) => {
+            TypeKind::Record(fields, _) => fields.iter().any(|(_, v)| Self::contains_rec_param(v)),
+            TypeKind::Array(Some(inner)) => Self::contains_rec_param(inner),
+            TypeKind::Table(k, v, mt) => {
                 k.as_deref().is_some_and(Self::contains_rec_param)
                     || v.as_deref().is_some_and(Self::contains_rec_param)
                     || mt.as_deref().is_some_and(Self::contains_rec_param)
             }
-            Type::Rec(inner) => Self::contains_rec_param(inner),
-            Type::Function(Some(ft)) => {
+            TypeKind::Recursive(inner) => Self::contains_rec_param(inner),
+            TypeKind::Function(Some(ft)) => {
                 ft.params.iter().any(Self::contains_rec_param)
                     || ft.returns.iter().any(Self::contains_rec_param)
             }
-            Type::Object { args, .. } => args.iter().any(Self::contains_rec_param),
+            TypeKind::Object { args, .. } => args.iter().any(Self::contains_rec_param),
             _ => false,
         }
     }
@@ -2064,24 +2102,24 @@ impl<'a> EvalCtx<'a> {
     /// table must not become recursive just because a field holds a table that
     /// is.
     fn mentions_self_marker(ty: &Type) -> bool {
-        match ty {
-            Type::Param(p) => &**p == SELF_MARKER,
-            Type::Union(us) => us.iter().any(Self::mentions_self_marker),
-            Type::TypeTuple(items, rest) => items
+        match &(ty).kind {
+            TypeKind::Param(p) => &**p == SELF_MARKER,
+            TypeKind::Union(us) => us.iter().any(Self::mentions_self_marker),
+            TypeKind::Tuple(items, rest) => items
                 .iter()
                 .chain(rest.as_deref())
                 .any(Self::mentions_self_marker),
-            Type::TypeTable(fields, mt) => {
+            TypeKind::Record(fields, mt) => {
                 fields.iter().any(|(_, v)| Self::mentions_self_marker(v))
                     || mt.as_deref().is_some_and(Self::mentions_self_marker)
             }
-            Type::Array(Some(inner)) => Self::mentions_self_marker(inner),
-            Type::Table(k, v, mt) => {
+            TypeKind::Array(Some(inner)) => Self::mentions_self_marker(inner),
+            TypeKind::Table(k, v, mt) => {
                 k.as_deref().is_some_and(Self::mentions_self_marker)
                     || v.as_deref().is_some_and(Self::mentions_self_marker)
                     || mt.as_deref().is_some_and(Self::mentions_self_marker)
             }
-            Type::Function(Some(ft)) => {
+            TypeKind::Function(Some(ft)) => {
                 ft.params
                     .iter()
                     .chain(ft.returns.iter())
@@ -2091,14 +2129,12 @@ impl<'a> EvalCtx<'a> {
                             || v.default.as_deref().is_some_and(Self::mentions_self_marker)
                     })
             }
-            Type::Object { args, mt, .. } => {
+            TypeKind::Object { args, mt, .. } => {
                 args.iter().any(Self::mentions_self_marker)
                     || mt.as_deref().is_some_and(Self::mentions_self_marker)
             }
-            Type::Brand(b) => Self::mentions_self_marker(&b.base),
-            Type::Pattern(p) => Self::mentions_self_marker(&p.base),
             // A nested recursion is its own boundary.
-            Type::Rec(_) => false,
+            TypeKind::Recursive(_) => false,
             _ => false,
         }
     }
@@ -2161,8 +2197,8 @@ impl<'a> EvalCtx<'a> {
                 Kind::Shape(*shape, args)
             }
             TypeDesc::ConstLitKind(bound, _) => Kind::LiteralType(match bound {
-                Some(b) => self.eval_type(b).to_type(),
-                None => Type::Any,
+                Some(b) => self.eval_type(b).to_type().into(),
+                None => Type::Any.into(),
             }),
             TypeDesc::Union(members) => {
                 Kind::Either(members.iter().map(|m| self.eval_kind_kctx(m)).collect())
@@ -2195,7 +2231,7 @@ impl<'a> EvalCtx<'a> {
                             }
                             _ => Type::Any,
                         });
-                        vec![Kind::OfType(ty)]
+                        vec![Kind::OfType(ty.into())]
                     });
                 Kind::TypeFn(Some(Box::new(duka_shared::dtype::FunctionKind {
                     params: param_kinds,
@@ -2228,9 +2264,9 @@ impl<'a> EvalCtx<'a> {
 
     /// # In Kind Context!
     fn kind_of_type_kctx(&mut self, ty: Type) -> Kind<NoExt> {
-        match ty {
-            Type::Any | Type::Unknown => Kind::AnyType,
-            t => Kind::OfType(t),
+        match &(ty).kind {
+            TypeKind::Any | TypeKind::Unknown => Kind::AnyType,
+            t => Kind::OfType(DukaType::new(t.clone())),
         }
     }
 
@@ -2381,7 +2417,7 @@ impl<'a> EvalCtx<'a> {
             }
         }
         for stmt in &block.0 {
-            let ret = match &stmt.0 {
+            let ret = match &(stmt.0) {
                 NodeKind::Break(l, exprs, _) => {
                     if l.is_some() {
                         self.err(
@@ -2398,7 +2434,7 @@ impl<'a> EvalCtx<'a> {
                         Some(if values.len() == 1 {
                             values.pop().unwrap_or_default()
                         } else {
-                            Ty::TypeTuple(values, None)
+                            DukaType::TypeTuple(values, None)
                         })
                     } else {
                         None
@@ -2433,16 +2469,16 @@ impl<'a> EvalCtx<'a> {
                         Some(if values.len() == 1 {
                             values.pop().unwrap_or_default()
                         } else {
-                            Ty::TypeTuple(values, None)
+                            DukaType::TypeTuple(values, None)
                         })
                     } else {
                         None
                     })
                 }
-                NodeKind::If(if_stmt) => self.eval_if(fn_name, if_stmt),
-                NodeKind::Match(m) => self.eval_match(fn_name, m),
+                NodeKind::If(if_stmt) => self.eval_if(fn_name, &if_stmt),
+                NodeKind::Match(m) => self.eval_match(fn_name, &m),
                 NodeKind::TypeAlias((key, span), ty) => {
-                    let ty = self.eval_type(ty);
+                    let ty = self.eval_type(&ty);
                     let Some(frame) = self.frames.last_mut() else {
                         self.err(fn_name, "no scope to declare a type alias", *span);
                         return Return::None;
@@ -2484,7 +2520,7 @@ impl<'a> EvalCtx<'a> {
                 }
                 NodeKind::While(cond, body, ..) => {
                     let mut iters = 0;
-                    while self.eval_cond(fn_name, cond) {
+                    while self.eval_cond(fn_name, &cond) {
                         iters += 1;
                         if iters > MAX_ITERS {
                             self.err(
@@ -2494,7 +2530,7 @@ impl<'a> EvalCtx<'a> {
                             );
                             return Return::None;
                         }
-                        match self.eval_block(fn_name, body) {
+                        match self.eval_block(fn_name, &body) {
                             Return::Break(_) => break,
                             Return::Value(v) => return Return::Value(v),
                             Return::Continue => continue,
@@ -2505,10 +2541,10 @@ impl<'a> EvalCtx<'a> {
                     Return::None
                 }
                 NodeKind::ForNumeric(path, start, limit, step, body, ..) => {
-                    let start_t = self.eval_expr_to_type(fn_name, start, start.1).into();
-                    let limit_t = self.eval_expr_to_type(fn_name, limit, limit.1).into();
+                    let start_t = self.eval_expr_to_type(fn_name, &start, start.1).into();
+                    let limit_t = self.eval_expr_to_type(fn_name, &limit, limit.1).into();
                     let step_t = match step {
-                        Some(s) => self.eval_expr_to_type(fn_name, s, s.1).into(),
+                        Some(s) => self.eval_expr_to_type(fn_name, &s, s.1).into(),
                         None => tv!(Type::Literal(ConstValue::Int(1))),
                     };
                     let (Some(mut i), Some(stop), Some(inc)) = (
@@ -2546,7 +2582,7 @@ impl<'a> EvalCtx<'a> {
                             key.clone().into_boxed_str(),
                             (tv!(Type::Literal(num_cv(i))), false),
                         )]));
-                        let res = self.eval_block(fn_name, body);
+                        let res = self.eval_block(fn_name, &body);
                         self.frames.pop();
                         match res {
                             Return::Break(_) => break,
@@ -2571,16 +2607,16 @@ impl<'a> EvalCtx<'a> {
                     let Some(iter) = exprs.first() else {
                         return Return::None;
                     };
-                    let iter_t = self.eval_expr_to_type(fn_name, iter, iter.1).into();
-                    match iter_t {
-                        tv!(Type::TypeTuple(tuple, _)) => match paths.iter().as_slice() {
+                    let iter_t: TypeValue = self.eval_expr_to_type(fn_name, iter, iter.1).into();
+                    match &(iter_t).kind {
+                        tvp!(TypeKind::Tuple(tuple, _)) => match paths.iter().as_slice() {
                             [Path::Base((val, _))] => {
                                 for t in tuple {
                                     self.frames.push(HashMap::from([(
                                         val.clone().into_boxed_str(),
-                                        (tv!(t), false),
+                                        (tv!(t.clone()), false),
                                     )]));
-                                    let res = self.eval_block(fn_name, body);
+                                    let res = self.eval_block(fn_name, &body);
                                     self.frames.pop();
                                     match res {
                                         Return::Break(_) => break,
@@ -2601,9 +2637,9 @@ impl<'a> EvalCtx<'a> {
                                                 false,
                                             ),
                                         ),
-                                        (val.clone().into_boxed_str(), (tv!(t), false)),
+                                        (val.clone().into_boxed_str(), (tv!(t.clone()), false)),
                                     ]));
-                                    let res = self.eval_block(fn_name, body);
+                                    let res = self.eval_block(fn_name, &body);
                                     self.frames.pop();
                                     match res {
                                         Return::Break(_) => break,
@@ -2623,8 +2659,13 @@ impl<'a> EvalCtx<'a> {
                                 return Return::None;
                             }
                         },
-                        tv!(ty @ Type::Object { .. }) => {
-                            let Some(obj) = self.object_class(&ty) else {
+                        TypeKind::Ext(TypeLeaf::Final(
+                            ty @ DukaType {
+                                kind: TypeKind::Object { .. },
+                                ..
+                            },
+                        )) => {
+                            let Some(obj) = self.object_class(ty) else {
                                 return Return::None;
                             };
                             let properties: Vec<_> = obj.members.to_vec();
@@ -2664,7 +2705,7 @@ impl<'a> EvalCtx<'a> {
                                             ),
                                             (val.clone().into_boxed_str(), (v, false)),
                                         ]));
-                                        let res = self.eval_block(fn_name, body);
+                                        let res = self.eval_block(fn_name, &body);
                                         self.frames.pop();
                                         match res {
                                             Return::Break(_) => break,
@@ -2685,17 +2726,17 @@ impl<'a> EvalCtx<'a> {
                                 }
                             }
                         }
-                        tv!(Type::TypeTable(properties, _)) => match paths.iter().as_slice() {
+                        tvp!(TypeKind::Record(properties, _)) => match paths.iter().as_slice() {
                             [Path::Base((key, _)), Path::Base((val, _))] => {
                                 for (k, v) in properties.into_iter() {
                                     self.frames.push(HashMap::from([
                                         (
                                             key.clone().into_boxed_str(),
-                                            (tv!(Type::Literal(k)), false),
+                                            (tv!(Type::Literal(k.clone())), false),
                                         ),
-                                        (val.clone().into_boxed_str(), (tv!(*v), false)),
+                                        (val.clone().into_boxed_str(), (tv!((**v).clone()), false)),
                                     ]));
-                                    let res = self.eval_block(fn_name, body);
+                                    let res = self.eval_block(fn_name, &body);
                                     self.frames.pop();
                                     match res {
                                         Return::Break(_) => break,
@@ -2724,7 +2765,7 @@ impl<'a> EvalCtx<'a> {
                 }
                 NodeKind::Do(blk, ..) => {
                     self.frames.push(HashMap::new());
-                    let res = self.eval_block(fn_name, blk);
+                    let res = self.eval_block(fn_name, &blk);
                     self.frames.pop();
                     if matches!(res, Return::Break(_)) {
                         Return::None // 拦截
@@ -2744,15 +2785,15 @@ impl<'a> EvalCtx<'a> {
                         })
                         .collect();
                     let callee_tv: TypeValue =
-                        self.eval_expr_to_type(fn_name, callee, stmt.1).into();
-                    if let closure!(ref c) = callee_tv.without_tag() {
+                        self.eval_expr_to_type(fn_name, &callee, stmt.1).into();
+                    if let closurep!(c) = &(callee_tv.without_tag()).kind {
                         self.arg_marks = Some(arg_marks.into_boxed_slice());
                         let _ = self.apply_closure(c, tv_args, stmt.1);
                     }
                     Return::None
                 }
                 NodeKind::Expr(expr) => {
-                    if let ExprReturn::Return(v) = self.eval_expr_to_type(fn_name, expr, stmt.1) {
+                    if let ExprReturn::Return(v) = self.eval_expr_to_type(fn_name, &expr, stmt.1) {
                         return Return::Value(v);
                     }
                     Return::None
@@ -2802,10 +2843,12 @@ impl<'a> EvalCtx<'a> {
             return Some(c);
         }
         match self.eval_path_to_type(fn_name, path, span) {
-            Some(closure!(c)) => Some(c),
-            Some(other) => match other.without_tag() {
-                closure!(c) => Some(c),
-                _ => None,
+            Some(value) => match &value.kind {
+                closurep!(c) => Some(c.clone()),
+                _ => match &value.untag().kind {
+                    closurep!(c) => Some(c.clone()),
+                    _ => None,
+                },
             },
             None => None,
         }
@@ -2823,12 +2866,12 @@ impl<'a> EvalCtx<'a> {
     /// about the answer, so the tag comes off first.
     pub(crate) fn truth(value: &TypeValue) -> bool {
         let ty = value.as_type();
-        match ty {
-            Some(Type::Literal(ConstValue::Nil))
-            | Some(Type::Nil)
-            | Some(Type::Never)
-            | Some(Type::Literal(ConstValue::Bool(false))) => false,
-            Some(Type::Literal(ConstValue::Bool(true))) => true,
+        match ty.map(|t| &t.kind) {
+            Some(TypeKind::Literal(ConstValue::Nil))
+            | Some(TypeKind::Nil)
+            | Some(TypeKind::Never)
+            | Some(TypeKind::Literal(ConstValue::Bool(false))) => false,
+            Some(TypeKind::Literal(ConstValue::Bool(true))) => true,
             _ => true,
         }
     }
@@ -2863,21 +2906,21 @@ impl<'a> EvalCtx<'a> {
         bindings: &mut HashMap<Box<str>, (TypeValue, bool)>,
         span: Span,
     ) -> bool {
-        (match &pattern.0 {
+        (match &(pattern.0) {
             PatternTerm::Constant(expr) => {
                 // A pattern like `"a"` is one value of `string`: it can match
                 // whenever the subject may be that value, not only when its
                 // type is exactly the literal. Reading it as equality dropped
                 // the clause -- and the type it returns -- from every `match`
                 // on a widened subject.
-                let pattern = TypeValue::from(self.eval_expr_to_type(fn_name, expr, expr.1));
+                let pattern = TypeValue::from(self.eval_expr_to_type(fn_name, &expr, expr.1));
                 overlaps(&pattern.to_type(), &target.to_type())
             }
             PatternTerm::Bind((key, _), ty) => {
                 let current = target.to_type();
                 let bound = match ty {
                     Some(desc) => {
-                        let want = self.eval_type(desc).to_type();
+                        let want = self.eval_type(&desc).to_type();
                         // a bind that promises a type the subject cannot have
                         // cannot be reached
                         if !overlaps(&want, &current) {
@@ -2965,10 +3008,10 @@ impl<'a> EvalCtx<'a> {
                 }
             },
             PatternTerm::Type((name, _), args) => {
-                self.match_type_ctor(fn_name, name, args, target, bindings, span)
+                self.match_type_ctor(fn_name, &name, &args, target, bindings, span)
             }
             PatternTerm::Array(items) => {
-                let tv!(Type::TypeTuple(types, _)) = target else {
+                let tvp!(TypeKind::Tuple(types, _)) = &(target).kind else {
                     return false;
                 };
                 let width = |item: &PatternArrayTerm| match item {
@@ -3063,9 +3106,9 @@ impl<'a> EvalCtx<'a> {
         bindings: &mut HashMap<Box<str>, (TypeValue, bool)>,
         span: Span,
     ) -> bool {
-        let (target_ty, tag_id) = match target {
-            tv!(ty) => (ty.clone(), None),
-            tagged! { ty, id } => (ty.to_type(), Some(*id)),
+        let (target_ty, tag_id) = match &(target).kind {
+            tvp!(ty) => (ty.clone(), None),
+            taggedp! { ty, id } => (ty.to_type(), Some(*id)),
             _ => return false,
         };
         if let Some(id) = tag_id {
@@ -3089,8 +3132,8 @@ impl<'a> EvalCtx<'a> {
                 return true;
             }
         }
-        match (name, target_ty) {
-            (ctype::ARR, Type::Array(inner_t)) | (ctype::LIST, Type::Array(inner_t)) => {
+        match (name, &target_ty.kind) {
+            (ctype::ARR, TypeKind::Array(inner_t)) | (ctype::LIST, TypeKind::Array(inner_t)) => {
                 if args.is_empty() {
                     return true;
                 }
@@ -3116,7 +3159,7 @@ impl<'a> EvalCtx<'a> {
                     }
                 }
             }
-            (ctype::TAB, Type::Table(k, v, _)) => {
+            (ctype::TAB, TypeKind::Table(k, v, _)) => {
                 if args.is_empty() {
                     return true;
                 }
@@ -3146,7 +3189,7 @@ impl<'a> EvalCtx<'a> {
                     span,
                 )
             }
-            (ctype::FUN, Type::Function(ft)) => {
+            (ctype::FUN, TypeKind::Function(ft)) => {
                 let (params, returns) = if let Some(ft) = ft {
                     (
                         tv!(Type::TypeTuple(ft.params.to_vec(), None)),
@@ -3164,7 +3207,8 @@ impl<'a> EvalCtx<'a> {
                         span,
                     )
             }
-            (ctype::OBJ, ty @ Type::Object { .. }) => {
+            (ctype::OBJ, ty @ TypeKind::Object { .. }) => {
+                let ty = DukaType::new(ty.clone());
                 let Some(obj) = self.object_class(&ty) else {
                     return false;
                 };
@@ -3225,8 +3269,8 @@ impl<'a> EvalCtx<'a> {
         op: BinOp,
     ) -> Option<ExprReturn<TypeValue>> {
         let lhs: TypeValue = self.eval_expr_to_type(fn_name, left, left.1).into();
-        let ud = match lhs.untag() {
-            Ty::Ext(TypeLeaf::UserData(d)) => Some(d.clone()),
+        let ud = match &(lhs.untag()).kind {
+            TypeKind::Ext(TypeLeaf::UserData(d)) => Some(d.clone()),
             _ => None,
         }?;
         let rhs: TypeValue = self.eval_expr_to_type(fn_name, right, right.1).into();
@@ -3243,15 +3287,13 @@ impl<'a> EvalCtx<'a> {
         if matches!(op, BinOp::BitAnd) {
             for (base, pred) in [(left, right), (right, left)] {
                 if let Some(p) = as_pred(pred) {
-                    let base_ty = base.to_type();
-                    return Some(Ty::Pattern(Box::new(Pattern {
-                        base: base_ty,
-                        pred: p.clone(),
-                    })));
+                    let mut result = base.clone();
+                    result.modifiers.push_mark(TypeMark::Pattern(p.clone()));
+                    return Some(result);
                 }
             }
         }
-        if let Ty::Ext(TypeLeaf::UserData(d)) = left.untag()
+        if let TypeKind::Ext(TypeLeaf::UserData(d)) = &(left.untag()).kind
             && let Some(value) = d.payload.binary(op.clone(), right)
         {
             return Some(value);
@@ -3265,9 +3307,9 @@ impl<'a> EvalCtx<'a> {
         };
         let key = ConstValue::String(name.as_bytes().to_vec().into_boxed_slice());
         for base in [left, right] {
-            let method: Option<Box<TypeClosure>> = match base.untag() {
-                Ty::TypeTable(_, Some(mt)) => match mt.as_ref() {
-                    Ty::TypeTable(fields, _) => fields
+            let method: Option<Box<TypeClosure>> = match &(base.untag()).kind {
+                TypeKind::Record(_, Some(mt)) => match &(mt.as_ref()).kind {
+                    TypeKind::Record(fields, _) => fields
                         .iter()
                         .find(|(k, _)| *k == key)
                         .and_then(|(_, m)| self.closure_of_value(m)),
@@ -3285,8 +3327,8 @@ impl<'a> EvalCtx<'a> {
     }
 
     fn closure_of_value(&self, value: &TypeValue) -> Option<Box<TypeClosure>> {
-        match value.untag() {
-            Ty::Ext(TypeLeaf::Closure(c)) => Some(c.clone()),
+        match &(value.untag()).kind {
+            TypeKind::Ext(TypeLeaf::Closure(c)) => Some(c.clone()),
             _ => None,
         }
     }
@@ -3295,9 +3337,9 @@ impl<'a> EvalCtx<'a> {
     /// type-function parameter can be a union that mixes closures with other
     /// types; applying it means applying each closure it carries.
     fn closures_of_value(&self, value: &TypeValue) -> Vec<Box<TypeClosure>> {
-        match value.untag() {
-            Ty::Ext(TypeLeaf::Closure(c)) => vec![c.clone()],
-            Ty::Union(items) => items
+        match &(value.untag()).kind {
+            TypeKind::Ext(TypeLeaf::Closure(c)) => vec![c.clone()],
+            TypeKind::Union(items) => items
                 .iter()
                 .filter_map(|v| self.closure_of_value(v))
                 .collect(),
@@ -3361,7 +3403,7 @@ impl<'a> EvalCtx<'a> {
             }
         }
 
-        ExprReturn::Value(match &expr.0 {
+        ExprReturn::Value(match &(expr.0) {
             NodeKind::Table(fields) => {
                 let r = fields
                     .iter()
@@ -3377,7 +3419,7 @@ impl<'a> EvalCtx<'a> {
                     })
                     .collect::<Result<Vec<_>, _>>();
                 match r {
-                    Ok(k) => Ty::TypeTable(
+                    Ok(k) => DukaType::TypeTable(
                         k.into_iter()
                             .map(|(k, v)| (k, Box::new(TypeValue::from(v))))
                             .collect(),
@@ -3395,28 +3437,28 @@ impl<'a> EvalCtx<'a> {
                     let v = self.eval_expr_to_type(fn_name, i, caller_span);
                     if matches!(i.0, NodeKind::VarArg)
                         && let ExprReturn::Value(inner_v) = &v
-                        && let Ty::TypeTuple(inner, _) = inner_v.untag()
+                        && let TypeKind::Tuple(inner, _) = &(inner_v.untag()).kind
                     {
                         out.extend(inner.iter().cloned());
                         continue;
                     }
                     out.push(TypeValue::from(v));
                 }
-                Ty::TypeTuple(out, None)
+                DukaType::TypeTuple(out, None)
             }
             NodeKind::VarArg => self
                 .find_frame("...")
                 .and_then(|idx| self.frames[idx].get("...").map(|(v, _)| v.clone()))
                 .unwrap_or_else(|| tv!(Type::TypeTuple(vec![], None))),
-            NodeKind::If(ifb) => match self.eval_if(fn_name, ifb) {
+            NodeKind::If(ifb) => match self.eval_if(fn_name, &ifb) {
                 Return::Value(v) => v,
                 Return::Tail(name, args, span) => self.call_type_fn(&name, args, span),
                 _ => tv!(Type::Never),
             },
             NodeKind::Unary(who, op) => {
-                let ty: TypeValue = self.eval_expr_to_type(fn_name, who, caller_span).into();
+                let ty: TypeValue = self.eval_expr_to_type(fn_name, &who, caller_span).into();
                 // A pattern (like unit) has its own unary algebra for `not`.
-                if let Ty::Ext(TypeLeaf::UserData(d)) = ty.untag()
+                if let TypeKind::Ext(TypeLeaf::UserData(d)) = &(ty.untag()).kind
                     && let Some(v) = d.payload.unary(op.clone())
                 {
                     return ExprReturn::Value(v);
@@ -3424,32 +3466,33 @@ impl<'a> EvalCtx<'a> {
 
                 // then we only handle literal types
 
-                match (ty.without_tag(), op) {
-                    (tv!(Type::Literal(ConstValue::Int(n))), UnOp::BitNot) => {
+                let untagged = ty.without_tag();
+                match (&untagged.kind, op) {
+                    (tvp!(TypeKind::Literal(ConstValue::Int(n))), UnOp::BitNot) => {
                         tv!(Type::Literal(ConstValue::Int(!n)))
                     }
-                    (tv!(Type::Literal(ConstValue::Bool(b))), UnOp::Not) => {
+                    (tvp!(TypeKind::Literal(ConstValue::Bool(b))), UnOp::Not) => {
                         tv!(Type::Literal(ConstValue::Bool(!b)))
                     }
-                    (tv!(Type::Literal(ConstValue::Int(i))), UnOp::Minus) => {
+                    (tvp!(TypeKind::Literal(ConstValue::Int(i))), UnOp::Minus) => {
                         tv!(Type::Literal(ConstValue::Int(-i)))
                     }
-                    (tv!(Type::Literal(ConstValue::Float(f))), UnOp::Minus) => {
+                    (tvp!(TypeKind::Literal(ConstValue::Float(f))), UnOp::Minus) => {
                         tv!(Type::Literal(ConstValue::Float(-f)))
                     }
-                    (tv!(Type::Literal(ConstValue::String(s))), UnOp::Length) => {
+                    (tvp!(TypeKind::Literal(ConstValue::String(s))), UnOp::Length) => {
                         tv!(Type::Literal(ConstValue::Int(s.len() as DukaInt)))
                     }
-                    (tv!(Type::TypeTable(l, _)), UnOp::Length) => {
+                    (tvp!(TypeKind::Record(l, _)), UnOp::Length) => {
                         tv!(Type::Literal(ConstValue::Int(l.len() as DukaInt)))
                     }
-                    (tv!(Type::TypeTuple(l, _)), UnOp::Length) => {
+                    (tvp!(TypeKind::Tuple(l, _)), UnOp::Length) => {
                         tv!(Type::Literal(ConstValue::Int(l.len() as DukaInt)))
                     }
                     _ => self.unsupported(fn_name, caller_span),
                 }
             }
-            NodeKind::Do(bl, ..) => match self.eval_block(fn_name, bl) {
+            NodeKind::Do(bl, ..) => match self.eval_block(fn_name, &bl) {
                 Return::Value(v) => return ExprReturn::Return(v),
                 Return::Tail(name, args, span) => {
                     return ExprReturn::Return(self.call_type_fn(&name, args, span));
@@ -3470,7 +3513,7 @@ impl<'a> EvalCtx<'a> {
             },
             NodeKind::Empty => tv!(Type::Never),
             // function closures are here
-            NodeKind::TypeLit(ty) => self.eval_type(ty),
+            NodeKind::TypeLit(ty) => self.eval_type(&ty),
             NodeKind::Literal(cv) => tv!(Type::Literal(cv.clone())),
             NodeKind::Access(path) => self
                 .eval_path_to_type(fn_name, path.as_ref(), caller_span)
@@ -3493,7 +3536,7 @@ impl<'a> EvalCtx<'a> {
                     _ => {
                         // A callee that is not a path can still evaluate to a
                         // closure: `Make()(x)` where Make returns a type fn.
-                        let value = self.eval_expr_to_type(fn_name, callee, caller_span);
+                        let value = self.eval_expr_to_type(fn_name, &callee, caller_span);
                         if let ExprReturn::Value(v) = value
                             && let Some(c) = self.closure_of_value(&v)
                         {
@@ -3552,7 +3595,7 @@ impl<'a> EvalCtx<'a> {
                 // than through the single-closure path lookup below.
                 if let Path::Base((name, _)) = path
                     && let Some(found) = self.lookup_frame(name)
-                    && matches!(found.untag(), Ty::Union(_))
+                    && matches!(&(found.untag()).kind, TypeKind::Union(_))
                     && !self.closures_of_value(&found).is_empty()
                 {
                     let marks = Some(arg_marks.into_boxed_slice());
@@ -3595,10 +3638,10 @@ impl<'a> EvalCtx<'a> {
             // that succeeded reads the same whether it produced `true` or
             // `false` itself.
             NodeKind::Binary(a, b, op @ (BinOp::And | BinOp::Or)) => {
-                if let Some(v) = self.ud_binary_expr(fn_name, a, b, op.clone()) {
+                if let Some(v) = self.ud_binary_expr(fn_name, &a, &b, op.clone()) {
                     return v;
                 }
-                let left: TypeValue = self.eval_expr_to_type(fn_name, a, a.1).into();
+                let left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
 
                 // then we only handle boolean literal types
 
@@ -3613,45 +3656,45 @@ impl<'a> EvalCtx<'a> {
                         _ => true,
                     },))));
                 }
-                let right: TypeValue = self.eval_expr_to_type(fn_name, b, b.1).into();
+                let right: TypeValue = self.eval_expr_to_type(fn_name, &b, b.1).into();
                 tv!(Type::Literal(ConstValue::Bool(Self::truth(&right))))
             }
             // `xor` reads both sides by definition, so it cannot short circuit.
             NodeKind::Binary(a, b, BinOp::Xor) => {
-                if let Some(v) = self.ud_binary_expr(fn_name, a, b, BinOp::Xor) {
+                if let Some(v) = self.ud_binary_expr(fn_name, &a, &b, BinOp::Xor) {
                     return v;
                 }
-                let left: TypeValue = self.eval_expr_to_type(fn_name, a, a.1).into();
+                let left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
                 let left = Self::truth(&left);
-                let right: TypeValue = self.eval_expr_to_type(fn_name, b, b.1).into();
+                let right: TypeValue = self.eval_expr_to_type(fn_name, &b, b.1).into();
                 let right = Self::truth(&right);
                 tv!(Type::Literal(ConstValue::Bool(left != right)))
             }
 
             NodeKind::Binary(a, b, BinOp::Equal) => {
-                let ta = TypeValue::from(self.eval_expr_to_type(fn_name, a, a.1)).without_tag();
-                let tb = TypeValue::from(self.eval_expr_to_type(fn_name, b, b.1)).without_tag();
+                let ta = TypeValue::from(self.eval_expr_to_type(fn_name, &a, a.1)).without_tag();
+                let tb = TypeValue::from(self.eval_expr_to_type(fn_name, &b, b.1)).without_tag();
                 tv!(Type::Literal(ConstValue::Bool(ta == tb)))
             }
             NodeKind::Binary(a, b, BinOp::NotEqual) => {
-                let ta = TypeValue::from(self.eval_expr_to_type(fn_name, a, a.1)).without_tag();
-                let tb = TypeValue::from(self.eval_expr_to_type(fn_name, b, b.1)).without_tag();
+                let ta = TypeValue::from(self.eval_expr_to_type(fn_name, &a, a.1)).without_tag();
+                let tb = TypeValue::from(self.eval_expr_to_type(fn_name, &b, b.1)).without_tag();
                 tv!(Type::Literal(ConstValue::Bool(ta != tb)))
             }
             NodeKind::Binary(a, b, op) => {
                 let left =
-                    TypeValue::from(self.eval_expr_to_type(fn_name, a, caller_span)).without_tag();
+                    TypeValue::from(self.eval_expr_to_type(fn_name, &a, caller_span)).without_tag();
                 let right =
-                    TypeValue::from(self.eval_expr_to_type(fn_name, b, caller_span)).without_tag();
+                    TypeValue::from(self.eval_expr_to_type(fn_name, &b, caller_span)).without_tag();
 
-                if let Some(v) = self.table_binary(&left, &right, op, caller_span) {
+                if let Some(v) = self.table_binary(&left, &right, &op, caller_span) {
                     return ExprReturn::Value(v);
                 }
 
                 // then we only handle literal types
 
-                let left_ok = matches!(left, tv!(Type::Literal(_)));
-                let right_ok = matches!(right, tv!(Type::Literal(_)));
+                let left_ok = matches!(&left.kind, TypeKind::Literal(_));
+                let right_ok = matches!(&right.kind, TypeKind::Literal(_));
                 if !left_ok || !right_ok {
                     let (span, related, msg, note) = match (left_ok, right_ok) {
                         (false, true) => (
@@ -3676,7 +3719,10 @@ impl<'a> EvalCtx<'a> {
                     self.err_related(fn_name, msg, span, related, note);
                     return ExprReturn::Value(tv!(Type::Any));
                 }
-                let (tv!(Type::Literal(a)), tv!(Type::Literal(b))) = (left, right) else {
+                let (Some(a), Some(b)) = (
+                    left.literal_value().cloned(),
+                    right.literal_value().cloned(),
+                ) else {
                     unreachable!()
                 };
                 // an integer operation that cannot hold its answer reports the
@@ -3732,10 +3778,10 @@ impl<'a> EvalCtx<'a> {
                         b @ ConstValue::Float(..) | b @ ConstValue::Int(..),
                         op,
                     ) => match op {
-                        BinOp::Add => calc(a, b, Add::add, Add::add),
-                        BinOp::Sub => calc(a, b, Sub::sub, Sub::sub),
-                        BinOp::Multiply => calc(a, b, Mul::mul, Mul::mul),
-                        BinOp::Divide => calc(a, b, Div::div, Div::div),
+                        BinOp::Add => calc(a.clone(), b.clone(), Add::add, Add::add),
+                        BinOp::Sub => calc(a.clone(), b.clone(), Sub::sub, Sub::sub),
+                        BinOp::Multiply => calc(a.clone(), b.clone(), Mul::mul, Mul::mul),
+                        BinOp::Divide => calc(a.clone(), b.clone(), Div::div, Div::div),
                         BinOp::IDivide => match (a, b) {
                             (ConstValue::Float(a), ConstValue::Float(b)) => {
                                 ConstValue::Float(a.div(b))
@@ -3749,11 +3795,12 @@ impl<'a> EvalCtx<'a> {
                             (ConstValue::Int(a), ConstValue::Int(b)) => ConstValue::Int(a.div(b)),
                             _ => unreachable!(),
                         },
-                        BinOp::Mod => calc(a, b, Rem::rem, Rem::rem),
-                        BinOp::Less => cmp(a, b, |a, b| a < b, |a, b| a < b),
-                        BinOp::LessEqual => cmp(a, b, |a, b| a <= b, |a, b| a <= b),
-                        BinOp::Greater => cmp(a, b, |a, b| a > b, |a, b| a > b),
-                        BinOp::GreaterEqual => cmp(a, b, |a, b| a >= b, |a, b| a >= b),
+                        BinOp::Mod => calc(a.clone(), b.clone(), Rem::rem, Rem::rem),
+                        BinOp::Less => cmp(a.clone(), b.clone(), |a, b| a < b, |a, b| a < b),
+                        BinOp::LessEqual => cmp(a.clone(), b.clone(), |a, b| a <= b, |a, b| a <= b),
+                        BinOp::Greater => cmp(a.clone(), b.clone(), |a, b| a > b, |a, b| a > b),
+                        BinOp::GreaterEqual =>
+                            cmp(a.clone(), b.clone(), |a, b| a >= b, |a, b| a >= b),
                         _ => return ExprReturn::Value(self.unsupported(fn_name, caller_span)),
                     },
                     _ => {
@@ -3761,7 +3808,7 @@ impl<'a> EvalCtx<'a> {
                     }
                 }))
             }
-            NodeKind::Match(m) => match self.eval_match(fn_name, m) {
+            NodeKind::Match(m) => match self.eval_match(fn_name, &m) {
                 Return::Value(v) => v,
                 Return::Tail(name, args, span) => self.call_type_fn(&name, args, span),
                 _ => {
@@ -3841,8 +3888,15 @@ impl<'a> EvalCtx<'a> {
         if name.as_str() != ctype::REQUIRE {
             return None;
         }
-        let [Node(NodeKind::TypeLit(TypeDesc::Pure(Type::Literal(ConstValue::String(m)))), _)] =
-            &args[..]
+        let [
+            Node(
+                NodeKind::TypeLit(TypeDesc::Pure(DukaType {
+                    kind: TypeKind::Literal(ConstValue::String(m)),
+                    ..
+                })),
+                _,
+            ),
+        ] = &args[..]
         else {
             return None;
         };
@@ -3859,13 +3913,13 @@ impl<'a> EvalCtx<'a> {
         let mut base_type;
         let mut suffixes = vec![];
         loop {
-            match path {
+            match &(path) {
                 Path::Base((key, _)) => {
-                    if let Some(t) = self.lookup_frame(key) {
+                    if let Some(t) = self.lookup_frame(&key) {
                         base_type = t;
                         break;
                     }
-                    if let Some(t) = Type::from_keyword(key) {
+                    if let Some(t) = Type::from_keyword(&key) {
                         if suffixes.is_empty() {
                             return Some(tv!(t));
                         } else {
@@ -3880,7 +3934,7 @@ impl<'a> EvalCtx<'a> {
                     // The type namespace, not the value one. A name resolved here is being read
                     // as a type, and what the type context starts with is read
                     // from the same table a local is.
-                    base_type = match self.viewer.lookup_type(key) {
+                    base_type = match self.viewer.lookup_type(&key) {
                         Some(symbol) => match symbol.symbol_type.clone() {
                             SymbolType::TypeAlias(id) => {
                                 if let Some((_, tv)) = self.aliases.get(id) {
@@ -3892,14 +3946,14 @@ impl<'a> EvalCtx<'a> {
                             }
                             SymbolType::ObjectClass(id) => {
                                 if let Some(o) = self.objects.get(id) {
-                                    tv!(Type::Object {
+                                    tv!(DukaType::new(TypeKind::Object {
                                         id,
                                         name: o.name.clone(),
                                         base: o.base,
                                         args: Box::new([]),
                                         module: self.module.clone(),
                                         mt: None,
-                                    })
+                                    }))
                                 } else {
                                     self.err(fn_name, "unknown object type", span);
                                     return None;
@@ -3908,7 +3962,7 @@ impl<'a> EvalCtx<'a> {
                             SymbolType::TypeFunction(id) => {
                                 if let Some(fn_def) = self.type_fns.get(id) {
                                     closure!(Box::new(TypeClosure::duka(
-                                        key,
+                                        &key,
                                         fn_def.params.clone(),
                                         fn_def.body.clone(),
                                         vec![],
@@ -3919,7 +3973,7 @@ impl<'a> EvalCtx<'a> {
                                 }
                             }
                             SymbolType::InlineTypeFunction(id) => {
-                                self.inline_value(key, id).unwrap_or_default()
+                                self.inline_value(&key, id).unwrap_or_default()
                             }
                             _ => {
                                 self.err(fn_name, format!("'{key}' is not a type"), span);
@@ -3948,12 +4002,12 @@ impl<'a> EvalCtx<'a> {
                     if let Some(module) = self.module_of_path(path) {
                         base_type = self.module_table(module, span);
                     } else {
-                        base_type = self.eval_expr_to_type(fn_name, expr, span).into();
+                        base_type = self.eval_expr_to_type(fn_name, &expr, span).into();
                     }
                     break;
                 }
                 Path::Chain(next, suffix) => {
-                    path = next;
+                    path = &next;
                     suffixes.push(suffix);
                     continue;
                 }
@@ -3965,7 +4019,7 @@ impl<'a> EvalCtx<'a> {
         // read first and handed to the name they were written next to.
         let mut pending_type_args: Option<Vec<TypeValue>> = None;
         for s in suffixes.into_iter().rev() {
-            match s {
+            match &(s) {
                 PathSuffix::NilCheck(_) => continue, // FIXME
                 PathSuffix::TypeArgs(args, _) => {
                     pending_type_args = Some(args.iter().map(|a| self.eval_type(a)).collect());
@@ -3982,15 +4036,15 @@ impl<'a> EvalCtx<'a> {
                         return None;
                     };
                     base_type = match pending_type_args.take() {
-                        Some(args) => match v {
-                            closure!(c) => self.apply_closure_with(&c, args.into(), span, None),
-                            other => other,
+                        Some(args) => match &(v).kind {
+                            closurep!(c) => self.apply_closure_with(c, args.into(), span, None),
+                            other => DukaType::new(other.clone()),
                         },
                         None => v,
                     };
                 }
                 PathSuffix::Index(expr) => {
-                    let member: TypeValue = self.eval_expr_to_type(fn_name, expr, span).into();
+                    let member: TypeValue = self.eval_expr_to_type(fn_name, &expr, span).into();
                     let Some(v) = self.eval_type_access(fn_name, base_type, member, span) else {
                         self.err(fn_name, "unknown index", span);
                         return None;
@@ -4004,7 +4058,7 @@ impl<'a> EvalCtx<'a> {
         // after it: `m.Pick(int)` and `f.Pick(int)` mean the same thing, and the
         // module branch above answers the first, so the rest is answered here.
         if let Some(args) = call_args
-            && let closure!(c) = base_type
+            && let closurep!(c) = &(base_type).kind
         {
             return Some(self.apply_closure(&c, args.to_vec().into(), span));
         }
@@ -4098,8 +4152,8 @@ impl EvalCtx<'_> {
 }
 
 fn literal_num(t: &TypeValue) -> Option<f64> {
-    match t {
-        tv!(Type::Literal(cv)) => match cv {
+    match &(t).kind {
+        tvp!(TypeKind::Literal(cv)) => match cv {
             ConstValue::Int(i) => Some(*i as f64),
             ConstValue::Float(f) => Some(*f),
             _ => None,
@@ -4162,22 +4216,22 @@ impl Reading {
 /// Whether a type still holds a variable -- a type parameter, or `any`, which
 /// is what a name no one has written anything about reads as.
 fn mentions_variable(t: &Type) -> bool {
-    match t {
-        Type::Param(_) | Type::Any => true,
-        Type::Union(us) => us.iter().any(mentions_variable),
-        Type::TypeTuple(us, rest) => us.iter().chain(rest.as_deref()).any(mentions_variable),
-        Type::TypeTable(fields, _) => fields.iter().any(|(_, v)| mentions_variable(v)),
-        Type::Array(Some(inner)) => mentions_variable(inner),
-        Type::Table(k, v, mt) => {
+    match &(t).kind {
+        TypeKind::Param(_) | TypeKind::Any => true,
+        TypeKind::Union(us) => us.iter().any(mentions_variable),
+        TypeKind::Tuple(us, rest) => us.iter().chain(rest.as_deref()).any(mentions_variable),
+        TypeKind::Record(fields, _) => fields.iter().any(|(_, v)| mentions_variable(v)),
+        TypeKind::Array(Some(inner)) => mentions_variable(inner),
+        TypeKind::Table(k, v, mt) => {
             k.as_deref().is_some_and(mentions_variable)
                 || v.as_deref().is_some_and(mentions_variable)
                 || mt.as_deref().is_some_and(mentions_variable)
         }
-        Type::Rec(inner) => mentions_variable(inner),
-        Type::Function(Some(ft)) => {
+        TypeKind::Recursive(inner) => mentions_variable(inner),
+        TypeKind::Function(Some(ft)) => {
             ft.params.iter().any(mentions_variable) || ft.returns.iter().any(mentions_variable)
         }
-        Type::Object { args, .. } => args.iter().any(mentions_variable),
+        TypeKind::Object { args, .. } => args.iter().any(mentions_variable),
         _ => false,
     }
 }
@@ -4294,9 +4348,15 @@ fn rename_map(params: &[TypeFnParam], args: &[TypeValue]) -> RenameMap {
                 }
                 TypeFnParam::Var(..) => return None,
             };
-            let to = match args.get(i).map(|v| v.to_type()) {
-                Some(Type::Param(m)) => Some(m),
-                _ => None,
+            let to = match args.get(i) {
+                Some(v) => {
+                    let ty = v.to_type();
+                    match &ty.kind {
+                        TypeKind::Param(m) => Some(m.clone()),
+                        _ => None,
+                    }
+                }
+                None => None,
             };
             Some((name, to))
         })
@@ -4362,9 +4422,12 @@ fn name_what_was_named(v: &mut [Constraint], args: &[TypeValue]) {
         | Constraint::Never(Subject::Arg(i)) => Some(*i),
         _ => None,
     };
-    let named_of = |i: usize| match args.get(i).map(|v| v.to_type()) {
-        Some(Type::Param(n)) => Some(n),
-        _ => None,
+    let named_of = |i: usize| -> Option<Box<str>> {
+        let ty = args.get(i)?.to_type();
+        match &ty.kind {
+            TypeKind::Param(n) => Some(n.clone()),
+            _ => None,
+        }
     };
     for k in v.iter_mut() {
         if let Some(i) = arg(k)

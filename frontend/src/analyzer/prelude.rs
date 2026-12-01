@@ -22,7 +22,7 @@ use crate::{
 use crate::lexer::token::TokenKind;
 use duka_shared::config::DukaAnalyzerConfig;
 use duka_shared::docs::{BuiltinInfo, MetaInfo, MetaItemInfo, MetaScope, TypeParamMeta};
-use duka_shared::dtype::{Ty, Type};
+use duka_shared::dtype::{DukaType, Type, TypeKind};
 use duka_shared::utils::{SymbolTableViewer, SymbolType};
 use duka_shared::value::ConstValue;
 use std::collections::HashMap;
@@ -190,10 +190,7 @@ pub fn inject_builtins(
             analysis,
             &name,
             SymbolType::Variable,
-            Type::UserData {
-                name: name.clone(),
-                mt: None,
-            },
+            Type::UserData(name.clone(), None),
             Attributes::default(),
         );
     }
@@ -336,7 +333,7 @@ fn type_builtin_value(meta: &MetaInfo, cfg: &DukaAnalyzerConfig) -> Option<TypeV
                     ))
                 })
                 .collect::<Option<Vec<_>>>()?;
-            Some(Ty::TypeTable(fields, None))
+            Some(DukaType::TypeTable(fields, None))
         }
         _ => None,
     }
@@ -366,14 +363,11 @@ fn declare_module(analysis: &mut ScopeAnalysis, meta: &MetaInfo, cfg: &DukaAnaly
 /// Everything a module can hold as a value, or `None` for something that is
 /// only meaningful inside a type position.
 fn member_field(analysis: &ScopeAnalysis, meta: &MetaInfo) -> Option<(ConstValue, Box<Type>)> {
-    let ty = match &meta.info {
+    let ty = match &(meta.info) {
         MetaItemInfo::Function { .. } | MetaItemInfo::Constant { .. } => type_of(analysis, meta),
         // a userdata is a payload of its own: the type says which one, and the
         // methods it has are kept beside the class table
-        MetaItemInfo::UserData { ty_name, .. } => Type::UserData {
-            name: (*ty_name).into(),
-            mt: None,
-        },
+        MetaItemInfo::UserData { ty_name, .. } => Type::UserData((*ty_name).into(), None),
         MetaItemInfo::Static { inner, .. } => return member_field(analysis, inner),
         MetaItemInfo::Module { .. } | MetaItemInfo::Type { .. } => return None,
     };
@@ -456,13 +450,13 @@ fn resolve_named_type(analysis: &ScopeAnalysis, name: &str, args: &[Type]) -> Op
 }
 
 fn declare_value(analysis: &mut ScopeAnalysis, meta: &MetaInfo) {
-    let (ty, kind) = match &meta.info {
+    let (ty, kind) = match &(meta.info) {
         MetaItemInfo::Function { .. } | MetaItemInfo::Constant { .. } => {
             let ty = type_of(analysis, meta);
-            let kind = match ty {
+            let kind = match &(ty).kind {
                 // a callable reads as a function, the same as one written in the
                 // file, rather than as a bare table of properties
-                Type::Function(_) => SymbolType::Function,
+                TypeKind::Function(_) => SymbolType::Function,
                 _ => SymbolType::Variable,
             };
             (ty, kind)
@@ -470,10 +464,7 @@ fn declare_value(analysis: &mut ScopeAnalysis, meta: &MetaInfo) {
         MetaItemInfo::UserData { ty_name, .. } => {
             // the name of a userdata is the name of its type
             (
-                Type::UserData {
-                    name: (*ty_name).into(),
-                    mt: None,
-                },
+                Type::UserData((*ty_name).into(), None),
                 SymbolType::Variable,
             )
         }

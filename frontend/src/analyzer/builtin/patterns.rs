@@ -1,5 +1,7 @@
 use duka_macros::duka_builtin_type_def;
-use duka_shared::dtype::{CmpOp, NumPred, Pattern, Pred, TextPred, Ty, Type};
+use duka_shared::dtype::{
+    CmpOp, DukaType, NumPred, Pattern, Pred, TextPred, Type, TypeKind, TypeMark,
+};
 use duka_shared::value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt};
 
 use super::{TypeResult, plain, string_arg};
@@ -7,7 +9,21 @@ use crate::analyzer::tyval::{TypeValue, TypeValueExt};
 
 #[inline(always)]
 fn pat_of(base: Type, pred: Pred) -> TypeResult {
-    plain(Ty::Pattern(Box::new(Pattern { base, pred })))
+    let mut modified = DukaType::from_type(&base);
+    modified.modifiers.push_mark(TypeMark::Pattern(pred));
+    plain(tv!(DukaType::Modified(Box::new(modified))))
+}
+
+fn pattern_of(ty: &Type) -> Option<Pattern> {
+    let pred = ty.pattern_pred()?;
+    let mut base = ty.clone();
+    base.modifiers
+        .marks
+        .retain(|mark| !matches!(mark, TypeMark::Pattern(_)));
+    Some(Pattern {
+        base,
+        pred: pred.clone(),
+    })
 }
 
 enum Bound {
@@ -16,7 +32,7 @@ enum Bound {
 }
 
 fn bound_of(value: &ConstValue, base: &Type) -> Result<Bound, String> {
-    if base.base() == &Type::Int {
+    if base.structural_base() == Type::Int {
         match value {
             ConstValue::Int(i) => Ok(Bound::Int(*i)),
             ConstValue::Float(f)
@@ -47,11 +63,12 @@ fn num_pred(op: CmpOp, value: &ConstValue, base: &Type) -> Result<Pred, String> 
 fn num_pat(v: Box<[TypeValue]>, op: CmpOp) -> TypeResult {
     let mut v = v.into_iter();
     let base = v.next().expect("Checked").to_type();
-    if !base.base().is_numeric() {
+    if !base.structural_base().is_numeric() {
         return Err(format!("this pattern needs a numeric type, got {base}"));
     }
-    let value = match v.next().expect("Checked").to_type() {
-        Type::Literal(cv) => cv,
+    let value_ty = v.next().expect("Checked").to_type();
+    let value = match &value_ty.kind {
+        TypeKind::Literal(cv) => cv,
         other => return Err(format!("expected a number, got {other}")),
     };
     let pred = num_pred(op, &value, &base)?;
@@ -61,7 +78,7 @@ fn num_pat(v: Box<[TypeValue]>, op: CmpOp) -> TypeResult {
 fn text_pat(v: Box<[TypeValue]>, f: fn(Box<str>) -> TextPred) -> TypeResult {
     let mut v = v.into_iter();
     let base = v.next().expect("Checked").to_type();
-    if base.base() != &Type::String {
+    if base.structural_base() != Type::String {
         return Err(format!("this pattern needs a string type, got {base}"));
     }
     let part = string_arg(&v.next().expect("Checked"))?;
@@ -71,14 +88,15 @@ fn text_pat(v: Box<[TypeValue]>, f: fn(Box<str>) -> TextPred) -> TypeResult {
 fn len_pat(v: Box<[TypeValue]>, op: CmpOp) -> TypeResult {
     let mut v = v.into_iter();
     let base = v.next().expect("Checked").to_type();
-    if base.base() != &Type::String {
+    if base.structural_base() != Type::String {
         return Err(format!("this pattern needs a string type, got {base}"));
     }
-    let n = match v.next().expect("Checked").to_type() {
-        Type::Literal(ConstValue::Int(n)) => n,
+    let n_ty = v.next().expect("Checked").to_type();
+    let n = match &n_ty.kind {
+        TypeKind::Literal(ConstValue::Int(n)) => n,
         other => return Err(format!("expected a length, got {other}")),
     };
-    pat_of(base, Pred::Text(TextPred::Len(NumPred::cmp(op, n))))
+    pat_of(base, Pred::Text(TextPred::Len(NumPred::cmp(op, *n))))
 }
 
 fn combine_num<N: PartialOrd + Copy>(x: &NumPred<N>, y: &NumPred<N>, and: bool) -> NumPred<N> {
@@ -93,7 +111,7 @@ fn combine_pat(v: Box<[TypeValue]>, and: bool) -> TypeResult {
     let mut v = v.into_iter();
     let left = v.next().expect("Checked").to_type();
     let right = v.next().expect("Checked").to_type();
-    let (Type::Pattern(a), Type::Pattern(b)) = (&left, &right) else {
+    let (Some(a), Some(b)) = (pattern_of(&left), pattern_of(&right)) else {
         return Err(format!("expected two patterns, got {left} and {right}"));
     };
     let pred = match (&a.pred, &b.pred) {
@@ -111,7 +129,7 @@ fn combine_pat(v: Box<[TypeValue]>, and: bool) -> TypeResult {
 
 fn not_pat(v: Box<[TypeValue]>) -> TypeResult {
     let inner = v.into_iter().next().expect("Checked").to_type();
-    let Type::Pattern(p) = &inner else {
+    let Some(p) = pattern_of(&inner) else {
         return Err(format!("expected a pattern, got {inner}"));
     };
     let pred = match &p.pred {
@@ -133,15 +151,17 @@ duka_builtin_type_def! {
         fn RangePat(v: Box<[TypeValue]>) -> TypeResult {
             let mut v = v.into_iter();
             let base = v.next().expect("Checked").to_type();
-            if !base.base().is_numeric() {
+            if !base.structural_base().is_numeric() {
                 return Err(format!("this pattern needs a numeric type, got {base}"));
             }
-            let a = match v.next().expect("Checked").to_type() {
-                Type::Literal(cv) => cv,
+            let a_ty = v.next().expect("Checked").to_type();
+            let a = match &a_ty.kind {
+                TypeKind::Literal(cv) => cv,
                 other => return Err(format!("expected a number, got {other}")),
             };
-            let b = match v.next().expect("Checked").to_type() {
-                Type::Literal(cv) => cv,
+            let b_ty = v.next().expect("Checked").to_type();
+            let b = match &b_ty.kind {
+                TypeKind::Literal(cv) => cv,
                 other => return Err(format!("expected a number, got {other}")),
             };
             let pred = match (bound_of(&a, &base)?, bound_of(&b, &base)?) {

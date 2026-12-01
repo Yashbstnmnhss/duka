@@ -12,7 +12,7 @@ use duka_shared::{
     constants::csugar,
     dtype::{
         Brand, CmpOp, Constraint, FunctionType, Label, NumPred, ObjectId, Pattern, Pred, Subject,
-        Type, TypeVar, self_marker, substitute_self, to_vars,
+        Type, TypeKind, TypeVar, self_marker, substitute_self, to_vars,
     },
     effects::{EFFECT_ATOMS, Effect, EffectSet},
     errors::{DukaErrorKind, DukaErrorLevel, DukaSemanticError, DukaSpannedError, Span},
@@ -33,14 +33,14 @@ use crate::{
         tyval::{TypeLeaf, TypeValue, TypeValueExt, tv},
     },
     parser::ast::{
-        Attrs, Block, DestructingTerm, Destructuring, DukaChunk, Expr, Field, FuncBody, FunctionSig, If, IfClause,
-        Match, MatchClause, Node, NodeKind, Param, ParamMode, Path, PathSuffix, ReturnAnnotation,
-        Stmt, TypeDesc, TypeFnParam, TypeParam, WhereClause,
+        Attrs, Block, DestructingTerm, Destructuring, DukaChunk, Expr, Field, FuncBody,
+        FunctionSig, If, IfClause, Match, MatchClause, Node, NodeKind, Param, ParamMode, Path,
+        PathSuffix, ReturnAnnotation, Stmt, TypeDesc, TypeFnParam, TypeParam, WhereClause,
     },
 };
 use duka_shared::attributes::AttrReturns;
 use duka_shared::docs::{ConstraintMeta, DocType, WhereMeta};
-use duka_shared::dtype::Ty;
+use duka_shared::dtype::{DukaType, ReadonlyKind, TypeMark};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeChecker;
@@ -291,24 +291,6 @@ type Multi = (Vec<Type>, Option<Box<Type>>);
 ///
 /// A `break` leaves the nearest `do` rather than the function, so it is where a
 /// `do`'s value comes from.
-///
-/// It is written inside a conditional as readily as on its own, and a `break`
-/// under an `if` or a `match` still leaves this body, so those are stepped into
-/// too. A loop is not: a `break` under one leaves the loop, which is a different
-/// body, and a nested `do` the writer broke out of is one whose value already
-/// went somewhere else. A named `break` is the exception to both: a name reaches
-/// past every body between it and the one it names, so a loop or a nested `do`
-/// on the way there does not stop the search. `own` is the name of the body being
-/// measured, and `direct` whether an unnamed `break` found here is still its own
-/// rather than some body nested in between.
-///
-/// Every `break` is folded in rather than the first one read: they are the same
-/// value by the time the block is worth anything, and a body that disagrees with
-/// itself is worth the union of what it said.
-///
-/// A `break` that carries fewer values than another leaves `nil` in the rest,
-/// because that is what the block hands back on that path -- a function's short
-/// `return` leaves a slot merely unconstrained, which is a different thing.
 fn break_types_of(checker: &mut TypeCheckerCtx<'_>, block: &Block, own: Option<&str>) -> Vec<Type> {
     let mut carried: Vec<Vec<Type>> = vec![];
     gather_breaks(checker, block, own, true, &mut carried);
@@ -413,10 +395,6 @@ fn gather_breaks(
 }
 
 /// What a `do` block is worth, read from what its `break` carried.
-///
-/// The gathered reading is preferred because the block has been walked by the
-/// time this runs; reading it direct is the fallback for a `do` no gather pass
-/// reached.
 fn do_value(checker: &mut TypeCheckerCtx<'_>, block: &Block, own: Option<&str>) -> Vec<Type> {
     if let Some(gathered) = checker.returns.inferred_do_values.get(&do_span(block)) {
         return gathered.clone();
@@ -463,21 +441,17 @@ fn loop_value(checker: &mut TypeCheckerCtx<'_>, kind: &NodeKind) -> Vec<Type> {
 }
 
 /// The class a name was written as, when the adapter lowered one under it.
-///
-/// The lowering gives the class to the analyzer as data, so the class is looked
-/// for in the class table rather than through a name lookup: the lowering's own
-/// local stands where the class's name is and answers to that name.
 fn class_named(checker: &TypeCheckerCtx<'_>, name: &str) -> Option<Type> {
     let id = checker.env.objects.iter().position(|o| &*o.name == name)?;
     let o = &checker.env.objects[id];
-    Some(Type::Object {
+    Some(DukaType::new(TypeKind::Object {
         id,
         name: o.name.clone(),
         base: o.base,
         args: Box::new([]),
         module: checker.env.module.clone(),
         mt: None,
-    })
+    }))
 }
 
 fn path_last_name(path: &crate::parser::ast::Path) -> Option<Box<str>> {
@@ -493,7 +467,7 @@ fn enum_named(checker: &mut TypeCheckerCtx<'_>, name: &str) -> Option<Type> {
     let id = checker.env.enums.iter().position(|e| &*e.name == name)?;
     let e = &checker.env.enums[id];
     let names: Vec<&str> = e.type_params.iter().map(|n| &**n).collect();
-    let value = Type::Enum {
+    let value = TypeKind::Enum {
         id,
         name: e.name.clone(),
         variant: None,
@@ -518,29 +492,24 @@ fn enum_named(checker: &mut TypeCheckerCtx<'_>, name: &str) -> Option<Type> {
         .iter()
         .map(|v| {
             let ty = match &v.params {
-                None if !e.params.is_empty() => Type::Object {
+                None if !e.params.is_empty() => Type::new(TypeKind::Object {
                     id: e.object_id.unwrap_or(0),
                     name: e.name.clone(),
                     base: None,
-                    args: match &value {
-                        Type::Enum { args, .. } => args.clone(),
+                    args: match &(value) {
+                        TypeKind::Enum { args, .. } => args.clone(),
                         _ => vec![Type::Any; e.type_params.len()].into(),
                     },
                     module: checker.env.module.clone(),
                     mt: None,
-                },
-                None if e.repr.is_some() && !e.flags => {
-                    let repr = e.repr.as_ref().unwrap();
-                    let repr = normalize_generic_names(repr, &names);
-                    checker.resolve_type_quiet(&repr)
-                }
-                None => Type::Enum {
+                }),
+                None => Type::new(TypeKind::Enum {
                     id,
                     name: e.name.clone(),
                     args: vec![Type::Any; e.type_params.len()].into(),
                     module: checker.env.module.clone(),
                     variant: Some(v.name.clone()),
-                },
+                }),
                 Some(params) => {
                     let params = params
                         .iter()
@@ -550,12 +519,12 @@ fn enum_named(checker: &mut TypeCheckerCtx<'_>, name: &str) -> Option<Type> {
                         })
                         .collect();
                     let mut ret = value.clone();
-                    if let Type::Enum { variant, .. } = &mut ret {
+                    if let TypeKind::Enum { variant, .. } = &mut ret {
                         *variant = Some(v.name.clone());
                     }
                     Type::Function(Some(FunctionType {
                         params,
-                        returns: [ret].into(),
+                        returns: [DukaType::new(ret)].into(),
                         type_vars: vars.clone().into(),
                         ..Default::default()
                     }))
@@ -571,15 +540,14 @@ fn enum_named(checker: &mut TypeCheckerCtx<'_>, name: &str) -> Option<Type> {
 }
 
 /// Where a `do` block was written, which is what its gathered value is keyed by.
-///
-/// A block has no span of its own, so this is the span of its last statement --
-/// the same reading `body_span` gives a function body.
+#[inline(always)]
 fn do_span(block: &Block) -> Span {
     block.0.last().map_or(Span::EMPTY, |stmt| stmt.1)
 }
 
 /// Where a body was written. A closure has no name of its own to file its
 /// inferred returns under, so this is what it is keyed by instead.
+#[inline(always)]
 fn body_span(body: &FuncBody) -> Span {
     body.4.0.last().map_or(Span::EMPTY, |stmt| stmt.1)
 }
@@ -594,12 +562,6 @@ pub struct ModuleValue {
     /// types of the symbols the module `export`s
     pub members: HashMap<Box<str>, Type>,
     /// What an attribute written on the exported declaration says about it.
-    ///
-    /// `Type` has no room for this, and the type alone is not the whole of what
-    /// an export is. `@declare` is the case that needs it: the export describes
-    /// something the module does not build, so the importer has to be able to
-    /// tell a promise from a value -- and the promise is the only thing there
-    /// is to tell.
     pub attributes: HashMap<Box<str>, Attributes>,
 }
 impl Default for ModuleValue {
@@ -1088,7 +1050,7 @@ impl<'a> TypeCheckerCtx<'a> {
         let NodeKind::Function(body, _) = &expr.0 else {
             return;
         };
-        let Type::Function(Some(sig)) = expected.base() else {
+        let TypeKind::Function(Some(sig)) = &(expected.structural_base()).kind else {
             return;
         };
         // every position that wrote nothing has an answer coming from here; if
@@ -1107,27 +1069,27 @@ impl<'a> TypeCheckerCtx<'a> {
     /// a signature. Read before the arguments so a function literal among them
     /// is checked against it.
     fn callee_params(&mut self, path: &Path) -> Option<Box<[Type]>> {
-        match path {
+        match &(path) {
             Path::Base((name, _)) => {
                 if let Some(sig) = self.seeds.seed_sigs.get(name.as_str()) {
                     Self::as_function(sig).map(|f| f.params)
                 } else {
-                    let ty = self.lookup_type(name)?;
+                    let ty = self.lookup_type(&name)?;
                     Self::as_function(&ty).map(|f| f.params)
                 }
             }
             Path::Chain(receiver, PathSuffix::Dot((name, _)))
             | Path::Chain(receiver, PathSuffix::Colon((name, _))) => {
-                let recv = self.type_of_path(receiver);
+                let recv = self.type_of_path(&receiver);
                 if recv == Type::Unknown {
                     return None;
                 }
-                if let Type::Object { .. } = recv
-                    && let Some(m) = self.find_method(&recv, name)
+                if let TypeKind::Object { .. } = &(recv).kind
+                    && let Some(m) = self.find_method(&recv, &name)
                 {
                     return Some(m.sig.params.clone());
                 }
-                let member = self.member_type(&recv, name);
+                let member = self.member_type(&recv, &name);
                 Self::as_function(&member).map(|f| f.params)
             }
             _ => None,
@@ -1270,10 +1232,7 @@ impl<'a> TypeCheckerCtx<'a> {
 
         let symbol = self.env.viewer.lookup_anywhere(name)?;
         match &symbol.symbol_type {
-            SymbolType::Constant(cv) => Some(cv.type_of()),
-            // A name that stands for a shape *is* the shape: the alias was
-            // declared once, and the table it was declared into holds what the
-            // name means.
+            SymbolType::Constant(cv) => Some(cv.type_of().readonly(ReadonlyKind::Deep)),
             SymbolType::TypeAlias(id) => alias_type(&self.env.aliases.get(*id)?.1),
             _ => symbol.ty.as_deref().cloned(),
         }
@@ -1322,7 +1281,7 @@ impl<'a> TypeCheckerCtx<'a> {
     /// type it names, and picking one for `int` would hide the type instead of
     /// naming it.
     fn alias_name(&self, ty: &Type) -> Option<&str> {
-        if !matches!(ty, Type::Union(parts) if parts.len() > 1) {
+        if !matches!( &(ty).kind, TypeKind::Union(parts) if parts.len() > 1) {
             return None;
         }
         self.env.aliases.iter().rev().find_map(|(name, desc)| {
@@ -1359,23 +1318,19 @@ impl<'a> TypeCheckerCtx<'a> {
     }
 
     /// Declares a name with one type for the checker and another for a reader.
-    ///
-    /// An inferred local is declared nilable in the relaxed mode so it can take
-    /// `nil` later, but that is a statement about the whole life of the name.
-    /// What it holds where it is declared is the value that was put in it --
-    /// `local b = x` after `x ~= nil` starts out holding a string, and showing
-    /// `string?` there describes a possibility that has not happened yet.
     fn declare_with_display(&mut self, name: &str, span: Span, ty: Type, display: Type) {
         let st = (!self.returns.collect_mode).then(|| display.to_string().into_boxed_str());
-        // assigning ends every fact about what the name held
+
         for frame in self.scopes.facts.iter_mut() {
             frame.remove(name);
         }
+
         self.scopes
             .types
             .last_mut()
             .expect("there must be a type frame")
             .insert(name.into(), ty.clone());
+
         if let Some(st) = st {
             let id = self.env.viewer.table().symbol_at_span(span).map(|s| s.id);
             self.tables.backfills.push((id, span, st, Some(ty)));
@@ -1383,41 +1338,28 @@ impl<'a> TypeCheckerCtx<'a> {
     }
 
     /// Declares a name whose type was read from what was put in it.
-    ///
-    /// A written annotation has already been read under the config's nilable
-    /// default by the parser -- `!` and `?` included -- so it is declared as it
-    /// is. An inferred type was read from one value, and the relaxed mode lets
-    /// the name hold `nil` later: the declaration is nullable.
-    ///
-    /// `nil_is_any` is for the value that came from a literal `nil` or from
-    /// nothing at all. There is no type to read off such a value, so the name
-    /// starts as `any`; a `nil` the flow narrowed a value down to is different,
-    /// and is kept as the `nil` it was proved to be.
     fn declare_inferred(&mut self, name: &str, span: Span, ty: Type, nil_is_any: bool) {
-        // strict reads a nil for what it is: the name may hold nil later is
-        // what the relaxed mode says, and strict does not say it
         let nil_is_any = nil_is_any && !self.env.strict.nonnilable;
         let value = if nil_is_any && ty == Type::Nil {
             Type::Any
         } else {
             ty.clone()
         };
-        // `nil` has no type to declare: writing it into a name says the name
-        // can hold a nil, not that it can hold nothing else. The value is still
-        // what the flow reads until something is written to the name.
+
         let declared = if value == Type::Nil {
             Type::Any
         } else {
             value.clone()
         };
+
         let declared = if self.env.strict.nonnilable {
             declared
         } else {
             declared.nilable()
         };
+
         self.declare_with_display(name, span, declared, value.clone());
-        // the declaration allows `nil` later, but what was put in it is what
-        // the flow reads until something is written to the name
+
         if !self.env.strict.nonnilable || value == Type::Nil {
             self.establish(name, value);
         }
@@ -1427,7 +1369,12 @@ impl<'a> TypeCheckerCtx<'a> {
     /// that place in the pattern.
     fn declare_destructured(&mut self, pattern: &Destructuring, value: &Type) {
         if let Destructuring::Variant(_, _, terms) = pattern
-            && let Type::Enum { id, module, variant: Some(v), .. } = value
+            && let TypeKind::Enum {
+                id,
+                module,
+                variant: Some(v),
+                ..
+            } = &(value).kind
         {
             let en = match module {
                 Some(m) => self
@@ -1889,9 +1836,9 @@ impl<'a> TypeCheckerCtx<'a> {
                 me.establish(p, t);
             }
         };
-        match c {
+        match &(c) {
             Constraint::IsNot(s, t) => {
-                let Some(p) = name(s).cloned() else { return };
+                let Some(p) = name(&s).cloned() else { return };
                 let declared = self.declared_type(&p).unwrap_or(Type::Any);
                 // excluding one literal at a time has to build on what was
                 // already excluded: `x ~= true and x ~= nil` is one value left,
@@ -1900,45 +1847,48 @@ impl<'a> TypeCheckerCtx<'a> {
                     .fact(&p)
                     .filter(|f| self.accepts(&declared, f))
                     .unwrap_or_else(|| declared.clone());
-                narrow(self, &p, without(&base, t));
+                narrow(self, &p, without(&base, &t));
             }
             Constraint::Is(s, t) | Constraint::Instance(s, t) => {
-                if let Some(p) = name(s) {
+                if let Some(p) = name(&s) {
                     narrow(self, p, t.clone());
                 }
             }
             // the subject is a sub type of what the constraint carries, so that
             // super type is what the flow can hold on to
             Constraint::Sub(s, t) => {
-                if let Some(p) = name(s) {
+                if let Some(p) = name(&s) {
                     narrow(self, p, t.clone());
                 }
             }
             // a member that is asked for picks out of a union the members that
             // have it, and a type that cannot have it is not inhabited at all
             Constraint::Has(s, t) => {
-                let Some(p) = name(s).cloned() else { return };
+                let Some(p) = name(&s).cloned() else { return };
                 let declared = self.declared_type(&p).unwrap_or(Type::Any);
                 let kept: Vec<Type> = match &declared {
-                    Type::Union(us) => us
+                    DukaType {
+                        kind: TypeKind::Union(us),
+                        ..
+                    } => us
                         .iter()
-                        .filter(|m| has_member(m, t, self.env.objects))
+                        .filter(|m| has_member(m, &t, self.env.objects))
                         .cloned()
                         .collect(),
-                    other if has_member(other, t, self.env.objects) => vec![other.clone()],
+                    other if has_member(other, &t, self.env.objects) => vec![other.clone()],
                     _ => vec![],
                 };
                 narrow(self, &p, Type::from_union_kept(kept));
             }
             // nothing can be it, so nothing from here on is reached
             Constraint::Never(s) => {
-                if let Some(p) = name(s) {
+                if let Some(p) = name(&s) {
                     narrow(self, p, Type::Never);
                 }
             }
             Constraint::And(cs) => {
                 for c in cs {
-                    self.apply(c);
+                    self.apply(&c);
                 }
             }
             _ => {}
@@ -1981,10 +1931,10 @@ impl<'a> TypeCheckerCtx<'a> {
         let mut ev = EvalCtx::new(init)
             .with_hook(Some(&mut hook))
             .with_self_ty(self_ty);
-        match ev.eval_type(td).without_tag() {
-            Ty::Ext(TypeLeaf::UserData(d)) => Some(d.payload.display()),
-            other if crate::analyzer::builtin::is_unit_descriptor(&other) => {
-                crate::analyzer::builtin::units_of(&other)
+        match &(ev.eval_type(td).without_tag()).kind {
+            TypeKind::Ext(TypeLeaf::UserData(d)) => Some(d.payload.display()),
+            other if crate::analyzer::builtin::is_unit_descriptor(&DukaType::new(other.clone())) => {
+                crate::analyzer::builtin::units_of(&DukaType::new(other.clone()))
                     .ok()
                     .map(|units| format!("<{units}>"))
             }
@@ -2020,8 +1970,8 @@ impl<'a> TypeCheckerCtx<'a> {
             .with_hook(Some(&mut hook))
             .with_self_ty(self_ty);
         let val = ev.eval_type(td);
-        match &val {
-            closure!(c) => {
+        match &(val).kind {
+            closurep!(c) => {
                 let params = c
                     .params()
                     .iter()
@@ -2254,8 +2204,8 @@ impl TypeCheckerCtx<'_> {
         // A callable may be reached through a union of signatures. Every arm is
         // a possible callee, so all their effects have to reach the collector --
         // taking only the first would silently drop the rest.
-        match sig {
-            Type::Union(ts) => {
+        match &(sig).kind {
+            TypeKind::Union(ts) => {
                 for t in ts.iter() {
                     if let Some(ft) = Self::as_function(t) {
                         self.merge_fn_effect_set(&ft, span);
@@ -2336,7 +2286,7 @@ impl TypeCheckerCtx<'_> {
         if self.returns.inferred_effects.is_empty() {
             return;
         }
-        let Type::Function(Some(ft)) = ty else {
+        let TypeKind::Function(Some(ft)) = &mut ty.kind else {
             return;
         };
         self.resolve_effects(&mut ft.effects, span);
@@ -2687,10 +2637,10 @@ fn splice_tail(ty: &Type) -> Option<(Vec<Type>, Option<Box<Type>>)> {
             None => rest.as_deref().cloned().unwrap_or(Type::Nil),
         }
     }
-    match ty {
-        Type::TypeTuple(items, rest) => Some((items.to_vec(), rest.clone())),
-        Type::Rec(inner) => splice_tail(inner),
-        Type::Union(us) => {
+    match &(ty).kind {
+        TypeKind::Tuple(items, rest) => Some((items.to_vec(), rest.clone())),
+        TypeKind::Recursive(inner) => splice_tail(inner),
+        TypeKind::Union(us) => {
             let mut acc: Option<(Vec<Type>, Option<Box<Type>>)> = None;
             for u in us.iter() {
                 let (slots, rest) = splice_tail(u)?;
@@ -2722,13 +2672,13 @@ fn for_var_types(ty: &Type, count: usize) -> Option<Vec<Type>> {
     if count == 0 {
         return Some(vec![]);
     }
-    match ty {
-        Type::Array(inner) => {
+    match &(ty).kind {
+        TypeKind::Array(inner) => {
             let mut vars = vec![inner.as_deref().cloned().unwrap_or(Type::Any)];
             vars.resize(count, Type::Nil);
             Some(vars)
         }
-        Type::Table(key, value, _) => {
+        TypeKind::Table(key, value, _) => {
             let key = key.as_deref().cloned().unwrap_or(Type::Any);
             let value = value.as_deref().cloned().unwrap_or(Type::Any);
             let mut vars = if count == 1 {
@@ -2739,7 +2689,7 @@ fn for_var_types(ty: &Type, count: usize) -> Option<Vec<Type>> {
             vars.resize(count, Type::Nil);
             Some(vars)
         }
-        Type::TypeTuple(items, rest) => {
+        TypeKind::Tuple(items, rest) => {
             let mut elem: Option<Type> = None;
             for t in items.iter().chain(rest.as_deref()) {
                 elem = Some(match elem {
@@ -2751,7 +2701,7 @@ fn for_var_types(ty: &Type, count: usize) -> Option<Vec<Type>> {
             vars.resize(count, Type::Nil);
             Some(vars)
         }
-        Type::TypeTable(fields, _) => {
+        TypeKind::Record(fields, _) => {
             let mut value: Option<Type> = None;
             for (_, t) in fields.iter() {
                 value = Some(match value {
@@ -2767,7 +2717,7 @@ fn for_var_types(ty: &Type, count: usize) -> Option<Vec<Type>> {
             vars.resize(count, Type::Nil);
             Some(vars)
         }
-        Type::Union(types) => {
+        TypeKind::Union(types) => {
             let mut combined: Option<Vec<Type>> = None;
             for ty in types.iter() {
                 let Some(vars) = for_var_types(ty, count) else {
@@ -2784,8 +2734,8 @@ fn for_var_types(ty: &Type, count: usize) -> Option<Vec<Type>> {
             }
             combined
         }
-        Type::Rec(inner) => for_var_types(inner, count),
-        Type::Function(Some(ft)) => {
+        TypeKind::Recursive(inner) => for_var_types(inner, count),
+        TypeKind::Function(Some(ft)) => {
             let mut vars: Vec<Type> = ft.returns.iter().skip(1).cloned().collect();
             vars.resize(count, Type::Any);
             Some(vars)
@@ -2818,18 +2768,16 @@ struct SeedContextualParams<'a, 'b>(&'a mut TypeCheckerCtx<'b>);
 impl Visitor for SeedContextualParams<'_, '_> {
     fn visit_node(&mut self, node: &Stmt) {
         let ctx = &mut *self.0;
-        match &node.0 {
+        match &(node.0) {
             NodeKind::Define(names, exprs, _, _) => {
-                // what the values already answer, so a call written after this
-                // line finds the signature before the walk declares it
-                let (tys, _) = ctx.infer_expr_list(exprs);
+                let (tys, _) = ctx.infer_expr_list(&exprs);
+
                 for (idx, (((name, name_span), attrs, ty), _)) in names.iter().enumerate() {
                     if attributes::has_declare(attrs) {
                         continue;
                     }
+
                     if let Some(t) = ty {
-                        // only the shape is wanted here: the walk reads the
-                        // annotation itself and reports what it finds
                         let wanted = ctx.resolve_type_quiet(t);
                         if let Some(expr) = exprs.get(idx) {
                             ctx.seed_lambda(expr, &wanted);
@@ -2843,6 +2791,7 @@ impl Visitor for SeedContextualParams<'_, '_> {
                         ctx.seeds.seed_sigs.insert(name.as_str().into(), wanted);
                         continue;
                     }
+
                     if let Some(expr) = exprs.get(idx)
                         && let NodeKind::Function(body, fattrs) = &expr.0
                     {
@@ -2854,10 +2803,8 @@ impl Visitor for SeedContextualParams<'_, '_> {
                         ctx.seeds.seed_sigs.insert(name.as_str().into(), sig);
                         continue;
                     }
+
                     if let Some(t) = tys.get(idx) {
-                        // `local { map } = iter` is expanded into a Define
-                        // whose value is the member: the name has the type the
-                        // value already answers
                         ctx.seeds
                             .seed_sigs
                             .entry(name.as_str().into())
@@ -2867,9 +2814,9 @@ impl Visitor for SeedContextualParams<'_, '_> {
             }
             NodeKind::FunctionDecl(path, attrs, body, _) => {
                 if let Path::Base((name, name_span)) = path {
-                    let sig = ctx.fn_type_ret(body, attrs, None);
+                    let sig = ctx.fn_type_ret(&body, &attrs, None);
                     ctx.seeds.seed_self.insert(
-                        body_span(body),
+                        body_span(&body),
                         (name.as_str().into(), *name_span, sig.clone()),
                     );
                     ctx.seeds.seed_sigs.insert(name.as_str().into(), sig);
@@ -2885,10 +2832,15 @@ impl Visitor for SeedContextualParams<'_, '_> {
                 }
             }
             NodeKind::Destructing(names, expr, _) => {
-                let value = ctx.infer_expr(expr);
+                let value = ctx.infer_expr(&expr);
                 let mut handled = false;
                 if let Destructuring::Variant(_, _, terms) = names
-                    && let Type::Enum { id, module, variant: Some(v), .. } = &value
+                    && let TypeKind::Enum {
+                        id,
+                        module,
+                        variant: Some(v),
+                        ..
+                    } = &(value).kind
                 {
                     let en = match module {
                         Some(m) => ctx
@@ -2899,7 +2851,8 @@ impl Visitor for SeedContextualParams<'_, '_> {
                         None => ctx.env.enums.get(*id),
                     };
                     if let Some(en) = en
-                        && let Some(info) = en.variants.iter().find(|x| x.name.as_ref() == v.as_ref())
+                        && let Some(info) =
+                            en.variants.iter().find(|x| x.name.as_ref() == v.as_ref())
                     {
                         for (idx, term) in terms.iter().enumerate() {
                             if let DestructingTerm::Bind(name) = term
@@ -2913,10 +2866,12 @@ impl Visitor for SeedContextualParams<'_, '_> {
                     }
                 }
                 if !handled {
-                    for bind in crate::analyzer::destructuring::bind(names, &value) {
-                    if let crate::analyzer::destructuring::Bind::Named((name, _), Some(ty)) = bind {
-                        ctx.seeds.seed_sigs.insert(name.as_str().into(), ty);
-                    }
+                    for bind in crate::analyzer::destructuring::bind(&names, &value) {
+                        if let crate::analyzer::destructuring::Bind::Named((name, _), Some(ty)) =
+                            bind
+                        {
+                            ctx.seeds.seed_sigs.insert(name.as_str().into(), ty);
+                        }
                     }
                 }
             }
@@ -3176,7 +3131,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                     .insert(body_span(body), returns);
             }
         }
-        match &stmt.0 {
+        match &(stmt.0) {
             NodeKind::Define(names, exprs, is_global, _) => {
                 if *is_global
                     && let Some(set) = self.returns.eff_collect.last_mut()
@@ -3198,7 +3153,8 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                             })
                     })
                     .collect();
-                let (tys, var_arg) = self.infer_expr_list(exprs);
+
+                let (tys, var_arg) = self.infer_expr_list(&exprs);
                 for (idx, (((name, span), attrs, ty), _)) in names.iter().enumerate() {
                     if attributes::has_declare(attrs) {
                         if exprs.get(idx).is_some() {
@@ -3219,6 +3175,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         self.declare(name, *span, declared);
                         continue;
                     }
+
                     let actual = if let Some(ty) = tys.get(idx) {
                         let cv = exprs.get(idx).and_then(const_value_of);
                         (ty.clone(), cv)
@@ -3231,16 +3188,16 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                             None => (Type::Nil, None),
                         }
                     };
-                    let declared = declared.get(idx).cloned().flatten();
                     let declared = declared
+                        .get(idx)
+                        .cloned()
+                        .flatten()
                         .as_ref()
                         .map(|d| Self::fill_generic_args(d, &actual.0));
-                    // Whether a value was written *for this name*: an
-                    // annotation with nothing beside it is a promise, not a
-                    // value, and must not be checked against the `nil` the
-                    // name effectively holds until it is written
+
                     let has_value =
                         exprs.get(idx).is_some() || tys.get(idx).is_some() || var_arg.is_some();
+
                     if has_value
                         && !self.from_implicit_unknown(exprs.get(idx))
                         && let Some(declared) = &declared
@@ -3250,9 +3207,6 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                             .flatten()
                             .unwrap_or_else(|| actual.0.clone());
                         if !self.accepts_value(declared, &checked, actual.1.as_ref()) {
-                            // The value is wrong and the type it was asked to be is
-                            // where the reader has to go next, so the annotation is
-                            // pointed at rather than left for them to find.
                             let asked_for =
                                 ty.as_ref()
                                     .and_then(|desc| desc.span())
@@ -3277,12 +3231,10 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         .or_else(|| enum_named(self, name.as_str()));
                     match declared.or(lowered) {
                         Some(ty) => {
-                            // a declaration with no value holds `nil`, so the
-                            // annotation has to be able to take one: `int?`
-                            // starts nil, `int` does not and says so
                             let nil_ok = self.accepts_value(&ty, &Type::Nil, None);
                             let display = self.display_type(&ty);
                             self.declare(name, *span, ty);
+
                             if !has_value {
                                 if nil_ok {
                                     self.establish(name, Type::Nil);
@@ -3302,12 +3254,6 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                             && tys.get(idx).is_none()
                             && var_arg.is_none() =>
                         {
-                            // `local x` wrote no annotation and put no value
-                            // in: nothing names what it is, so it reads as
-                            // `unknown` and says so -- never a quiet `any`.
-                            // A value written for an earlier name that stopped
-                            // short is different: the slot is a `nil`, not a
-                            // missing declaration.
                             self.err(
                                 DukaSemanticError::ImplicitAnyValue(name.as_str().into()),
                                 *span,
@@ -3325,13 +3271,13 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 }
             }
             NodeKind::Destructing(names, expr, _) => {
-                let value = self.infer_expr(expr);
+                let value = self.infer_expr(&expr);
                 if let Destructuring::Variant(path, ..) = names
-                    && let Type::Enum {
+                    && let TypeKind::Enum {
                         variant: Some(actual),
                         ..
-                    } = &value
-                    && let Some(want) = path_last_name(path)
+                    } = &(value).kind
+                    && let Some(want) = path_last_name(&path)
                     && want != *actual
                 {
                     self.err(
@@ -3342,10 +3288,10 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         expr.1,
                     );
                 }
-                self.declare_destructured(names, &value);
+                self.declare_destructured(&names, &value);
             }
             NodeKind::Assign(targets, exprs) => {
-                let (tys, var_arg) = self.infer_expr_list(exprs);
+                let (tys, var_arg) = self.infer_expr_list(&exprs);
                 for (idx, target) in targets.iter().enumerate() {
                     let actual = if let Some(ty) = tys.get(idx) {
                         let cv = exprs.get(idx).and_then(const_value_of);
@@ -3447,7 +3393,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             }
             NodeKind::Return(items, ..) => {
                 if self.returns.collect_mode {
-                    let (collected, _) = self.infer_expr_list(items);
+                    let (collected, _) = self.infer_expr_list(&items);
                     if let Some(buf) = self.returns.ret_collect.last_mut() {
                         buf.merge(&collected);
                     }
@@ -3456,7 +3402,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
 
                 // if ret.is_none() -> void
 
-                let (tys, var_arg_get) = self.infer_expr_list(items);
+                let (tys, var_arg_get) = self.infer_expr_list(&items);
                 if let Some((fixeds, var_arg)) = ret {
                     if tys.len() < fixeds.len() && var_arg_get.is_none() {
                         self.err(
@@ -3511,7 +3457,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 }
             }
             NodeKind::FunctionDecl(path, attrs, body, _) => {
-                if attributes::has_declare(attrs)
+                if attributes::has_declare(&attrs)
                     && let Some(r) = body.2.as_ref()
                 {
                     let declared = r.span;
@@ -3539,7 +3485,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                             .collect::<Vec<_>>(),
                     );
 
-                    let ensure = Self::ensure_of(body);
+                    let ensure = Self::ensure_of(&body);
                     if !body.1.is_empty() || !body.3.is_empty() || ensure.is_some() {
                         self.tables.generic_fns.insert(
                             name.clone().into_boxed_str(),
@@ -3552,25 +3498,25 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         );
                     }
                     let mut ty = match &body.2 {
-                        Some(_) => self.fn_type_ret(body, attrs, None),
+                        Some(_) => self.fn_type_ret(&body, &attrs, None),
                         None => {
                             let inferred =
                                 self.returns.inferred_returns.get(name.as_str()).cloned();
                             match inferred {
-                                Some(r) => self.fn_type_ret(body, attrs, Some(&r)),
-                                None => self.fn_type_ret(body, attrs, None),
+                                Some(r) => self.fn_type_ret(&body, &attrs, Some(&r)),
+                                None => self.fn_type_ret(&body, &attrs, None),
                             }
                         }
                     };
-                    self.merge_inferred_effects(&mut ty, body_span(body));
+                    self.merge_inferred_effects(&mut ty, body_span(&body));
 
-                    if attributes::has_declare(attrs) && !body.4.0.is_empty() {
+                    if attributes::has_declare(&attrs) && !body.4.0.is_empty() {
                         self.err(
                             DukaSemanticError::DeclaredIsNotBuilt(name.as_str().into()),
-                            body_span(body),
+                            body_span(&body),
                         );
                     }
-                    self.declare(name, *span, ty);
+                    self.declare(&name, *span, ty);
                 }
                 if self.returns.collect_mode
                     && let Some(returns) = self.returns.finished_returns.pop()
@@ -3584,13 +3530,13 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 }
             }
             NodeKind::Expr(expr) => {
-                self.infer_expr(expr);
+                self.infer_expr(&expr);
             }
             NodeKind::TypeAlias((_, span), ty) => {
-                let resolved = self.resolve_type(ty);
-                let display = self.resolve_userdata_display(ty).unwrap_or_else(|| {
+                let resolved = self.resolve_type(&ty);
+                let display = self.resolve_userdata_display(&ty).unwrap_or_else(|| {
                     if resolved == Type::Any || resolved == Type::Function(None) {
-                        self.resolve_display(ty)
+                        self.resolve_display(&ty)
                             .unwrap_or_else(|| resolved.to_string())
                     } else {
                         resolved.to_string()
@@ -3627,7 +3573,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 if !self.tables.pipe_operands.contains(&stmt.1)
                     && let Node(NodeKind::Access(path), span) = &**callee
                 {
-                    self.infer_call(path, *span, args);
+                    self.infer_call(&path, *span, &args);
                     if let Path::Base((name, _)) = path.as_ref()
                         && name == cpar::ASSERT
                         && let Some(cond) = args.first()
@@ -3668,10 +3614,10 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         _ => continue,
                     };
 
-                    let got = self.infer_expr(val);
+                    let got = self.infer_expr(&val);
                     let span = val.1;
-                    self.check_type_names(ty);
-                    let declared = self.resolve_type(ty);
+                    self.check_type_names(&ty);
+                    let declared = self.resolve_type(&ty);
                     if !declared.accepts(&got) {
                         self.err(
                             DukaSemanticError::TypeMismatchEqual(
@@ -3777,7 +3723,9 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                     r.tys.iter().map(|t| self.resolve_type(t)).collect()
                 };
 
-                if (tys.is_empty() || matches!(tys.as_slice(), [Type::Never])) && !r.var_arg {
+                if (tys.is_empty() || matches!(tys.as_slice(), [t] if t.kind == TypeKind::Never))
+                    && !r.var_arg
+                {
                     None
                 } else {
                     if !block.4.always_returns() {
@@ -3918,7 +3866,7 @@ impl TypeCheckerCtx<'_> {
         match kind {
             NodeKind::Literal(lit) => lit.type_of(),
             NodeKind::Do(block, _, label) => {
-                let mut tys = do_value(self, block, label.as_ref().map(|n| n.0.as_str()));
+                let mut tys = do_value(self, &block, label.as_ref().map(|n| n.0.as_str()));
                 match tys.len() {
                     0 => Type::Nil,
                     1 => tys.swap_remove(0),
@@ -3942,8 +3890,8 @@ impl TypeCheckerCtx<'_> {
                     for f in fields {
                         match f {
                             Field::NameValue(n, _, Some(ty)) => {
-                                self.check_type_names(ty);
-                                let e = self.resolve_type(ty);
+                                self.check_type_names(&ty);
+                                let e = self.resolve_type(&ty);
                                 vec.push((
                                     ConstValue::String(n.0.as_bytes().to_vec().into_boxed_slice()),
                                     Box::new(e),
@@ -3975,7 +3923,7 @@ impl TypeCheckerCtx<'_> {
                 Type::TypeTuple(elems, None)
             }
             NodeKind::Array(items) => {
-                let (elems, rest) = self.infer_expr_list(items);
+                let (elems, rest) = self.infer_expr_list(&items);
                 Type::TypeTuple(elems, rest)
             }
             NodeKind::Function(body, attrs) => {
@@ -3984,98 +3932,117 @@ impl TypeCheckerCtx<'_> {
                 let inferred = self
                     .returns
                     .inferred_closures
-                    .get(&body_span(body))
+                    .get(&body_span(&body))
                     .cloned();
-                let mut ft @ Type::Function(Some(_)) =
-                    self.fn_type_ret(body, attrs, inferred.as_ref())
-                else {
+                let mut ft = self.fn_type_ret(&body, &attrs, inferred.as_ref());
+                if !matches!(ft.kind, TypeKind::Function(Some(_))) {
                     return Type::Any;
-                };
-                self.merge_inferred_effects(&mut ft, body_span(body));
+                }
+                self.merge_inferred_effects(&mut ft, body_span(&body));
                 ft
             }
-            NodeKind::Access(path) => self.infer_access(path),
+            NodeKind::Access(path) => self.infer_access(&path),
             // An `if` in expression position -- the shape a `match` desugars
             // into -- answers with what its branches hand back: each block's
             // trailing expression, joined.
-            NodeKind::If(if_) => self.infer_if_expr(if_),
+            NodeKind::If(if_) => self.infer_if_expr(&if_),
             NodeKind::Call(callee, args) => match &**callee {
-                Node(NodeKind::Access(path), span) => match self.infer_call(path, *span, args) {
+                Node(NodeKind::Access(path), span) => match self.infer_call(&path, *span, &args) {
                     Some((a, Some(_))) if a.is_empty() => Type::Any,
                     Some((v, _)) => v.into_iter().next().unwrap_or(Type::Nil),
                     None => Type::Never,
                 },
                 // a callee that is itself a call (`f()()`) is not a path, so it
                 // is asked what it evaluates to rather than what it names
-                _ => match self.infer_call(&Path::Expr(callee.clone()), callee.1, args) {
+                _ => match self.infer_call(&Path::Expr(callee.clone()), callee.1, &args) {
                     Some((a, Some(_))) if a.is_empty() => Type::Any,
                     Some((v, _)) => v.into_iter().next().unwrap_or(Type::Nil),
                     None => Type::Any,
                 },
             },
             NodeKind::Unary(e, op) => {
-                let ty = self.infer_expr(e);
-                match op {
-                    UnOp::Minus => match &ty {
-                        Type::Int | Type::Float => ty,
-                        Type::Pattern(p) if matches!(p.base, Type::Int | Type::Float) => {
-                            negate_pattern(p).unwrap_or_else(|| p.base.clone())
+                let ty = self.infer_expr(&e);
+                match &(op) {
+                    UnOp::Minus => {
+                        if let Some(p) = ty.pattern()
+                            && matches!(&p.base.kind, TypeKind::Int | TypeKind::Float)
+                        {
+                            negate_pattern(&p).unwrap_or_else(|| p.base.clone())
+                        } else {
+                            match &(ty).kind {
+                                TypeKind::Int | TypeKind::Float => ty,
+                                TypeKind::Unknown => Type::Unknown,
+                                other => self
+                                    .meta_result(
+                                        &DukaType::new(other.clone()),
+                                        MetaMethod::Unm.name(),
+                                        span,
+                                    )
+                                    .unwrap_or_else(|| {
+                                        operator_fallback(&[&DukaType::new(other.clone())])
+                                    }),
+                            }
                         }
-                        Type::Unknown => Type::Unknown,
-                        other => self
-                            .meta_result(other, MetaMethod::Unm.name(), span)
-                            .unwrap_or_else(|| operator_fallback(&[other])),
-                    },
-                    UnOp::Length => match &ty {
-                        Type::String => Type::Int,
-                        Type::Unknown => Type::Unknown,
-                        other => match self.meta_result(other, MetaMethod::Len.name(), span) {
+                    }
+                    UnOp::Length => match &(ty).kind {
+                        TypeKind::String => Type::Int,
+                        TypeKind::Unknown => Type::Unknown,
+                        other => match self.meta_result(
+                            &DukaType::new(other.clone()),
+                            MetaMethod::Len.name(),
+                            span,
+                        ) {
                             // a length is a count: a `__len` that names no return
                             // still hands the operator one
-                            Some(Type::Any) => Type::Int,
+                            Some(ty) if ty.kind == TypeKind::Any => Type::Int,
                             Some(ty) => ty,
-                            None => operator_fallback(&[other]),
+                            None => operator_fallback(&[&DukaType::new(other.clone())]),
                         },
                     },
-                    UnOp::Not => match ty {
-                        Type::Bool | Type::Unknown => Type::Bool,
+                    UnOp::Not => match &ty.kind {
+                        TypeKind::Bool | TypeKind::Unknown => Type::Bool,
                         _ => Type::Any,
                     },
-                    UnOp::BitNot => match &ty {
-                        Type::Int | Type::Bool => ty,
-                        Type::Enum { .. } if self.is_flags_enum(&ty) => ty,
-                        Type::Unknown => Type::Unknown,
+                    UnOp::BitNot => match &(ty).kind {
+                        TypeKind::Int | TypeKind::Bool => ty,
+                        TypeKind::Enum { .. } if self.is_flags_enum(&ty) => ty,
+                        TypeKind::Unknown => Type::Unknown,
                         other => self
-                            .meta_result(other, MetaMethod::BNot.name(), span)
-                            .unwrap_or_else(|| operator_fallback(&[other])),
+                            .meta_result(
+                                &DukaType::new(other.clone()),
+                                MetaMethod::BNot.name(),
+                                span,
+                            )
+                            .unwrap_or_else(|| operator_fallback(&[&DukaType::new(other.clone())])),
                     },
                 }
             }
-            NodeKind::Binary(a, b, op) => match op {
+            NodeKind::Binary(a, b, op) => match &(op) {
                 BinOp::Concat => {
-                    let lt = self.infer_expr(a);
-                    let rt = self.infer_expr(b);
-                    if matches!(lt, Type::Unknown) || matches!(rt, Type::Unknown) {
+                    let lt = self.infer_expr(&a);
+                    let rt = self.infer_expr(&b);
+                    if matches!(lt.kind, TypeKind::Unknown) || matches!(rt.kind, TypeKind::Unknown)
+                    {
                         return Type::Unknown;
                     }
                     self.meta_binary(&lt, &rt, MetaMethod::Concat.name(), span)
                         .unwrap_or(Type::String)
                 }
                 BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::ShiftL | BinOp::ShiftR => {
-                    let lt = self.infer_expr(a);
-                    let rt = self.infer_expr(b);
-                    match (&lt, &rt) {
-                        (Type::Int, Type::Int) => Type::Int,
-                        (Type::Bool, Type::Bool) => Type::Bool,
-                        (Type::Enum { .. }, Type::Enum { .. })
+                    let lt = self.infer_expr(&a);
+                    let rt = self.infer_expr(&b);
+                    match (&lt.kind, &rt.kind) {
+                        (TypeKind::Int, TypeKind::Int) => Type::Int,
+                        (TypeKind::Bool, TypeKind::Bool) => Type::Bool,
+                        (TypeKind::Enum { .. }, TypeKind::Enum { .. })
                             if self.is_flags_enum(&lt) && self.is_flags_enum(&rt) =>
                         {
                             lt.clone()
                         }
                         // a bit operator cannot read bits off `unknown`
-                        (Type::Unknown, _) | (_, Type::Unknown) => Type::Unknown,
+                        (TypeKind::Unknown, _) | (_, TypeKind::Unknown) => Type::Unknown,
                         _ => self
-                            .meta_binary(&lt, &rt, binop_metamethod(op).unwrap_or(""), span)
+                            .meta_binary(&lt, &rt, binop_metamethod(&op).unwrap_or(""), span)
                             .unwrap_or(Type::Any),
                     }
                 }
@@ -4086,15 +4053,15 @@ impl TypeCheckerCtx<'_> {
                 | BinOp::IDivide
                 | BinOp::Mod
                 | BinOp::Pow => {
-                    let lt = self.infer_expr(a);
-                    let rt = self.infer_expr(b);
-                    let right_cv = const_value_of(b);
-                    let left_cv = const_value_of(a);
-                    self.numeric_binary(op, &lt, &rt, b.1, left_cv.as_ref(), right_cv.as_ref())
+                    let lt = self.infer_expr(&a);
+                    let rt = self.infer_expr(&b);
+                    let right_cv = const_value_of(&b);
+                    let left_cv = const_value_of(&a);
+                    self.numeric_binary(&op, &lt, &rt, b.1, left_cv.as_ref(), right_cv.as_ref())
                 }
                 BinOp::Pipeline(_) | BinOp::PipelineL => match op {
-                    BinOp::Pipeline(_) => self.infer_pipe_fold(b, a, op),
-                    _ => self.infer_pipe_fold(a, b, op),
+                    BinOp::Pipeline(_) => self.infer_pipe_fold(&b, &a, &op),
+                    _ => self.infer_pipe_fold(&a, &b, &op),
                 },
                 _ => Type::Bool,
             },
@@ -4126,30 +4093,32 @@ impl TypeCheckerCtx<'_> {
     }
 
     fn fill_generic_args(declared: &Type, actual: &Type) -> Type {
-        match (declared, actual) {
+        match (&declared.kind, &actual.kind) {
             (
-                Type::Enum {
+                TypeKind::Enum {
                     id,
                     name,
                     args,
                     module,
                     variant,
                 },
-                Type::Enum {
+                TypeKind::Enum {
                     id: aid,
                     args: aargs,
                     module: amodule,
                     ..
                 },
-            ) if id == aid && module == amodule && args.iter().all(|a| a.is_top()) => Type::Enum {
-                id: *id,
-                name: name.clone(),
-                args: aargs.clone(),
-                module: module.clone(),
-                variant: variant.clone(),
-            },
+            ) if id == aid && module == amodule && args.iter().all(|a| a.is_top()) => {
+                DukaType::new(TypeKind::Enum {
+                    id: *id,
+                    name: name.clone(),
+                    args: aargs.clone(),
+                    module: module.clone(),
+                    variant: variant.clone(),
+                })
+            }
             (
-                Type::Object {
+                TypeKind::Object {
                     id,
                     name,
                     base,
@@ -4157,21 +4126,21 @@ impl TypeCheckerCtx<'_> {
                     module,
                     mt,
                 },
-                Type::Object {
+                TypeKind::Object {
                     id: aid,
                     args: aargs,
                     module: amodule,
                     ..
                 },
             ) if id == aid && module == amodule && args.iter().all(|a| a.is_top()) => {
-                Type::Object {
+                DukaType::new(TypeKind::Object {
                     id: *id,
                     name: name.clone(),
                     base: *base,
                     args: aargs.clone(),
                     module: module.clone(),
                     mt: mt.clone(),
-                }
+                })
             }
             _ => declared.clone(),
         }
@@ -4210,7 +4179,7 @@ impl TypeCheckerCtx<'_> {
     /// where the type was read.
     #[inline]
     fn object_class(&self, ty: &Type) -> Option<&ObjectType> {
-        let Type::Object { id, module, .. } = ty else {
+        let TypeKind::Object { id, module, .. } = &(ty).kind else {
             return None;
         };
         match module {
@@ -4225,7 +4194,7 @@ impl TypeCheckerCtx<'_> {
 
     /// A class id read in the table `recv`'s class was declared in.
     fn class_by_id(&self, recv: &Type, id: ObjectId) -> Option<&ObjectType> {
-        let Type::Object { module, .. } = recv else {
+        let TypeKind::Object { module, .. } = &(recv).kind else {
             return None;
         };
         match module {
@@ -4241,12 +4210,12 @@ impl TypeCheckerCtx<'_> {
     /// A member of the class, its bases included, with the class that declared
     /// it. `Self` in the member's annotation means the declaring class.
     fn class_member_owner(&self, recv: &Type, name: &str) -> Option<(TypeDesc, Type)> {
-        let Type::Object {
+        let TypeKind::Object {
             id: start,
             args,
             module,
             ..
-        } = recv
+        } = &(recv).kind
         else {
             return None;
         };
@@ -4254,7 +4223,7 @@ impl TypeCheckerCtx<'_> {
         let mut class = self.object_class(recv);
         while let Some(c) = class {
             if let Some(m) = c.members.iter().find(|m| m.name.as_ref() == name) {
-                let self_ty = Type::Object {
+                let self_ty = TypeKind::Object {
                     id,
                     name: c.name.clone(),
                     base: c.base,
@@ -4269,7 +4238,7 @@ impl TypeCheckerCtx<'_> {
                     module: module.clone(),
                     mt: None,
                 };
-                return Some((m.ty.clone(), self_ty));
+                return Some((m.ty.clone(), DukaType::new(self_ty.clone())));
             }
             class = match c.base {
                 Some(base) => {
@@ -4290,9 +4259,9 @@ impl TypeCheckerCtx<'_> {
     /// module that is not loaded is not a class here, and saying so is better
     /// than a method lookup that quietly finds nothing.
     fn object_of_type(&self, ty: &Type) -> Option<Type> {
-        let found = match ty {
-            Type::Object { .. } => Some(ty.clone()),
-            Type::Union(ts) => ts.iter().find_map(|t| self.object_of_type(t)),
+        let found = match &(ty).kind {
+            TypeKind::Object { .. } => Some(ty.clone()),
+            TypeKind::Union(ts) => ts.iter().find_map(|t| self.object_of_type(t)),
             _ => None,
         }?;
         self.object_class(&found).is_some().then_some(found)
@@ -4322,14 +4291,14 @@ impl TypeCheckerCtx<'_> {
     #[inline]
     fn object_of(&self, id: ObjectId) -> Type {
         let obj = &self.env.objects[id];
-        Type::Object {
+        DukaType::new(TypeKind::Object {
             id,
             name: obj.name.clone(),
             base: obj.base,
             args: [].into(),
             module: self.env.module.clone(),
             mt: None,
-        }
+        })
     }
 
     /// The class a method body is written in, with its own type parameters as
@@ -4337,7 +4306,7 @@ impl TypeCheckerCtx<'_> {
     /// the body is generic over.
     fn object_type_with_params(&self, id: ObjectId) -> Type {
         let obj = &self.env.objects[id];
-        Type::Object {
+        DukaType::new(TypeKind::Object {
             id,
             name: obj.name.clone(),
             base: obj.base,
@@ -4348,7 +4317,7 @@ impl TypeCheckerCtx<'_> {
                 .collect(),
             module: self.env.module.clone(),
             mt: None,
-        }
+        })
     }
 
     #[inline]
@@ -4362,7 +4331,7 @@ impl TypeCheckerCtx<'_> {
 
     #[inline]
     fn find_method(&self, ty: &Type, name: &str) -> Option<ObjectMethod> {
-        let Type::Object { id: start, .. } = ty else {
+        let TypeKind::Object { id: start, .. } = &(ty).kind else {
             return None;
         };
         let mut id = *start;
@@ -4391,13 +4360,13 @@ impl TypeCheckerCtx<'_> {
                 // `Self` in the signature is the class that declared it, with
                 // this application's arguments -- a base method keeps its own
                 // class rather than becoming the derived one.
-                let self_ty = Type::Object {
+                let self_ty = TypeKind::Object {
                     id,
                     name: c.name.clone(),
                     base: c.base,
                     args: if id == *start {
-                        match ty {
-                            Type::Object { args, .. } if !args.is_empty() => args.clone(),
+                        match &(ty).kind {
+                            TypeKind::Object { args, .. } if !args.is_empty() => args.clone(),
                             _ => c
                                 .type_params
                                 .iter()
@@ -4410,13 +4379,13 @@ impl TypeCheckerCtx<'_> {
                             .map(|n| Type::Param(n.clone()))
                             .collect()
                     },
-                    module: match ty {
-                        Type::Object { module, .. } => module.clone(),
+                    module: match &(ty).kind {
+                        TypeKind::Object { module, .. } => module.clone(),
                         _ => None,
                     },
                     mt: None,
                 };
-                found.sig = resolve_self_in_sig(&found.sig, &self_ty);
+                found.sig = resolve_self_in_sig(&found.sig, &DukaType::new(self_ty.clone()));
                 return Some(found);
             }
             class = match c.base {
@@ -4476,7 +4445,7 @@ impl TypeCheckerCtx<'_> {
     /// the honest answer: the field is a function of something nobody has said yet,
     /// and answering `any` here would make every check that reads it pass.
     fn class_binding(&self, recv: &Type) -> Option<solver::Solution> {
-        let Type::Object { args, .. } = recv else {
+        let TypeKind::Object { args, .. } = &(recv).kind else {
             return None;
         };
         let class = self.object_class(recv)?;
@@ -4520,7 +4489,7 @@ impl TypeCheckerCtx<'_> {
     }
 
     fn is_flags_enum(&self, ty: &Type) -> bool {
-        let Type::Enum { id, module, .. } = ty else {
+        let TypeKind::Enum { id, module, .. } = &(ty).kind else {
             return false;
         };
         let found = match module {
@@ -4554,20 +4523,29 @@ impl TypeCheckerCtx<'_> {
             match &variant.params {
                 None => {
                     return Some(match &en.repr {
-                        Some(repr) if !en.flags => self.resolve_type_quiet(repr),
-                        _ if en.object_id.is_some() => Type::Object {
+                        Some(_) if !en.flags => Type::new(TypeKind::Enum {
+                            id,
+                            name: en.name.clone(),
+                            args: match &(value).kind {
+                                TypeKind::Enum { args, .. } => args.clone(),
+                                _ => [].into(),
+                            },
+                            module: module.map(|m| (*m).clone()),
+                            variant: Some(name.to_string().into_boxed_str()),
+                        }),
+                        _ if en.object_id.is_some() => Type::new(TypeKind::Object {
                             id: en.object_id.unwrap(),
                             name: en.name.clone(),
                             base: None,
-                            args: match value {
-                                Type::Enum { args, .. } => args.clone(),
+                            args: match &(value).kind {
+                                TypeKind::Enum { args, .. } => args.clone(),
                                 _ => [].into(),
                             },
                             module: module
                                 .map(|m| (*m).clone())
                                 .or_else(|| self.env.module.clone()),
                             mt: None,
-                        },
+                        }),
                         _ => value.clone(),
                     });
                 }
@@ -4588,10 +4566,10 @@ impl TypeCheckerCtx<'_> {
     }
 
     fn member_type(&mut self, recv: &Type, name: &str) -> Type {
-        match recv {
+        match &(recv).kind {
             // A recursive table is the table inside, with `Self` standing for
             // the recursive type itself.
-            Type::Rec(inner) => {
+            TypeKind::Recursive(inner) => {
                 let member = self.member_type(inner, name);
                 substitute_self(&member, recv)
             }
@@ -4599,11 +4577,11 @@ impl TypeCheckerCtx<'_> {
             // `where` bound says it may be. Without this the arm below answers
             // `any`, and a bound written to make `offset.x` checkable would
             // check nothing at all.
-            Type::Param(var) => match self.lookup_type(&bound_key(var)) {
+            TypeKind::Param(var) => match self.lookup_type(&bound_key(var)) {
                 Some(bound) => self.member_type(&bound, name),
                 None => Type::Any,
             },
-            Type::Object { id, .. } => {
+            TypeKind::Object { id, .. } => {
                 if let Some((ty, owner)) = self.class_member_owner(recv, name) {
                     return self.member_type_of(recv, &ty, Some(&owner));
                 }
@@ -4615,21 +4593,21 @@ impl TypeCheckerCtx<'_> {
                 if let Some(en) = self.env.enums.iter().find(|en| en.object_id == Some(*id))
                     && let Some(_variant) = en.variants.iter().find(|v| v.name.as_ref() == name)
                 {
-                    return Type::Object {
-                        id: *id,
-                        name: en.name.clone(),
-                        base: None,
-                        args: [].into(),
-                        module: self.env.module.clone(),
-                        mt: None,
-                    };
+                    return Type::Object(
+                        *id,
+                        en.name.clone(),
+                        None,
+                        [].into(),
+                        self.env.module.clone(),
+                        None,
+                    );
                 }
-                match recv {
-                    Type::Object { mt: Some(mt), .. } => self.mt_index_type(mt, name),
+                match &(recv).kind {
+                    TypeKind::Object { mt: Some(mt), .. } => self.mt_index_type(mt, name),
                     _ => Type::Any,
                 }
             }
-            Type::TypeTable(fields, mt) => {
+            TypeKind::Record(fields, mt) => {
                 let key = ConstValue::String(name.as_bytes().to_vec().into_boxed_slice());
                 match fields.iter().find(|(k, _)| *k == key) {
                     Some((_, v)) => (**v).clone(),
@@ -4644,7 +4622,7 @@ impl TypeCheckerCtx<'_> {
             }
             // a userdata is reached through its own metatable first, then the
             // methods its type declares
-            Type::UserData { name: ud, mt } => mt
+            TypeKind::UserData { name: ud, mt } => mt
                 .as_deref()
                 .and_then(|m| type_table_member(m, name))
                 .or_else(|| {
@@ -4655,23 +4633,25 @@ impl TypeCheckerCtx<'_> {
                     })
                 })
                 .unwrap_or(Type::Any),
-            Type::Table(Some(k), Some(v), _) if matches!(**k, Type::String) => (**v).clone(),
-            Type::Table(_, Some(v), _) => (**v).clone(),
+            TypeKind::Table(Some(k), Some(v), _) if matches!(k.kind, TypeKind::String) => {
+                (**v).clone()
+            }
+            TypeKind::Table(_, Some(v), _) => (**v).clone(),
             // a table that says nothing about its values lends the member
             // through its metatable's `__index`
-            Type::Table(_, None, Some(mt)) => self.mt_index_type(mt, name),
-            Type::Union(ts) => ts
+            TypeKind::Table(_, None, Some(mt)) => self.mt_index_type(mt, name),
+            TypeKind::Union(ts) => ts
                 .iter()
                 .map(|t| self.member_type(t, name))
                 .find(|t| *t != Type::Any)
                 .unwrap_or(Type::Any),
-            ty @ Type::Enum {
+            TypeKind::Enum {
                 id,
                 module,
                 args,
                 variant: Some(v),
                 ..
-            } if name == duka_shared::constants::csugar::ENUM_VAUE => {
+            } if name == csugar::ENUM_VALUE => {
                 let en = match module {
                     Some(m) => self
                         .env
@@ -4690,7 +4670,10 @@ impl TypeCheckerCtx<'_> {
                             params
                                 .iter()
                                 .map(|p| {
-                                    if let TypeDesc::Pure(Type::Param(n)) = p
+                                    if let TypeDesc::Pure(DukaType {
+                                        kind: TypeKind::Param(n),
+                                        ..
+                                    }) = &(p)
                                         && let Some(i) =
                                             type_names.iter().position(|tp| *tp == n.as_ref())
                                         && let Some(ty) = args.get(i)
@@ -4705,10 +4688,10 @@ impl TypeCheckerCtx<'_> {
                     })
                     .unwrap_or(Type::Any)
             }
-            ty @ Type::Enum {
+            ty @ TypeKind::Enum {
                 id, module, args, ..
             } => {
-                if name == csugar::ENUM_VAUE {
+                if name == csugar::ENUM_VALUE {
                     let en = match module {
                         Some(m) => self
                             .env
@@ -4719,22 +4702,30 @@ impl TypeCheckerCtx<'_> {
                     };
                     if let Some(en) = en {
                         fn subst_vars(t: Type, args: &[Type], names: &[&str]) -> Type {
-                            match t {
-                                Type::Var(i) => args.get(i).cloned().unwrap_or(Type::Any),
-                                Type::Param(n) => names
+                            match &(t).kind {
+                                TypeKind::Var(i) => args.get(*i).cloned().unwrap_or(Type::Any),
+                                TypeKind::Param(n) => names
                                     .iter()
                                     .position(|p| *p == n.as_ref())
                                     .and_then(|i| args.get(i))
                                     .cloned()
                                     .unwrap_or(Type::Any),
-                                Type::TypeTuple(items, rest) => Type::TypeTuple(
-                                    items.into_iter().map(|x| subst_vars(x, args, names)).collect(),
-                                    rest.map(|r| Box::new(subst_vars(*r, args, names))),
+                                TypeKind::Tuple(items, rest) => Type::TypeTuple(
+                                    items
+                                        .iter()
+                                        .map(|x| subst_vars(x.clone(), args, names))
+                                        .collect(),
+                                    rest
+                                        .as_deref()
+                                        .map(|r| Box::new(subst_vars(r.clone(), args, names))),
                                 ),
-                                Type::Union(items) => Type::from_union_kept(
-                                    items.into_iter().map(|x| subst_vars(x, args, names)).collect(),
+                                TypeKind::Union(items) => Type::from_union_kept(
+                                    items
+                                        .into_iter()
+                                        .map(|x| subst_vars(x.clone(), args, names))
+                                        .collect(),
                                 ),
-                                other => other,
+                                other => DukaType::new(other.clone()),
                             }
                         }
                         let names: Vec<&str> = en.type_params.iter().map(|p| p.as_ref()).collect();
@@ -4749,8 +4740,11 @@ impl TypeCheckerCtx<'_> {
                             if let Some(params) = &v.params {
                                 for (idx, p) in params.iter().enumerate() {
                                     let normalized = normalize_generic_names(p, &names);
-                                    let t =
-                                        subst_vars(self.resolve_type_quiet(&normalized), args, &names);
+                                    let t = subst_vars(
+                                        self.resolve_type_quiet(&normalized),
+                                        args,
+                                        &names,
+                                    );
                                     if let Some(slot) = slots.get_mut(idx) {
                                         slot.push(t);
                                     }
@@ -4770,7 +4764,7 @@ impl TypeCheckerCtx<'_> {
                         return Type::TypeTuple(fields, None);
                     }
                 }
-                self.enum_variant_type(*id, module.as_ref(), name, ty, args.len())
+                self.enum_variant_type(*id, module.as_ref(), name, recv, args.len())
                     .unwrap_or(Type::Any)
             }
             _ => Type::Any,
@@ -4785,19 +4779,19 @@ impl TypeCheckerCtx<'_> {
         // a literal key picks one member, a computed one only gives the shape
         if let NodeKind::Literal(ConstValue::String(b)) = &index.0 {
             let name = String::from_utf8_lossy(b);
-            if !matches!(recv, Type::TypeTable(..)) {
+            if !matches!(&(recv).kind, TypeKind::Record(..)) {
                 return self.member_type(recv, &name);
             }
         }
         if let NodeKind::Literal(ConstValue::Int(i)) = &index.0
-            && let Type::TypeTuple(items, _) = recv
+            && let TypeKind::Tuple(items, _) = &(recv).kind
             && let Some(ty) = usize::try_from(*i).ok().and_then(|i| items.get(i))
         {
             return ty.clone();
         }
-        match recv {
-            Type::Array(Some(inner)) => (**inner).clone(),
-            Type::TypeTable(fields, _) => {
+        match &(recv).kind {
+            TypeKind::Array(Some(inner)) => (**inner).clone(),
+            TypeKind::Record(fields, _) => {
                 let mut tys: Vec<Type> = fields.iter().map(|(_, v)| (**v).clone()).collect();
                 tys.dedup();
                 match tys.len() {
@@ -4806,8 +4800,8 @@ impl TypeCheckerCtx<'_> {
                     _ => Type::Union(tys.into()),
                 }
             }
-            Type::Table(_, Some(v), _) => (**v).clone(),
-            Type::Union(ts) => {
+            TypeKind::Table(_, Some(v), _) => (**v).clone(),
+            TypeKind::Union(ts) => {
                 let kept: Vec<Type> = ts
                     .iter()
                     .map(|t| self.index_type(t, index))
@@ -4842,69 +4836,74 @@ impl TypeCheckerCtx<'_> {
             .map(|a| self.infer_expr(a))
             .unwrap_or(Type::Any);
         let mt = match args.get(1).map(|a| self.infer_expr(a)) {
-            Some(Type::Nil) => None,
+            Some(t) if t.kind == TypeKind::Nil => None,
             other => other,
         };
-        match val {
-            Type::Table(k, v, _) => Type::Table(k, v, mt.map(Box::new)),
-            Type::Object {
+        if let Some(b) = val.brand() {
+            let base = b.base.clone();
+            let inner = match &base.kind {
+                TypeKind::Table(k, v, _) => {
+                    Type::Table(k.clone(), v.clone(), mt.clone().map(Box::new))
+                }
+                TypeKind::Record(fields, _) => {
+                    Type::TypeTable(fields.clone(), mt.clone().map(Box::new))
+                }
+                TypeKind::Object {
+                    id,
+                    name,
+                    base: object_base,
+                    args: targs,
+                    module,
+                    ..
+                } => DukaType {
+                    kind: TypeKind::Object {
+                        id: *id,
+                        name: name.clone(),
+                        base: *object_base,
+                        args: targs.clone(),
+                        module: module.clone(),
+                        mt: mt.clone().map(Box::new),
+                    },
+                    modifiers: base.modifiers.clone(),
+                },
+                _ => base.clone(),
+            };
+            return with_brand(inner, b.label);
+        }
+        match &(val).kind {
+            TypeKind::Table(k, v, _) => Type::Table(k.clone(), v.clone(), mt.map(Box::new)),
+            TypeKind::Object {
                 id,
                 name,
                 base,
                 args: targs,
                 module,
                 ..
-            } => Type::Object {
-                id,
-                name,
-                base,
-                args: targs,
-                module,
+            } => Type::new(TypeKind::Object {
+                id: *id,
+                name: name.clone(),
+                base: *base,
+                args: targs.clone(),
+                module: module.clone(),
                 mt: mt.map(Box::new),
-            },
+            }),
             // a record keeps its own slot, and an undecided value has nothing to
             // say about one either
-            Type::TypeTable(fields, _) => Type::TypeTable(fields, mt.map(Box::new)),
-            Type::Enum {
+            TypeKind::Record(fields, _) => Type::TypeTable(fields.clone(), mt.map(Box::new)),
+            TypeKind::Enum {
                 id,
                 name,
                 args,
                 module,
                 variant,
-            } => Type::Enum {
-                id,
-                name,
-                args,
-                module,
-                variant,
-            },
-            // a label says nothing about the metatable, so it is set on the
-            // value underneath and the label is kept
-            Type::Brand(b) => {
-                let label = b.label;
-                let inner = match b.base {
-                    Type::Table(k, v, _) => Type::Table(k, v, mt.map(Box::new)),
-                    Type::TypeTable(fields, _) => Type::TypeTable(fields, mt.map(Box::new)),
-                    Type::Object {
-                        id,
-                        name,
-                        base,
-                        args,
-                        module,
-                        ..
-                    } => Type::Object {
-                        id,
-                        name,
-                        base,
-                        args,
-                        module,
-                        mt: mt.map(Box::new),
-                    },
-                    other => other,
-                };
-                Type::Brand(Box::new(Brand { base: inner, label }))
-            }
-            Type::Any | Type::Union(_) | Type::Param(_) => val,
+            } => Type::new(TypeKind::Enum {
+                id: *id,
+                name: name.clone(),
+                args: args.clone(),
+                module: module.clone(),
+                variant: variant.clone(),
+            }),
+            TypeKind::Any | TypeKind::Union(_) | TypeKind::Param(_) => val,
             other => {
                 if let Some(arg) = args.first() {
                     self.err(
@@ -4915,7 +4914,7 @@ impl TypeCheckerCtx<'_> {
                         arg.1,
                     );
                 }
-                other
+                val.clone()
             }
         }
     }
@@ -4926,11 +4925,11 @@ impl TypeCheckerCtx<'_> {
             .first()
             .map(|a| self.infer_expr(a))
             .unwrap_or(Type::Any);
-        match val {
-            Type::Table(_, _, Some(mt))
-            | Type::TypeTable(_, Some(mt))
-            | Type::Object { mt: Some(mt), .. } => (*mt).clone(),
-            Type::Table(..) | Type::TypeTable(..) | Type::Object { .. } => Type::Nil,
+        match &(val).kind {
+            TypeKind::Table(_, _, Some(mt))
+            | TypeKind::Record(_, Some(mt))
+            | TypeKind::Object { mt: Some(mt), .. } => *(*mt).clone(),
+            TypeKind::Table(..) | TypeKind::Record(..) | TypeKind::Object { .. } => Type::Nil,
             _ => Type::Any,
         }
     }
@@ -4940,19 +4939,19 @@ impl TypeCheckerCtx<'_> {
         if let Some(inner) = mt.rec_inner() {
             return self.mt_index_type(inner, name);
         }
-        let index = match mt {
-            Type::TypeTable(fields, _) => fields
+        let index = match &(mt).kind {
+            TypeKind::Record(fields, _) => fields
                 .iter()
                 .find(|(k, _)| *k == Self::field_key("__index"))
                 .map(|(_, v)| (**v).clone()),
-            Type::Object { .. } => self
+            TypeKind::Object { .. } => self
                 .class_member_owner(mt, "__index")
                 .map(|(d, owner)| self.member_type_of(mt, &d, Some(&owner))),
             _ => None,
         };
-        match index {
+        match index.as_ref().map(|t| &t.kind) {
             // `__index` is the table the member is actually on
-            Some(Type::TypeTable(fields, _)) => fields
+            Some(TypeKind::Record(fields, _)) => fields
                 .iter()
                 .find(|(k, _)| *k == Self::field_key(name))
                 .map(|(_, v)| (**v).clone())
@@ -4986,20 +4985,23 @@ impl TypeCheckerCtx<'_> {
         }
         // a local is nilable in default, so the operands are unions. `T? + T?`
         // is still `T?`: distribute over the members so the unit survives.
-        if (matches!(left, Type::Union(_)) || matches!(right, Type::Union(_)))
+        if (matches!(&(left).kind, TypeKind::Union(_))
+            || matches!(&(right).kind, TypeKind::Union(_)))
             && let Some(answer) = self.distribute_numeric(op, left, right, span, right_cv)
         {
             return answer;
         }
-        let numeric_base = |ty: &Type| match ty.base() {
-            Type::Literal(ConstValue::Int(_)) => Type::Int,
-            Type::Literal(ConstValue::Float(_)) => Type::Float,
-            other => other.clone(),
+        let numeric_base = |ty: &Type| match &(ty.structural_base()).kind {
+            TypeKind::Literal(ConstValue::Int(_)) => Type::Int,
+            TypeKind::Literal(ConstValue::Float(_)) => Type::Float,
+            other => DukaType::new(other.clone()),
         };
-        let base = match (numeric_base(left), numeric_base(right)) {
-            (Type::Float, Type::Float) => Type::Float,
-            (Type::Int, Type::Int) => Type::Int,
-            (Type::Float, Type::Int) | (Type::Int, Type::Float) => Type::Float,
+        let left_base = numeric_base(left);
+        let right_base = numeric_base(right);
+        let base = match (&left_base.kind, &right_base.kind) {
+            (TypeKind::Float, TypeKind::Float) => Type::Float,
+            (TypeKind::Int, TypeKind::Int) => Type::Int,
+            (TypeKind::Float, TypeKind::Int) | (TypeKind::Int, TypeKind::Float) => Type::Float,
             _ => {
                 return self
                     .meta_binary(left, right, binop_metamethod(op).unwrap_or(""), span)
@@ -5009,8 +5011,8 @@ impl TypeCheckerCtx<'_> {
         if let Some(pattern) = affine_pattern(op, left, right, base.clone(), left_cv, right_cv) {
             return pattern;
         }
-        let ll = left.brand().map(|b| &b.label);
-        let rl = right.brand().map(|b| &b.label);
+        let ll = left.brand().map(|b| b.label);
+        let rl = right.brand().map(|b| b.label);
         let label = match op {
             BinOp::Multiply | BinOp::Divide => {
                 let divide = matches!(op, BinOp::Divide);
@@ -5026,12 +5028,12 @@ impl TypeCheckerCtx<'_> {
                         );
                         return Type::Any;
                     }
-                    (Some(Label::Unit(a)), None) => Some(Label::Unit(a.clone())),
+                    (Some(Label::Unit(a)), None) => Some(Label::Unit(a)),
                     (None, Some(Label::Unit(b))) => {
-                        Some(Label::Unit(if divide { b.pow(-1) } else { b.clone() }))
+                        Some(Label::Unit(if divide { b.pow(-1) } else { b }))
                     }
                     (Some(Label::Unit(a)), Some(Label::Unit(b))) => {
-                        Some(Label::Unit(if divide { a.div(b) } else { a.mul(b) }))
+                        Some(Label::Unit(if divide { a.div(&b) } else { a.mul(&b) }))
                     }
                 }
             }
@@ -5097,7 +5099,7 @@ impl TypeCheckerCtx<'_> {
                     );
                     return Type::Any;
                 }
-                ll.cloned()
+                ll
             }
         };
         let label = match label {
@@ -5116,17 +5118,17 @@ impl TypeCheckerCtx<'_> {
     /// A type that says nothing (`any`, a variable) is left alone: there is
     /// nothing to distribute over.
     fn numeric_branches(t: &Type) -> Option<(bool, Vec<Type>)> {
-        match t {
-            Type::Union(members) => Some((
-                members.iter().any(|m| matches!(m, Type::Nil)),
+        match &(t).kind {
+            TypeKind::Union(members) => Some((
+                members.iter().any(|m| matches!(&(m).kind, TypeKind::Nil)),
                 members
                     .iter()
-                    .filter(|m| !matches!(m, Type::Nil))
+                    .filter(|m| !matches!(&(m).kind, TypeKind::Nil))
                     .cloned()
                     .collect(),
             )),
-            Type::Any | Type::Unknown | Type::Never | Type::Param(_) => None,
-            other => Some((false, vec![other.clone()])),
+            TypeKind::Any | TypeKind::Unknown | TypeKind::Never | TypeKind::Param(_) => None,
+            other => Some((false, vec![DukaType::new(other.clone())])),
         }
     }
 
@@ -5153,25 +5155,25 @@ impl TypeCheckerCtx<'_> {
     }
 
     fn meta_result(&mut self, ty: &Type, name: &str, span: Span) -> Option<Type> {
-        let ty = ty.base();
+        let ty = ty.structural_base();
         if ty.is_enum() && name == MetaMethod::Call.name() {
             return Some(ty.clone());
         }
-        if let Type::Union(ts) = ty {
+        if let TypeKind::Union(ts) = &(ty).kind {
             return ts.iter().find_map(|t| self.meta_result(t, name, span));
         }
-        if matches!(ty, Type::Object { .. })
-            && let Some(m) = self.find_method(ty, name)
+        if matches!(&(ty).kind, TypeKind::Object { .. })
+            && let Some(m) = self.find_method(&ty, name)
         {
             self.merge_fn_effect_set(&m.sig, span);
             return Some(Self::first_return(&m.sig));
         }
-        let mt = match ty {
-            Type::Object { mt, .. } | Type::Table(_, _, mt) | Type::TypeTable(_, mt) => mt,
+        let mt = match &(ty).kind {
+            TypeKind::Object { mt, .. } | TypeKind::Table(_, _, mt) | TypeKind::Record(_, mt) => mt,
             _ => return None,
         };
-        match self.member_type(mt.as_deref()?, name) {
-            Type::Function(Some(ft)) => {
+        match &(self.member_type(mt.as_deref()?, name)).kind {
+            TypeKind::Function(Some(ft)) => {
                 self.merge_fn_effect_set(&ft, span);
                 Some(Self::first_return(&ft))
             }
@@ -5197,6 +5199,18 @@ impl TypeCheckerCtx<'_> {
     /// way back to the symbol is rebuilt with it
     fn assign_into(&mut self, owner: &Path, key: &str, value: &Type, span: Span) {
         if let Path::Base((name, name_span)) = owner {
+            if self
+                .env
+                .enums
+                .iter()
+                .any(|e| e.name.as_ref() == name.as_str())
+            {
+                self.err(
+                    DukaSemanticError::AssignReadonlyValue(name.clone().into_boxed_str()),
+                    span,
+                );
+                return;
+            }
             self.record_global_write(name, *name_span);
         }
         if self.returns.collect_mode {
@@ -5204,10 +5218,7 @@ impl TypeCheckerCtx<'_> {
         }
         let recv = self.type_of_path(owner);
         if recv.is_readonly().is_some() {
-            self.err(
-                DukaSemanticError::AssignReadonlyValue(key.into()),
-                span,
-            );
+            self.err(DukaSemanticError::AssignReadonlyValue(key.into()), span);
             return;
         }
         if let Some((ty, owner_ty)) = self.class_member_owner(&recv, key) {
@@ -5238,14 +5249,14 @@ impl TypeCheckerCtx<'_> {
         let ckey = ConstValue::String(key.as_bytes().to_vec().into_boxed_slice());
         let entry = || (ckey.clone(), Box::new(value.clone()));
         let mut mt = None;
-        let mut fields = match recv {
-            Type::Rec(inner) => {
+        let mut fields = match &(recv).kind {
+            TypeKind::Recursive(inner) => {
                 let rec = recv.clone();
                 let written = self.record_after_write(inner, key, value, span, Some(&rec))?;
                 return Some(Type::Rec(Box::new(written)));
             }
-            Type::Table(None, None, _) => vec![entry()],
-            Type::TypeTable(fields, held) => {
+            TypeKind::Table(None, None, _) => vec![entry()],
+            TypeKind::Record(fields, held) => {
                 mt = held.clone();
                 let mut fields = fields.clone();
                 match fields.iter_mut().find(|(k, _)| *k == ckey) {
@@ -5258,19 +5269,19 @@ impl TypeCheckerCtx<'_> {
                                 Some(self_ty) => substitute_self(declared, self_ty),
                                 None => declared.clone(),
                             };
-                            match (&checked, value) {
-                                (Type::TypeTable(..), Type::TypeTable(..)) => {
+                            match (&checked.kind, &value.kind) {
+                                (TypeKind::Record(..), TypeKind::Record(..)) => {
                                     Box::new(self.merge_record(&checked, value))
                                 }
-                                (Type::Table(None, None, _) | Type::Any, _) => {
+                                (TypeKind::Table(None, None, _) | TypeKind::Any, _) => {
                                     Box::new(value.clone())
                                 }
-                                (declared, written) => {
-                                    if !self.accepts_value(declared, written, None) {
+                                _ => {
+                                    if !self.accepts_value(&checked, value, None) {
                                         self.err(
                                             DukaSemanticError::TypeMismatchEqual(
-                                                self.display_type(declared),
-                                                self.display_type(written),
+                                                self.display_type(&checked),
+                                                self.display_type(value),
                                             ),
                                             span,
                                         );
@@ -5294,13 +5305,13 @@ impl TypeCheckerCtx<'_> {
     /// merges a written record into the declared one, a declared member type
     /// wins over the write that disagrees with it
     fn merge_record(&self, declared: &Type, written: &Type) -> Type {
-        match (declared, written) {
-            (Type::TypeTable(declared, _), Type::TypeTable(written, _)) => {
+        match (&declared.kind, &written.kind) {
+            (TypeKind::Record(declared, _), TypeKind::Record(written, _)) => {
                 let mut fields = declared.clone();
                 for (key, value) in written {
-                    match fields.iter_mut().find(|(k, _)| k == key) {
+                    match fields.iter_mut().find(|(k, _)| *k == *key) {
                         Some(slot) => {
-                            *slot.1 = self.merge_record(&slot.1, value);
+                            *slot.1 = self.merge_record(&slot.1, &value);
                         }
                         None => fields.push((key.clone(), value.clone())),
                     }
@@ -5308,7 +5319,7 @@ impl TypeCheckerCtx<'_> {
                 Type::TypeTable(fields, None)
             }
             // an open table carries no information, the write refines it
-            (Type::Table(None, None, _) | Type::Any, _) => written.clone(),
+            (TypeKind::Table(None, None, _) | TypeKind::Any, _) => written.clone(),
             _ => declared.clone(),
         }
     }
@@ -5402,9 +5413,9 @@ impl TypeCheckerCtx<'_> {
     /// through a union: dig the signature out instead of losing it
     #[inline]
     fn as_function(ty: &Type) -> Option<FunctionType> {
-        match ty {
-            Type::Function(Some(ft)) => Some(ft.clone()),
-            Type::Union(ts) => ts.iter().find_map(Self::as_function),
+        match &(ty).kind {
+            TypeKind::Function(Some(ft)) => Some(ft.clone()),
+            TypeKind::Union(ts) => ts.iter().find_map(Self::as_function),
             _ => None,
         }
     }
@@ -5521,7 +5532,7 @@ impl TypeCheckerCtx<'_> {
         // The expected type has to *be* one of the constrained params (not
         // merely mention one inside a container) for the value to be checked
         // against that param's constraints.
-        let Type::Param(name) = expected else {
+        let TypeKind::Param(name) = &(expected).kind else {
             return false;
         };
         if !params.iter().any(|p| &**p == &**name) {
@@ -5536,23 +5547,23 @@ impl TypeCheckerCtx<'_> {
             .insert(name.clone(), actual.clone());
         let mut proved_false = false;
         for clause in where_clauses.iter() {
-            match clause {
+            match &(clause) {
                 WhereClause::Bound((n, _), bound, _) if n.as_str() == &**name => {
-                    let bound = self.resolve_type(bound);
+                    let bound = self.resolve_type(&bound);
                     if !mentions_param(&bound) && !self.accepts(&bound, actual) {
                         proved_false = true;
                     }
                 }
                 WhereClause::Concept(expr, _)
-                    if type_param_of_expr(expr).as_deref() == Some(name) =>
+                    if type_param_of_expr(&expr).as_deref() == Some(name) =>
                 {
                     let (ty, _) = self.resolve_type_and_constraints(&TypeDesc::Expr(expr.clone()));
                     if matches!(
-                        ty,
-                        Type::Literal(ConstValue::Bool(false))
-                            | Type::Literal(ConstValue::Nil)
-                            | Type::Nil
-                            | Type::Never
+                        &(ty).kind,
+                        TypeKind::Literal(ConstValue::Bool(false))
+                            | TypeKind::Literal(ConstValue::Nil)
+                            | TypeKind::Nil
+                            | TypeKind::Never
                     ) {
                         proved_false = true;
                     }
@@ -5581,12 +5592,12 @@ impl TypeCheckerCtx<'_> {
     ) -> Vec<Box<str>> {
         let mut held = vec![];
         for clause in constraints {
-            match clause {
+            match &(clause) {
                 WhereClause::Bound((name, _), bound, _) => {
                     let Some(actual) = solution.bindings.get(name.as_str()) else {
                         continue;
                     };
-                    let bound = self.resolve_type(bound);
+                    let bound = self.resolve_type(&bound);
                     if mentions_param(&bound) {
                         continue;
                     }
@@ -5620,11 +5631,11 @@ impl TypeCheckerCtx<'_> {
                         continue;
                     }
                     if matches!(
-                        ty,
-                        Type::Literal(ConstValue::Bool(false))
-                            | Type::Literal(ConstValue::Nil)
-                            | Type::Nil
-                            | Type::Never
+                        &(ty).kind,
+                        TypeKind::Literal(ConstValue::Bool(false))
+                            | TypeKind::Literal(ConstValue::Nil)
+                            | TypeKind::Nil
+                            | TypeKind::Never
                     ) {
                         let args = match &cond.0 {
                             NodeKind::Call(_, call_args) => {
@@ -5647,7 +5658,7 @@ impl TypeCheckerCtx<'_> {
                         continue;
                     }
 
-                    if let Some(name) = Self::concept_name(cond) {
+                    if let Some(name) = Self::concept_name(&cond) {
                         held.push(name.to_owned().into_boxed_str());
                     }
 
@@ -5656,8 +5667,8 @@ impl TypeCheckerCtx<'_> {
                     }
                 }
                 WhereClause::Bind(names, value, _) => {
-                    let ty = self.resolve_type(value);
-                    for bind in destructuring::bind(names, &ty) {
+                    let ty = self.resolve_type(&value);
+                    for bind in destructuring::bind(&names, &ty) {
                         if let destructuring::Bind::Named(name, found) = bind {
                             self.scopes
                                 .types
@@ -5770,7 +5781,7 @@ impl TypeCheckerCtx<'_> {
                 .insert(n.clone(), ty.clone());
         }
         for clause in rules.where_clauses.iter() {
-            match clause {
+            match &(clause) {
                 WhereMeta::Bound { var, ty } => {
                     // the same check the `where U: Point` of a file does
                     let Some(actual) = solution.bindings.get(*var) else {
@@ -5796,7 +5807,7 @@ impl TypeCheckerCtx<'_> {
                     // a type-level binding: the value is read here, with the
                     // call's variables solved, so `bind(R: Select(P, T))` sees
                     // the pattern the caller actually passed
-                    let ty = self.resolve_type(&Self::doc_type_desc(ty, call_span));
+                    let ty = self.resolve_type(&Self::doc_type_desc(&ty, call_span));
                     self.scopes
                         .types
                         .last_mut()
@@ -5825,11 +5836,11 @@ impl TypeCheckerCtx<'_> {
                         continue;
                     }
                     if matches!(
-                        ty,
-                        Type::Literal(ConstValue::Bool(false))
-                            | Type::Literal(ConstValue::Nil)
-                            | Type::Nil
-                            | Type::Never
+                        &(ty).kind,
+                        TypeKind::Literal(ConstValue::Bool(false))
+                            | TypeKind::Literal(ConstValue::Nil)
+                            | TypeKind::Nil
+                            | TypeKind::Never
                     ) {
                         self.err(
                             DukaSemanticError::WhereNamedConceptFailed(
@@ -5909,16 +5920,15 @@ impl TypeCheckerCtx<'_> {
     /// A `DocType` as the type expression it was written as, so the evaluator
     /// that runs `type function` bodies can read it.
     fn doc_type_desc(ty: &DocType, span: Span) -> TypeDesc {
-        match ty {
+        match &(ty) {
             DocType::Base(t) => TypeDesc::from_type(t.clone()),
             DocType::StringLiteral(s) => TypeDesc::Pure(Type::Literal(ConstValue::String(
                 s.as_bytes().to_vec().into_boxed_slice(),
             ))),
             DocType::Param(name) => TypeDesc::Named((*name).into(), span),
-            DocType::UserData(name) => TypeDesc::Pure(Type::UserData {
-                name: (*name).into(),
-                mt: None,
-            }),
+            DocType::UserData(name) => {
+                TypeDesc::Pure(Type::UserData((*name).into(), None))
+            }
             DocType::Named(name, args) => {
                 // a called type function is an expression, not a generic
                 // constructor: the evaluator reaches it through a call node
@@ -5941,7 +5951,7 @@ impl TypeCheckerCtx<'_> {
                 v.map(|v| Box::new(Self::doc_type_desc(v, span))),
             ),
             DocType::Bytes => TypeDesc::Pure(Type::String),
-            other => TypeDesc::from_type(other.clone().into_type_with(&|_, _| None)),
+            other => TypeDesc::from_type((*other).clone().into_type_with(&|_, _| None)),
         }
     }
 
@@ -5999,7 +6009,7 @@ impl TypeCheckerCtx<'_> {
         let mut element_facts = vec![];
         let mut facts = vec![];
         for item in items {
-            match item {
+            match &(item) {
                 Truth::Call(span, settles) => {
                     for (pending_span, c) in &self.tables.pending {
                         if pending_span.start.at_char < span.start.at_char
@@ -6007,7 +6017,7 @@ impl TypeCheckerCtx<'_> {
                         {
                             continue;
                         }
-                        facts.extend(if settles { Some(c.clone()) } else { negate(c) });
+                        facts.extend(if *settles { Some(c.clone()) } else { negate(c) });
                     }
                 }
                 Truth::Const(name, value, is_equal) => {
@@ -6020,15 +6030,15 @@ impl TypeCheckerCtx<'_> {
                     // `nil` is not a literal type here: the union of a nilable
                     // annotation holds `Type::Nil` itself, and `x == nil` has to
                     // remove that member rather than a singleton that spells it
-                    let ty = if value == ConstValue::Nil {
+                    let ty = if *value == ConstValue::Nil {
                         Type::Nil
                     } else {
-                        Type::Literal(value)
+                        Type::Literal(value.clone())
                     };
-                    facts.push(if is_equal {
-                        Constraint::Is(Subject::Local(name), ty)
+                    facts.push(if *is_equal {
+                        Constraint::Is(Subject::Local(name.clone()), ty)
                     } else {
-                        Constraint::IsNot(Subject::Local(name), ty)
+                        Constraint::IsNot(Subject::Local(name.clone()), ty)
                     });
                 }
                 Truth::Element(name, steps, value, is_equal) => {
@@ -6037,11 +6047,11 @@ impl TypeCheckerCtx<'_> {
                         .fact(&name)
                         .filter(|f| self.accepts(&declared, f))
                         .unwrap_or(declared);
-                    if let Some(narrowed) = narrow_by_path(&current, &steps, &value, is_equal)
+                    if let Some(narrowed) = narrow_by_path(&current, &steps, &value, *is_equal)
                         && narrowed != Type::Never
                         && narrowed != current
                     {
-                        element_facts.push(Constraint::Is(Subject::Local(name), narrowed));
+                        element_facts.push(Constraint::Is(Subject::Local(name.clone()), narrowed));
                     }
                 }
                 Truth::Variant(name, variant, is_equal) => {
@@ -6049,23 +6059,23 @@ impl TypeCheckerCtx<'_> {
                         continue;
                     }
                     let declared = self.declared_type(&name).unwrap_or(Type::Any);
-                    if let Type::Enum {
+                    if let TypeKind::Enum {
                         id,
                         name: en,
                         args,
                         module,
                         ..
-                    } = declared
+                    } = &(declared).kind
                     {
                         facts.push(Constraint::Is(
-                            Subject::Local(name),
-                            Type::Enum {
-                                id,
-                                name: en,
-                                args,
-                                module,
-                                variant: Some(variant),
-                            },
+                            Subject::Local(name.clone()),
+                            Type::new(TypeKind::Enum {
+                                id: *id,
+                                name: en.clone(),
+                                args: args.clone(),
+                                module: module.clone(),
+                                variant: Some(variant.clone()),
+                            }),
                         ));
                     }
                 }
@@ -6075,9 +6085,9 @@ impl TypeCheckerCtx<'_> {
                         .fact(&name)
                         .filter(|f| self.accepts(&declared, f))
                         .unwrap_or(declared);
-                    let narrowed = narrow_by_typeof(&current, kind.as_ref(), is_equal);
+                    let narrowed = narrow_by_typeof(&current, kind.as_ref(), *is_equal);
                     if narrowed != Type::Never && narrowed != current {
-                        facts.push(Constraint::Is(Subject::Local(name), narrowed));
+                        facts.push(Constraint::Is(Subject::Local(name.clone()), narrowed));
                     }
                 }
                 Truth::Compare(name, cmp, value) => {
@@ -6086,9 +6096,9 @@ impl TypeCheckerCtx<'_> {
                         .fact(&name)
                         .filter(|f| self.accepts(&declared, f))
                         .unwrap_or(declared);
-                    let narrowed = narrow_by_cmp(&current, cmp, &value);
+                    let narrowed = narrow_by_cmp(&current, *cmp, &value);
                     if narrowed != Type::Never && narrowed != current {
-                        facts.push(Constraint::Is(Subject::Local(name), narrowed));
+                        facts.push(Constraint::Is(Subject::Local(name.clone()), narrowed));
                     }
                 }
             }
@@ -6109,12 +6119,11 @@ impl TypeCheckerCtx<'_> {
                 // `any` is the escape hatch and an empty literal says nothing
                 // about its elements yet; everything else -- `unknown` and
                 // `nil` included -- is what the parameter has to take
-                || matches!(
-                    actual,
-                    Type::Any
-                        | Type::Array(None)
-                        | Type::Table(None, None, None)
-                        | Type::TypeTable(..)
+                || matches!( &(actual).kind,
+                    TypeKind::Any
+                        | TypeKind::Array(None)
+                        | TypeKind::Table(None, None, None)
+                        | TypeKind::Record(..)
                 )
             {
                 continue;
@@ -6451,15 +6460,9 @@ impl TypeCheckerCtx<'_> {
             &mut solver,
             call_span,
         );
-        // An explicit type argument does not excuse the value written beside it.
-        // Without one the call is read the way inference reads it, which leaves
-        // what the arguments widen to alone.
-        let explicit = !given.is_empty();
         let solution = solver.solve(given, call_span);
         self.report_solution(solution);
-        if explicit {
-            self.check_generic_args(&ft.params, &actuals, args, solution);
-        }
+        self.check_generic_args(&ft.params, &actuals, args, solution);
         // A member reached through a value has no declaration beside its
         // signature, so the solved variables are read off the signature itself.
         // That is what lets a hover on `push` say what `T` was this time.
@@ -6493,7 +6496,7 @@ impl TypeCheckerCtx<'_> {
             ccallish::SPAWN => {
                 if let Some(arg) = args.first() {
                     let ty = self.infer_expr(arg);
-                    if !matches!(ty, Type::Function(..) | Type::Any) {
+                    if !matches!(&(ty).kind, TypeKind::Function(..) | TypeKind::Any) {
                         self.err(
                             DukaSemanticError::TypeMismatchArg(
                                 "a function".to_owned(),
@@ -6508,7 +6511,7 @@ impl TypeCheckerCtx<'_> {
             ccallish::GO => {
                 if let Some(arg) = args.first() {
                     let ty = self.infer_expr(arg);
-                    if !matches!(ty, Type::Coroutine | Type::Any) {
+                    if !matches!(&(ty).kind, TypeKind::Coroutine | TypeKind::Any) {
                         self.err(
                             DukaSemanticError::TypeMismatchArg(
                                 "a coroutine".to_owned(),
@@ -6567,9 +6570,9 @@ impl TypeCheckerCtx<'_> {
         // `B(...)` -- which does contain the name, but the callee expression
         // hands over only its own token, which is the one after the arguments.
         let call_span = call_span.cover(path.get_span());
-        match path {
+        match &(path) {
             Path::Base((name, span)) => {
-                let sig = self.lookup_type(name)?;
+                let sig = self.lookup_type(&name)?;
                 // a call through `unknown` cannot read a signature off it, and
                 // what comes back is unknown too rather than `any`
                 if sig == Type::Unknown {
@@ -6818,7 +6821,7 @@ impl TypeCheckerCtx<'_> {
             Path::Chain(receiver, PathSuffix::Colon((mname, mspan))) => {
                 let (mname, mspan) = (String::from(mname), *mspan);
                 self.member_call(
-                    receiver,
+                    &receiver,
                     &mname,
                     mspan,
                     call_span,
@@ -6833,7 +6836,7 @@ impl TypeCheckerCtx<'_> {
             Path::Chain(receiver, PathSuffix::Dot((name, name_span))) => {
                 let (name, name_span) = (String::from(name), *name_span);
                 if name == csugar::NEW_FUNC
-                    && let Some(obj) = self.receiver_object(receiver)
+                    && let Some(obj) = self.receiver_object(&receiver)
                     && self
                         .object_class(&obj)
                         .is_some_and(|c| c.type_params.is_empty())
@@ -6853,7 +6856,7 @@ impl TypeCheckerCtx<'_> {
                     return Some((vec![obj], None));
                 }
                 self.member_call(
-                    receiver,
+                    &receiver,
                     &name,
                     name_span,
                     call_span,
@@ -6866,7 +6869,7 @@ impl TypeCheckerCtx<'_> {
             }
 
             Path::Expr(callee) => {
-                let Type::Function(Some(ft)) = self.infer_expr(callee) else {
+                let TypeKind::Function(Some(ft)) = &(self.infer_expr(&callee)).kind else {
                     return None;
                 };
                 self.merge_callee_fn_effects(&ft, callee.1);
@@ -6886,7 +6889,7 @@ impl TypeCheckerCtx<'_> {
                     return Some(multi);
                 }
                 self.check_args(&ft.params, &arg_types, args, call_span);
-                Some((ft.returns.into_vec(), ft.return_var_arg))
+                Some((ft.returns.clone().into_vec(), ft.return_var_arg.clone()))
             }
 
             _ => None, // FIXME,
@@ -6914,9 +6917,9 @@ impl TypeCheckerCtx<'_> {
             self.merge_callee_fn_effects(&m.sig, name_span);
             // a method of a class in another module is recorded against that
             // module's table, which is where its `ObjectType` lives
-            if let Type::Object {
+            if let TypeKind::Object {
                 id, module: None, ..
-            } = &obj
+            } = &(obj).kind
             {
                 self.tables.links.push(MethodLink {
                     call_span,
@@ -6951,8 +6954,8 @@ impl TypeCheckerCtx<'_> {
             return Some((vec![Type::Unknown], None));
         }
 
-        let bang_missing = match &recv {
-            Type::UserData { name: ud, mt } if ud.as_ref() == ctype::BANG_TRAIT => !mt
+        let bang_missing = match &(recv).kind {
+            TypeKind::UserData { name: ud, mt } if ud.as_ref() == ctype::BANG_TRAIT => !mt
                 .as_deref()
                 .is_some_and(|m| type_table_member(m, name).is_some()),
             _ => false,
@@ -6983,8 +6986,8 @@ impl TypeCheckerCtx<'_> {
         //
         // A table method written `function(Self, ...)` is the same shape: `:`
         // hands it the table, so the `Self` parameter is the receiver.
-        let static_method = match &recv {
-            Type::UserData { name: ud, .. } => {
+        let static_method = match &(recv).kind {
+            TypeKind::UserData { name: ud, .. } => {
                 self.env.userdata_types.get(ud.as_ref()).is_some_and(|ms| {
                     ms.iter()
                         .any(|(m, _, is_static)| m.as_ref() == name && *is_static)
@@ -6995,7 +6998,9 @@ impl TypeCheckerCtx<'_> {
         let table_receiver = !receiver_written
             && recv.rec_inner().is_some()
             && ft.params.first().is_some_and(|p| p == &recv);
-        let ft = if (!receiver_written && matches!(recv, Type::UserData { .. }) && !static_method)
+        let ft = if (!receiver_written
+            && matches!(&(recv).kind, TypeKind::UserData { .. })
+            && !static_method)
             || table_receiver
         {
             FunctionType {
@@ -7006,7 +7011,9 @@ impl TypeCheckerCtx<'_> {
             ft
         };
         self.check_call_arity(&ft, arg_types.len(), args_var_arg.is_some(), call_span);
-        self.check_args(&ft.params, arg_types, args, call_span);
+        if ft.type_vars.is_empty() {
+            self.check_args(&ft.params, arg_types, args, call_span);
+        }
         // A member that declares type parameters is solved for like any other
         // call: `array.pop` answers the element type of the array it was given.
         if let Some(multi) = self.solve_signature(
@@ -7078,23 +7085,11 @@ impl TypeCheckerCtx<'_> {
 
 /// What a generic signature declared: the variables it solves for, and the
 /// `where` list that says what the solution has to satisfy.
-///
-/// Both halves travel together because they are only useful together. The
-/// variables are solved at the call site, and the obligations that were left
-/// over from the declaration can only be discharged once the solution is known,
-/// which needs the clauses that produced them.
 #[derive(Debug, Clone)]
 struct GenericDecl {
     params: Box<[TypeParam]>,
     constraints: Box<[WhereClause]>,
-    /// The postcondition as written, read at each call while the type parameters
-    /// still have their names -- the solution is a separate question, answered
-    /// by `apply_ensure`.
     ensure: Option<Box<Expr>>,
-    /// The returns as written. A generic return is a call-time answer -- the
-    /// annotation may name a `where` binding or call a type function with the
-    /// variables the call solved -- so the call reads this instead of the
-    /// declaration's approximation.
     returns: Option<ReturnAnnotation>,
 }
 
@@ -7110,6 +7105,7 @@ impl std::ops::Deref for GenericDecl {
 /// A prefix that cannot be written, so a `where U: Point` cannot shadow a
 /// parameter the program actually declared. `Type::Param` already reserves a
 /// prefix for its own placeholders, so the two cannot collide either.
+#[inline(always)]
 fn bound_key(param: &str) -> String {
     format!("{BOUND_PARAM_PREFIX}{param}")
 }
@@ -7137,20 +7133,17 @@ fn type_param_of_expr(expr: &Expr) -> Option<Box<str>> {
 }
 
 fn type_desc_first_param(td: &TypeDesc) -> Option<&str> {
-    match td {
-        TypeDesc::Named(name, _) => Some(name),
-        TypeDesc::Pure(Type::Param(name)) => Some(name),
+    match &(td) {
+        TypeDesc::Named(name, _) => Some(&name),
+        TypeDesc::Pure(DukaType {
+            kind: TypeKind::Param(name),
+            ..
+        }) => Some(&name),
         _ => None,
     }
 }
 
 /// Whether a concept names one of these type parameters.
-///
-/// A bare name in a type position can only appear as a `TypeLit`, so that is the
-/// one place a parameter can hide. The walk is over the whole expression because
-/// a concept can nest a record or a call inside itself, and it looks at the
-/// concept rather than at its answer: `T == int` answers `false`, which says
-/// nothing about whether `T` was still undecided.
 fn type_expr_names_type_param(expr: &Expr, params: &[Box<str>]) -> bool {
     struct Walk<'a>(&'a [Box<str>], bool);
     impl Visitor for Walk<'_> {
@@ -7167,13 +7160,6 @@ fn type_expr_names_type_param(expr: &Expr, params: &[Box<str>]) -> bool {
 
 fn type_desc_names_any(td: &TypeDesc, params: &[Box<str>]) -> bool {
     /// Looks for one of the type parameters among the names a type holds.
-    ///
-    /// It reads the names the walk hands out rather than listing the children by
-    /// hand, so a type written as an expression is searched like any other. Before,
-    /// a concept mentioning a parameter through `F(T)` was not seen as mentioning
-    /// one at all -- the child list had no expression in it -- so the concept was
-    /// answered as though it were about nothing, and a bound that only held
-    /// because of it went unrecorded.
     struct Walk<'a>(&'a [Box<str>], bool);
     impl Visitor for Walk<'_> {
         fn visit_type_name(&mut self, name: &str, _span: &Span) {
@@ -7190,24 +7176,24 @@ fn type_desc_names_any(td: &TypeDesc, params: &[Box<str>]) -> bool {
 /// Whether a type still mentions a type variable, which only happens inside a
 /// generic body where the variable is bound at the call site
 fn mentions_param(ty: &Type) -> bool {
-    match ty {
-        Type::Param(_) | Type::Var(_) => true,
-        Type::Array(inner) => inner.as_deref().is_some_and(mentions_param),
-        Type::Table(k, v, mt) => {
+    match &(ty).kind {
+        TypeKind::Param(_) | TypeKind::Var(_) => true,
+        TypeKind::Array(inner) => inner.as_deref().is_some_and(mentions_param),
+        TypeKind::Table(k, v, mt) => {
             k.as_deref().is_some_and(mentions_param)
                 || v.as_deref().is_some_and(mentions_param)
                 || mt.as_deref().is_some_and(mentions_param)
         }
-        Type::Union(ts) => ts.iter().any(mentions_param),
-        Type::TypeTuple(ts, rest) => ts.iter().chain(rest.as_deref()).any(mentions_param),
-        Type::TypeTable(fields, _) => fields.iter().any(|(_, t)| mentions_param(t)),
-        Type::Object { args, .. } => args.iter().any(mentions_param),
-        Type::Function(Some(ft)) => ft
+        TypeKind::Union(ts) => ts.iter().any(mentions_param),
+        TypeKind::Tuple(ts, rest) => ts.iter().chain(rest.as_deref()).any(mentions_param),
+        TypeKind::Record(fields, _) => fields.iter().any(|(_, t)| mentions_param(t)),
+        TypeKind::Object { args, .. } => args.iter().any(mentions_param),
+        TypeKind::Function(Some(ft)) => ft
             .params
             .iter()
             .chain(ft.returns.iter())
             .any(mentions_param),
-        Type::Rec(inner) => mentions_param(inner),
+        TypeKind::Recursive(inner) => mentions_param(inner),
         _ => false,
     }
 }
@@ -7215,20 +7201,20 @@ fn mentions_param(ty: &Type) -> bool {
 /// The type variable a parameter is written as, if it is one; `x: C` arrives
 /// as `C?` because a written annotation is nilable by default.
 fn param_of(ty: &Type) -> Option<&Box<str>> {
-    match ty {
-        Type::Param(name) => Some(name),
-        Type::Union(us) => us.iter().find_map(param_of),
+    match &(ty).kind {
+        TypeKind::Param(name) => Some(name),
+        TypeKind::Union(us) => us.iter().find_map(param_of),
         _ => None,
     }
 }
 
 fn type_table_member(ty: &Type, name: &str) -> Option<Type> {
-    match ty {
-        Type::TypeTable(fields, _) => fields.iter().find_map(|(key, value)| match key {
+    match &(ty).kind {
+        TypeKind::Record(fields, _) => fields.iter().find_map(|(key, value)| match key {
             ConstValue::String(key) if key.as_ref() == name.as_bytes() => Some((**value).clone()),
             _ => None,
         }),
-        Type::Union(items) => items.iter().find_map(|item| type_table_member(item, name)),
+        TypeKind::Union(items) => items.iter().find_map(|item| type_table_member(item, name)),
         _ => None,
     }
 }
@@ -7320,42 +7306,45 @@ fn argument_count(n: usize) -> String {
 }
 
 pub(crate) fn substitute_params(ty: &Type, subst: &HashMap<Box<str>, Type>) -> Type {
-    match ty {
-        Type::TypeTable(t, mt) => Type::TypeTable(
+    match &(ty).kind {
+        TypeKind::Record(t, mt) => Type::TypeTable(
             t.iter()
                 .map(|(k, v)| (k.clone(), Box::new(substitute_params(v, subst))))
                 .collect(),
             mt.as_ref().map(|m| Box::new(substitute_params(m, subst))),
         ),
-        Type::TypeTuple(v, rest) => Type::TypeTuple(
+        TypeKind::Tuple(v, rest) => Type::TypeTuple(
             v.iter().map(|t| substitute_params(t, subst)).collect(),
             rest.clone(),
         ),
         //Type::TypeTable()
-        Type::Param(name) => subst
+        TypeKind::Param(name) => subst
             .get(name)
             .cloned()
             .unwrap_or_else(|| Type::Param(name.clone())),
-        Type::Array(Some(inner)) => Type::Array(Some(Box::new(substitute_params(inner, subst)))),
-        Type::Array(None) => Type::Array(None),
-        Type::Table(k, v, mt) => Type::Table(
+        TypeKind::Array(Some(inner)) => {
+            Type::Array(Some(Box::new(substitute_params(inner, subst))))
+        }
+        TypeKind::Array(None) => Type::Array(None),
+        TypeKind::Table(k, v, mt) => Type::Table(
             k.as_deref().map(|k| Box::new(substitute_params(k, subst))),
             v.as_deref().map(|v| Box::new(substitute_params(v, subst))),
             mt.as_deref().map(|m| Box::new(substitute_params(m, subst))),
         ),
-        Type::Union(ts) => {
+        TypeKind::Union(ts) => {
             // a `T | nil` whose `T` solved to `X | nil` is one `X | nil`
             let mut flat: Vec<Type> = vec![];
             for t in ts.iter() {
-                match substitute_params(t, subst) {
-                    Type::Union(inner) => {
-                        for member in inner.into_vec() {
+                match &(substitute_params(t, subst)).kind {
+                    TypeKind::Union(inner) => {
+                        for member in inner.clone().into_vec() {
                             if !flat.contains(&member) {
                                 flat.push(member);
                             }
                         }
                     }
                     other => {
+                        let other = DukaType::new(other.clone());
                         if !flat.contains(&other) {
                             flat.push(other);
                         }
@@ -7364,35 +7353,35 @@ pub(crate) fn substitute_params(ty: &Type, subst: &HashMap<Box<str>, Type>) -> T
             }
             Type::from_union_kept(flat)
         }
-        Type::Object {
+        TypeKind::Object {
             id,
             name,
             base,
             args,
             module,
             mt,
-        } => Type::Object {
+        } => Type::new(TypeKind::Object {
             id: *id,
             name: name.clone(),
             base: *base,
             args: args.iter().map(|t| substitute_params(t, subst)).collect(),
             module: module.clone(),
             mt: mt.as_deref().map(|m| Box::new(substitute_params(m, subst))),
-        },
-        Type::Enum {
+        }),
+        TypeKind::Enum {
             id,
             name,
             args,
             module,
             variant,
-        } => Type::Enum {
+        } => Type::new(TypeKind::Enum {
             id: *id,
             name: name.clone(),
             args: args.iter().map(|t| substitute_params(t, subst)).collect(),
             module: module.clone(),
             variant: variant.clone(),
-        },
-        Type::Function(Some(ft)) => Type::Function(Some(FunctionType {
+        }),
+        TypeKind::Function(Some(ft)) => Type::Function(Some(FunctionType {
             params: ft
                 .params
                 .iter()
@@ -7415,8 +7404,8 @@ pub(crate) fn substitute_params(ty: &Type, subst: &HashMap<Box<str>, Type>) -> T
             decl: ft.decl.clone(),
             effects: ft.effects,
         })),
-        Type::Rec(inner) => Type::Rec(Box::new(substitute_params(inner, subst))),
-        other => other.clone(),
+        TypeKind::Recursive(inner) => Type::Rec(Box::new(substitute_params(inner, subst))),
+        other => DukaType::new(other.clone()),
     }
 }
 
@@ -7426,8 +7415,8 @@ pub(crate) fn substitute_params(ty: &Type, subst: &HashMap<Box<str>, Type>) -> T
 pub(crate) fn resolve_self_in_sig(sig: &FunctionType, self_ty: &Type) -> FunctionType {
     let mut subst = HashMap::new();
     subst.insert(self_marker(), self_ty.clone());
-    match substitute_back_edges(&Type::Function(Some(sig.clone())), &subst) {
-        Type::Function(Some(ft)) => ft,
+    match &(substitute_back_edges(&Type::Function(Some(sig.clone())), &subst)).kind {
+        TypeKind::Function(Some(ft)) => ft.clone(),
         _ => sig.clone(),
     }
 }
@@ -7438,27 +7427,27 @@ pub(crate) fn resolve_self_in_sig(sig: &FunctionType, self_ty: &Type) -> Functio
 /// would deepen the type instead of answering with the same recursive type,
 /// which is what `LList(int)[1][1]` should be.
 pub(crate) fn substitute_back_edges(ty: &Type, subst: &HashMap<Box<str>, Type>) -> Type {
-    match ty {
-        Type::TypeTable(t, mt) => Type::TypeTable(
+    match &(ty).kind {
+        TypeKind::Record(t, mt) => Type::TypeTable(
             t.iter()
                 .map(|(k, v)| (k.clone(), Box::new(substitute_back_edges(v, subst))))
                 .collect(),
             mt.as_ref()
                 .map(|m| Box::new(substitute_back_edges(m, subst))),
         ),
-        Type::TypeTuple(v, rest) => Type::TypeTuple(
+        TypeKind::Tuple(v, rest) => Type::TypeTuple(
             v.iter().map(|t| substitute_back_edges(t, subst)).collect(),
             rest.clone(),
         ),
-        Type::Param(name) => subst
+        TypeKind::Param(name) => subst
             .get(name)
             .cloned()
             .unwrap_or_else(|| Type::Param(name.clone())),
-        Type::Array(Some(inner)) => {
+        TypeKind::Array(Some(inner)) => {
             Type::Array(Some(Box::new(substitute_back_edges(inner, subst))))
         }
-        Type::Array(None) => Type::Array(None),
-        Type::Table(k, v, mt) => Type::Table(
+        TypeKind::Array(None) => Type::Array(None),
+        TypeKind::Table(k, v, mt) => Type::Table(
             k.as_deref()
                 .map(|k| Box::new(substitute_back_edges(k, subst))),
             v.as_deref()
@@ -7466,17 +7455,17 @@ pub(crate) fn substitute_back_edges(ty: &Type, subst: &HashMap<Box<str>, Type>) 
             mt.as_deref()
                 .map(|m| Box::new(substitute_back_edges(m, subst))),
         ),
-        Type::Union(ts) => {
+        TypeKind::Union(ts) => {
             Type::Union(ts.iter().map(|t| substitute_back_edges(t, subst)).collect())
         }
-        Type::Object {
+        TypeKind::Object {
             id,
             name,
             base,
             args,
             module,
             mt,
-        } => Type::Object {
+        } => Type::new(TypeKind::Object {
             id: *id,
             name: name.clone(),
             base: *base,
@@ -7488,8 +7477,8 @@ pub(crate) fn substitute_back_edges(ty: &Type, subst: &HashMap<Box<str>, Type>) 
             mt: mt
                 .as_deref()
                 .map(|m| Box::new(substitute_back_edges(m, subst))),
-        },
-        Type::Function(Some(ft)) => Type::Function(Some(FunctionType {
+        }),
+        TypeKind::Function(Some(ft)) => Type::Function(Some(FunctionType {
             params: ft
                 .params
                 .iter()
@@ -7512,7 +7501,7 @@ pub(crate) fn substitute_back_edges(ty: &Type, subst: &HashMap<Box<str>, Type>) 
             decl: ft.decl.clone(),
             effects: ft.effects,
         })),
-        other => other.clone(),
+        other => DukaType::new(other.clone()),
     }
 }
 
@@ -7682,21 +7671,21 @@ fn typeof_comparison(call: &Expr, literal: &Expr) -> Option<(Box<str>, Box<str>)
 /// What a `typeof` test leaves of a value's type: the members of that kind when
 /// equality holds, and the rest when it fails.
 fn narrow_by_typeof(current: &Type, kind: &str, is_equal: bool) -> Type {
-    let members: Vec<Type> = match current {
-        Type::Union(us) => us.to_vec(),
-        other => vec![other.clone()],
+    let members: Vec<Type> = match &(current).kind {
+        TypeKind::Union(us) => us.to_vec(),
+        other => vec![DukaType::new(other.clone())],
     };
     let kept: Vec<Type> = members
         .into_iter()
-        .filter_map(|member| match member {
+        .filter_map(|member| match &(member).kind {
             // nothing is known about these, so a kind test does not settle them
-            Type::Any | Type::Param(_) | Type::Never => Some(member),
+            TypeKind::Any | TypeKind::Param(_) | TypeKind::Never => Some(member),
             // `typeof(x) == "int"` on `unknown` is what turns an `unknown`
             // into an `int`: the test is the only thing that names it, so a
-            // match is a narrowing to the type the kind stands for
-            Type::Unknown if is_equal => typeof_kind_type(kind),
-            Type::Unknown => Some(Type::Unknown),
-            other => (member_matches_typeof(&other, kind) == is_equal).then_some(other),
+            // match &(is a narrowing to the type the kind stands for
+            TypeKind::Unknown if is_equal => typeof_kind_type(kind),
+            TypeKind::Unknown => Some(Type::Unknown),
+            _ => (member_matches_typeof(&member, kind) == is_equal).then_some(member),
         })
         .collect();
     Type::from_union_kept(kept)
@@ -7706,13 +7695,13 @@ fn narrow_by_typeof(current: &Type, kind: &str, is_equal: bool) -> Type {
 /// hatch, the top, an unresolved type parameter and a union may all be a
 /// function at runtime, so none of them is called "not callable".
 fn callable_shape_unknown(ty: &Type) -> bool {
-    match ty {
-        Type::Any
-        | Type::Unknown
-        | Type::Param(_)
-        | Type::Never
-        | Type::Union(_)
-        | Type::Rec(_) => true,
+    match &(ty).kind {
+        TypeKind::Any
+        | TypeKind::Unknown
+        | TypeKind::Param(_)
+        | TypeKind::Never
+        | TypeKind::Union(_)
+        | TypeKind::Recursive(_) => true,
         _ => false,
     }
 }
@@ -7725,13 +7714,17 @@ fn callable_shape_unknown(ty: &Type) -> bool {
 /// so. `any`, an unresolved type parameter and a union are left as `any`: the
 /// checker does not know enough about them to call the expression wrong.
 fn operator_fallback(types: &[&Type]) -> Type {
-    let opaque = types.iter().any(|t| match t {
+    let opaque = types.iter().any(|t| match &t.kind {
         // `Never` is not a value an operand can have: it comes from a call the
         // checker could not resolve, and treating it as a concrete type would
         // make the next line complain about a name that is simply still being
         // defined (a recursive function reads every use before its own
         // declaration is walked).
-        Type::Any | Type::Param(_) | Type::Union(_) | Type::Unknown | Type::Never => true,
+        TypeKind::Any
+        | TypeKind::Param(_)
+        | TypeKind::Union(_)
+        | TypeKind::Unknown
+        | TypeKind::Never => true,
         _ => false,
     });
     if opaque { Type::Any } else { Type::Unknown }
@@ -7754,12 +7747,14 @@ fn const_value_of(e: &Expr) -> Option<ConstValue> {
 }
 
 fn type_has_pattern(ty: &Type) -> bool {
-    match ty {
-        Type::Pattern(_) => true,
-        Type::Array(Some(inner)) => type_has_pattern(inner),
-        Type::TypeTable(fields, _) => fields.iter().any(|(_, v)| type_has_pattern(v)),
-        Type::Union(us) => us.iter().any(type_has_pattern),
-        Type::TypeTuple(items, rest) => {
+    if ty.pattern_mark().is_some() {
+        return true;
+    }
+    match &(ty).kind {
+        TypeKind::Array(Some(inner)) => type_has_pattern(inner),
+        TypeKind::Record(fields, _) => fields.iter().any(|(_, v)| type_has_pattern(v)),
+        TypeKind::Union(us) => us.iter().any(type_has_pattern),
+        TypeKind::Tuple(items, rest) => {
             items.iter().any(type_has_pattern) || rest.as_deref().is_some_and(type_has_pattern)
         }
         _ => false,
@@ -7808,10 +7803,16 @@ fn affine_pattern(
     left_cv: Option<&ConstValue>,
     right_cv: Option<&ConstValue>,
 ) -> Option<Type> {
-    let (pat, cv, on_left) = match (left, right, left_cv, right_cv) {
-        (Type::Pattern(p), _, _, Some(cv)) => (p, cv, false),
-        (_, Type::Pattern(p), Some(cv), _) => (p, cv, true),
-        _ => return None,
+    let (pat, cv, on_left) = if let Some(p) = left.pattern()
+        && let Some(cv) = right_cv
+    {
+        (p, cv, false)
+    } else if let Some(p) = right.pattern()
+        && let Some(cv) = left_cv
+    {
+        (p, cv, true)
+    } else {
+        return None;
     };
     let linear = match cv {
         ConstValue::Int(c) => match (&pat.pred, op, on_left) {
@@ -7857,7 +7858,7 @@ fn affine_pattern(
         },
         _ => return None,
     };
-    apply_pattern_linear(pat, base, linear)
+    apply_pattern_linear(&pat, base, linear)
 }
 
 fn negate_pattern(pat: &Pattern) -> Option<Type> {
@@ -7874,8 +7875,8 @@ fn negate_pattern(pat: &Pattern) -> Option<Type> {
 
 fn pattern_check_actual(expr: Option<&Expr>, inferred: &Type) -> Option<Type> {
     let Node(kind, _) = expr?;
-    match (kind, inferred) {
-        (NodeKind::Array(items), Type::TypeTuple(elems, rest)) => {
+    match (kind, &inferred.kind) {
+        (NodeKind::Array(items), TypeKind::Tuple(elems, rest)) => {
             let checked = items
                 .iter()
                 .zip(elems)
@@ -7883,7 +7884,7 @@ fn pattern_check_actual(expr: Option<&Expr>, inferred: &Type) -> Option<Type> {
                 .collect();
             Some(Type::TypeTuple(checked, rest.clone()))
         }
-        (NodeKind::Table(fields), Type::TypeTable(tys, mt)) => {
+        (NodeKind::Table(fields), TypeKind::Record(tys, mt)) => {
             let checked: Vec<_> = tys
                 .iter()
                 .map(|(k, ty)| {
@@ -7915,7 +7916,7 @@ fn typeof_kind_type(kind: &str) -> Option<Type> {
         "string" => Some(Type::String),
         "int" => Some(Type::Int),
         "float" => Some(Type::Float),
-        "number" => Some(Type::Int | Type::Float),
+        "number" => Some(Type::Union([Type::Int, Type::Float].into())),
         "bool" | "boolean" => Some(Type::Bool),
         "function" => Some(Type::Function(None)),
         "coroutine" => Some(Type::Coroutine),
@@ -7928,28 +7929,37 @@ fn typeof_kind_type(kind: &str) -> Option<Type> {
 /// Whether a value of this type answers `typeof` with `kind`.
 fn member_matches_typeof(t: &Type, kind: &str) -> bool {
     match kind {
-        "nil" => matches!(t, Type::Nil),
-        "string" => matches!(t, Type::String | Type::Literal(ConstValue::String(..))),
-        "int" => matches!(t, Type::Int | Type::Literal(ConstValue::Int(..))),
-        "float" | "number" => matches!(
-            t,
-            Type::Float
-                | Type::Int
-                | Type::Literal(ConstValue::Float(..))
-                | Type::Literal(ConstValue::Int(..))
+        "nil" => matches!(&(t).kind, TypeKind::Nil),
+        "string" => matches!(
+            &(t).kind,
+            TypeKind::String | TypeKind::Literal(ConstValue::String(..))
         ),
-        "bool" | "boolean" => matches!(t, Type::Bool | Type::Literal(ConstValue::Bool(..))),
-        "function" => matches!(t, Type::Function(..)),
+        "int" => matches!(
+            &(t).kind,
+            TypeKind::Int | TypeKind::Literal(ConstValue::Int(..))
+        ),
+        "float" | "number" => matches!(
+            &(t).kind,
+            TypeKind::Float
+                | TypeKind::Int
+                | TypeKind::Literal(ConstValue::Float(..))
+                | TypeKind::Literal(ConstValue::Int(..))
+        ),
+        "bool" | "boolean" => matches!(
+            &(t).kind,
+            TypeKind::Bool | TypeKind::Literal(ConstValue::Bool(..))
+        ),
+        "function" => matches!(&(t).kind, TypeKind::Function(..)),
         "table" | "object" => {
             matches!(
-                t,
-                Type::Table(..) | Type::TypeTable(..) | Type::Object { .. }
+                &(t).kind,
+                TypeKind::Table(..) | TypeKind::Record(..) | TypeKind::Object { .. }
             )
         }
-        "array" | "list" => matches!(t, Type::Array(..) | Type::TypeTuple(..)),
-        "coroutine" => matches!(t, Type::Coroutine),
+        "array" | "list" => matches!(&(t).kind, TypeKind::Array(..) | TypeKind::Tuple(..)),
+        "coroutine" => matches!(&(t).kind, TypeKind::Coroutine),
         // a userdata answers with its own type name
-        other => matches!(t, Type::UserData { name, .. } if &**name == other),
+        other => matches!( &(t).kind, TypeKind::UserData { name, .. } if **name == *other),
     }
 }
 
@@ -8010,19 +8020,21 @@ fn negate(c: &Constraint) -> Option<Constraint> {
 /// a table equals anything -- so a type that could be one of those proves
 /// nothing when compared. Everything else compares as itself.
 fn cannot_mask_equality(t: &Type) -> bool {
-    match t {
-        Type::Nil | Type::Bool | Type::Int | Type::Float | Type::String => true,
-        Type::Literal(_) => true,
+    if let Some(p) = t.pattern() {
+        return cannot_mask_equality(&p.base);
+    }
+    match &(t).kind {
+        TypeKind::Nil | TypeKind::Bool | TypeKind::Int | TypeKind::Float | TypeKind::String => true,
+        TypeKind::Literal(_) => true,
         // an array carries no metatable -- `__eq` is looked up on tables and
         // userdata only -- so a tuple or array answers as itself
-        Type::TypeTuple(..) | Type::Array(..) => true,
+        TypeKind::Tuple(..) | TypeKind::Array(..) => true,
         // a function or coroutine holds no metatable -- `set_metatable` takes
         // a table -- so compared to a literal they answer as themselves, and a
         // recursive alias answers as whatever it wraps
-        Type::Function(..) | Type::Coroutine => true,
-        Type::Rec(inner) => cannot_mask_equality(inner),
-        Type::Pattern(p) => cannot_mask_equality(&p.base),
-        Type::Union(us) => us.iter().all(cannot_mask_equality),
+        TypeKind::Function(..) | TypeKind::Coroutine => true,
+        TypeKind::Recursive(inner) => cannot_mask_equality(inner),
+        TypeKind::Union(us) => us.iter().all(cannot_mask_equality),
         _ => false,
     }
 }
@@ -8062,29 +8074,34 @@ fn without_into(declared: &Type, removed: &Type, kept: &mut Vec<Type>) {
     if declared == removed {
         return;
     }
-    match declared {
-        Type::Union(us) => {
+    if let Some(p) = declared.pattern() {
+        let narrowed = match &(removed).kind {
+            TypeKind::Literal(value) => p.excluding(value).map(|p| {
+                let mut ty = p.base;
+                ty.modifiers.push_mark(TypeMark::Pattern(p.pred));
+                ty
+            }),
+            _ => None,
+        };
+        kept.push(narrowed.unwrap_or_else(|| declared.clone()));
+        return;
+    }
+    match &(declared).kind {
+        TypeKind::Union(us) => {
             for member in us {
                 without_into(member, removed, kept);
             }
         }
-        Type::Pattern(p) => {
-            let narrowed = match removed {
-                &Type::Literal(ref value) => p.excluding(value).map(|p| Type::Pattern(Box::new(p))),
-                _ => None,
-            };
-            kept.push(narrowed.unwrap_or_else(|| declared.clone()));
-        }
-        Type::Bool => {
-            let only = match removed {
-                Type::Literal(ConstValue::Bool(b)) => Type::Literal(ConstValue::Bool(!b)),
+        TypeKind::Bool => {
+            let only = match &(removed).kind {
+                TypeKind::Literal(ConstValue::Bool(b)) => Type::Literal(ConstValue::Bool(!b)),
                 _ => Type::Bool,
             };
             if !kept.contains(&only) {
                 kept.push(only);
             }
         }
-        Type::Literal(ConstValue::Bool(_)) if matches!(removed, Type::Bool) => {}
+        TypeKind::Literal(ConstValue::Bool(_)) if matches!(&(removed).kind, TypeKind::Bool) => {}
         _ => {
             if !kept.contains(declared) {
                 kept.push(declared.clone());
@@ -8099,8 +8116,8 @@ fn without_into(declared: &Type, removed: &Type, kept: &mut Vec<Type>) {
 /// record: a class member may be written on any class above it, and the chain
 /// is a walk through that table rather than a single comparison.
 fn has_member(t: &Type, name: &str, objects: &[ObjectType]) -> bool {
-    match t {
-        Type::Object { id, .. } => {
+    match &(t).kind {
+        TypeKind::Object { id, .. } => {
             let mut cur = Some(*id);
             while let Some(i) = cur {
                 let Some(o) = objects.get(i) else {
@@ -8115,33 +8132,33 @@ fn has_member(t: &Type, name: &str, objects: &[ObjectType]) -> bool {
             }
             false
         }
-        Type::TypeTable(..) => t.field(name).is_some(),
-        Type::Rec(inner) => has_member(inner, name, objects),
+        TypeKind::Record(..) => t.field(name).is_some(),
+        TypeKind::Recursive(inner) => has_member(inner, name, objects),
         // a table holds whatever was put in it, and a variable is not decided
-        Type::Table(..) | Type::Param(_) | Type::Any => true,
-        Type::Union(us) => us.iter().any(|m| has_member(m, name, objects)),
+        TypeKind::Table(..) | TypeKind::Param(_) | TypeKind::Any => true,
+        TypeKind::Union(us) => us.iter().any(|m| has_member(m, name, objects)),
         _ => false,
     }
 }
 
 /// Whether a type mentions this type variable.
 fn mentions_param_named(t: &Type, name: &str) -> bool {
-    match t {
-        Type::Param(n) => &**n == name,
-        Type::Array(Some(i)) => mentions_param_named(i, name),
-        Type::Table(k, v, mt) => {
+    match &(t).kind {
+        TypeKind::Param(n) => &**n == name,
+        TypeKind::Array(Some(i)) => mentions_param_named(i, name),
+        TypeKind::Table(k, v, mt) => {
             k.as_deref().is_some_and(|t| mentions_param_named(t, name))
                 || v.as_deref().is_some_and(|t| mentions_param_named(t, name))
                 || mt.as_deref().is_some_and(|t| mentions_param_named(t, name))
         }
-        Type::Object { args, .. } => args.iter().any(|a| mentions_param_named(a, name)),
-        Type::Union(us) => us.iter().any(|u| mentions_param_named(u, name)),
-        Type::TypeTuple(items, rest) => items
+        TypeKind::Object { args, .. } => args.iter().any(|a| mentions_param_named(a, name)),
+        TypeKind::Union(us) => us.iter().any(|u| mentions_param_named(u, name)),
+        TypeKind::Tuple(items, rest) => items
             .iter()
             .chain(rest.as_deref())
             .any(|i| mentions_param_named(i, name)),
-        Type::TypeTable(fs, _) => fs.iter().any(|(_, v)| mentions_param_named(v, name)),
-        Type::Rec(i) => mentions_param_named(i, name),
+        TypeKind::Record(fs, _) => fs.iter().any(|(_, v)| mentions_param_named(v, name)),
+        TypeKind::Recursive(i) => mentions_param_named(i, name),
         _ => false,
     }
 }
@@ -8180,13 +8197,14 @@ fn element_type_at(t: &Type, index: &ConstValue) -> Option<Type> {
     if let Some(inner) = t.rec_inner() {
         return element_type_at(inner, index).map(|e| substitute_self(&e, t));
     }
-    match (t.base(), index) {
-        (Type::TypeTuple(items, _), ConstValue::Int(i)) => {
+    let base = t.structural_base();
+    match (&base.kind, index) {
+        (TypeKind::Tuple(items, _), ConstValue::Int(i)) => {
             let i = usize::try_from(*i).ok()?;
             items.get(i).cloned()
         }
-        (Type::Array(Some(inner)), _) => Some((**inner).clone()),
-        (Type::TypeTable(fields, _), k) => fields
+        (TypeKind::Array(Some(inner)), _) => Some(*(*inner).clone()),
+        (TypeKind::Record(fields, _), k) => fields
             .iter()
             .find(|(field, _)| field == k)
             .map(|(_, v)| (**v).clone()),
@@ -8195,13 +8213,15 @@ fn element_type_at(t: &Type, index: &ConstValue) -> Option<Type> {
 }
 
 fn element_can_equal(elem: &Type, value: &ConstValue) -> bool {
-    match elem.base() {
-        Type::Literal(v) => v == value,
-        Type::Union(us) => us.iter().any(|m| element_can_equal(m, value)),
-        Type::Int | Type::Float => matches!(value, ConstValue::Int(_) | ConstValue::Float(_)),
-        Type::String => matches!(value, ConstValue::String(_)),
-        Type::Bool => matches!(value, ConstValue::Bool(_)),
-        Type::Nil => matches!(value, ConstValue::Nil),
+    match &(elem.structural_base()).kind {
+        TypeKind::Literal(v) => *v == *value,
+        TypeKind::Union(us) => us.iter().any(|m| element_can_equal(m, value)),
+        TypeKind::Int | TypeKind::Float => {
+            matches!(value, ConstValue::Int(_) | ConstValue::Float(_))
+        }
+        TypeKind::String => matches!(value, ConstValue::String(_)),
+        TypeKind::Bool => matches!(value, ConstValue::Bool(_)),
+        TypeKind::Nil => matches!(value, ConstValue::Nil),
         _ => true,
     }
 }
@@ -8232,50 +8252,58 @@ fn literal_cmp_satisfies(lit: &ConstValue, op: CmpOp, value: &ConstValue) -> Opt
 /// Narrows a type by a comparison `x op value`. Unions drop literal members
 /// that cannot satisfy it; patterns intersect their predicate with the claim;
 /// a bare scalar type is left as it is.
+fn with_pattern(base: Type, pred: Pred) -> Type {
+    let mut ty = base;
+    ty.modifiers.push_mark(TypeMark::Pattern(pred));
+    ty
+}
+
+fn with_brand(base: Type, label: Label) -> Type {
+    let mut ty = base;
+    ty.modifiers.push_mark(TypeMark::Brand(label));
+    ty
+}
+
 fn narrow_by_cmp(t: &Type, op: CmpOp, value: &ConstValue) -> Type {
-    match t {
-        Type::Union(us) => {
+    if let Some(b) = t.brand() {
+        return match narrow_by_cmp(&b.base, op, value) {
+            t if t.kind == TypeKind::Never => Type::Never,
+            base => with_brand(base, b.label),
+        };
+    }
+    if let Some(p) = t.pattern() {
+        let claim = match value {
+            ConstValue::Int(i) => Pred::Int(NumPred::cmp(op, *i)),
+            ConstValue::Float(f) => Pred::Num(NumPred::cmp(op, (*f).into())),
+            _ => return t.clone(),
+        };
+        let pred = match &p.pred {
+            Pred::Int(existing) => match claim {
+                Pred::Int(c) => Pred::Int(existing.clone().and(c)),
+                _ => return t.clone(),
+            },
+            Pred::Num(existing) => match claim {
+                Pred::Num(c) => Pred::Num(existing.clone().and(c)),
+                Pred::Int(c) => Pred::Num(existing.clone().and(c.map(|i| (i as f64).into()))),
+                _ => return t.clone(),
+            },
+            _ => return t.clone(),
+        };
+        return with_pattern(p.base, pred);
+    }
+    match &(t).kind {
+        TypeKind::Union(us) => {
             let kept: Vec<Type> = us
                 .iter()
-                .filter(|m| match m {
-                    Type::Literal(lit) => literal_cmp_satisfies(lit, op, value).unwrap_or(true),
+                .filter(|m| match &(m).kind {
+                    TypeKind::Literal(lit) => literal_cmp_satisfies(lit, op, value).unwrap_or(true),
                     _ => true,
                 })
                 .cloned()
                 .collect();
             Type::from_union_kept(kept)
         }
-        Type::Pattern(p) => {
-            let claim = match value {
-                ConstValue::Int(i) => Pred::Int(NumPred::cmp(op, *i)),
-                ConstValue::Float(f) => Pred::Num(NumPred::cmp(op, (*f).into())),
-                _ => return t.clone(),
-            };
-            let pred = match &p.pred {
-                Pred::Int(existing) => match claim {
-                    Pred::Int(c) => Pred::Int(existing.clone().and(c)),
-                    _ => return t.clone(),
-                },
-                Pred::Num(existing) => match claim {
-                    Pred::Num(c) => Pred::Num(existing.clone().and(c)),
-                    Pred::Int(c) => Pred::Num(existing.clone().and(c.map(|i| (i as f64).into()))),
-                    _ => return t.clone(),
-                },
-                _ => return t.clone(),
-            };
-            Type::Pattern(Box::new(Pattern {
-                base: p.base.clone(),
-                pred,
-            }))
-        }
-        Type::Brand(b) => match narrow_by_cmp(&b.base, op, value) {
-            Type::Never => Type::Never,
-            base => Type::Brand(Box::new(Brand {
-                base,
-                label: b.label.clone(),
-            })),
-        },
-        Type::Literal(lit) => {
+        TypeKind::Literal(lit) => {
             if literal_cmp_satisfies(lit, op, value).unwrap_or(true) {
                 t.clone()
             } else {
@@ -8296,26 +8324,26 @@ fn narrow_pos(pos: &Type, value: &ConstValue, is_equal: bool) -> Type {
         if is_equal {
             element_can_equal(m, value)
         } else {
-            !matches!(m, Type::Literal(v) if *v == *value)
-                && !(value == &ConstValue::Nil && matches!(m, Type::Nil))
+            !matches!( &(m).kind, TypeKind::Literal(v) if *v == *value)
+                && !(value == &ConstValue::Nil && matches!(&(m).kind, TypeKind::Nil))
         }
     };
-    match pos {
-        Type::Brand(b) => match narrow_pos(&b.base, value, is_equal) {
-            Type::Never => Type::Never,
-            base => Type::Brand(Box::new(Brand {
-                base,
-                label: b.label.clone(),
-            })),
-        },
-        Type::Pattern(p) => match narrow_pos(&p.base, value, is_equal) {
-            Type::Never => Type::Never,
-            base => Type::Pattern(Box::new(Pattern {
-                base,
-                pred: p.pred.clone(),
-            })),
-        },
-        Type::Union(us) => Type::from_union_kept(us.iter().filter(|m| keeps(m)).cloned().collect()),
+    if let Some(b) = pos.brand() {
+        return match narrow_pos(&b.base, value, is_equal) {
+            t if t.kind == TypeKind::Never => Type::Never,
+            base => with_brand(base, b.label),
+        };
+    }
+    if let Some(p) = pos.pattern() {
+        return match narrow_pos(&p.base, value, is_equal) {
+            t if t.kind == TypeKind::Never => Type::Never,
+            base => with_pattern(base, p.pred),
+        };
+    }
+    match &(pos).kind {
+        TypeKind::Union(us) => {
+            Type::from_union_kept(us.iter().filter(|m| keeps(m)).cloned().collect())
+        }
         _ if keeps(pos) => pos.clone(),
         _ => Type::Never,
     }
@@ -8324,20 +8352,20 @@ fn narrow_pos(pos: &Type, value: &ConstValue, is_equal: bool) -> Type {
 /// Puts a narrowed member back into its holder, or nothing where one type is
 /// shared across every index or key -- one check says nothing about the rest.
 fn write_pos(t: &Type, key: &ConstValue, new: &Type) -> Option<Type> {
-    match (t, key) {
-        (Type::TypeTable(fields, mt), k) => {
+    match (&t.kind, key) {
+        (TypeKind::Record(fields, mt), k) => {
             let mut out = fields.clone();
             let slot = out.iter_mut().find(|(field, _)| field == k)?;
             *slot.1 = new.clone();
             Some(Type::TypeTable(out, mt.clone()))
         }
-        (Type::TypeTuple(items, rest), ConstValue::Int(i)) => {
+        (TypeKind::Tuple(items, rest), ConstValue::Int(i)) => {
             let i = usize::try_from(*i).ok()?;
             let mut out = items.clone();
             *out.get_mut(i)? = new.clone();
             Some(Type::TypeTuple(out, rest.clone()))
         }
-        (Type::Rec(inner), _) => Some(Type::Rec(Box::new(write_pos(inner, key, new)?))),
+        (TypeKind::Recursive(inner), _) => Some(Type::Rec(Box::new(write_pos(&inner, key, new)?))),
         _ => None,
     }
 }
@@ -8351,11 +8379,11 @@ fn narrow_by_path(
     value: &ConstValue,
     is_equal: bool,
 ) -> Option<Type> {
-    if let Type::Union(us) = base {
+    if let TypeKind::Union(us) = &(base).kind {
         let kept: Vec<Type> = us
             .iter()
             .filter_map(|m| match narrow_by_path(m, steps, value, is_equal) {
-                Some(Type::Never) => None,
+                Some(narrowed) if narrowed.kind == TypeKind::Never => None,
                 Some(narrowed) => Some(narrowed),
                 None => Some(m.clone()),
             })

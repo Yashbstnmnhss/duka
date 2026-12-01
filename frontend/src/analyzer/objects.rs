@@ -1,5 +1,5 @@
 use duka_shared::{
-    dtype::{FnDecl, FnWhere, FunctionType, ObjectId, Type},
+    dtype::{FnDecl, FnWhere, FunctionType, ObjectId, Type, TypeKind},
     errors::Span,
     value::ConstValue,
 };
@@ -101,15 +101,15 @@ fn is_transitively(target: ObjectId, from: Option<ObjectId>, objects: &[ObjectTy
 /// an annotation on a parameter is nilable by default, so `x: A` reaches this
 /// as `A | nil` and the class is one member of it.
 pub fn accepts(expected: &Type, actual: &Type, objects: &[ObjectType], fn_types: bool) -> bool {
-    match (expected, actual) {
+    match (&expected.kind, &actual.kind) {
         // two unions are compared member to member: distributing only the
         // expected side asks whether one member accepts the whole other union,
         // which is how `int?` came out not accepting `int?`
-        (Type::Union(us), Type::Union(ws)) => ws
+        (TypeKind::Union(us), TypeKind::Union(ws)) => ws
             .iter()
             .all(|w| us.iter().any(|u| accepts(u, w, objects, fn_types))),
-        (Type::Union(us), _) => us.iter().any(|u| accepts(u, actual, objects, fn_types)),
-        (Type::Function(Some(want)), Type::Function(Some(have))) => {
+        (TypeKind::Union(us), _) => us.iter().any(|u| accepts(u, actual, objects, fn_types)),
+        (TypeKind::Function(Some(want)), TypeKind::Function(Some(have))) => {
             let fits = if fn_types {
                 want.accepts_strict(have)
             } else {
@@ -173,13 +173,13 @@ fn clause_entails(have: &FnWhere, want: &FnWhere) -> bool {
 
 /// The parts of a class a comparison needs, for the two types that carry them.
 fn object_of(t: &Type) -> Option<(ObjectId, Option<ObjectId>, &[Type], &Option<Box<str>>)> {
-    let Type::Object {
+    let TypeKind::Object {
         id,
         base,
         args,
         module,
         ..
-    } = t
+    } = &(t).kind
     else {
         return None;
     };
@@ -195,15 +195,15 @@ pub fn accepts_value(
     objects: &[ObjectType],
     fn_types: bool,
 ) -> bool {
-    match (expected, actual) {
-        (Type::Union(us), Type::Union(ws)) => ws.iter().any(|w| {
+    match (&expected.kind, &actual.kind) {
+        (TypeKind::Union(us), TypeKind::Union(ws)) => ws.iter().any(|w| {
             us.iter()
                 .any(|u| accepts_value(u, w, cv, objects, fn_types))
         }),
-        (Type::Union(us), _) => us
+        (TypeKind::Union(us), _) => us
             .iter()
             .any(|u| accepts_value(u, actual, cv, objects, fn_types)),
-        (Type::Function(Some(want)), Type::Function(Some(have))) => {
+        (TypeKind::Function(Some(want)), TypeKind::Function(Some(have))) => {
             let fits = if fn_types {
                 want.accepts_strict(have)
             } else {

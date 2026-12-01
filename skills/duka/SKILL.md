@@ -107,6 +107,44 @@ assert(x == 1 and y == 2)
 
 In the REPL declarations are global by default; in files they are local.
 
+Array destructuring reads by position (0-based); `_` discards a slot and
+`...` (optionally named) takes the rest:
+
+```duka
+local [first, _, ...rest] = [1, 2, 3, 4]
+assert(first == 1 and rest[0] == 3)
+```
+
+ADT enum variants can be destructured directly. The pattern is qualified with
+the enum name; inside `if`/`while`/`match` a binding must be written `local`,
+but a plain `local` statement already introduces bindings, so it omits it:
+
+```duka
+enum Result
+    Ok(int),
+    Err(string)
+end
+
+local r = Result.Ok(7)
+local Result.Ok(value) = r          -- plain statement: no `local` inside
+assert(value == 7)
+
+if local Result.Err(msg) = r then   -- condition pattern: `local` required
+    print(msg)
+else
+    print("not an error")
+end
+```
+
+A destructuring with `else` runs the else block when the value is not that
+variant; bindings exist only on the success path:
+
+```duka
+local Result.Ok(value) = r else
+    print("no value")
+end
+```
+
 ## Control flow
 
 `then` closes an `if` condition, `do` closes a loop header, every block ends
@@ -143,6 +181,26 @@ for v in iter.range(0, 3) do
     print(v)
 end
 ```
+
+`match` uses `then` / `->` arms and `else` can be an arm. A variant pattern is
+qualified with its enum; a bare argument compares against an existing value,
+while `local` introduces a binding:
+
+```duka
+enum Shape<T>
+    Circle(T),
+    Rect(int, int)
+end
+local known = 3
+match s then
+    Shape.Circle(local r) -> print("radius", r);
+    Shape.Rect(known, local h) -> print("width is 3");
+    else -> print("unknown");
+end
+```
+
+`else -> ...;` is the catch-all arm; a match expression answers with the value
+of the arm that ran.
 
 `break` leaves the nearest loop (or `do` block); `continue` skips to the next
 iteration:
@@ -298,6 +356,84 @@ local pick: function(int, int) -> int = add
 - `any` swallows unions.
 - Generics, `where` clauses and type functions exist; prefer simple annotations
   unless the task requires advanced typing.
+- Standalone patterns are values written `where(<predicate>)`. They compose with
+  `and`, `or` and `not`, and predicates also compose with `&` / `|`. These forms
+  need no parentheses in a type expression:
+
+```duka
+type Small = where(1..=10)
+type Big = where(5..=20)
+type Both = Small and Big        -- ∈[5, 10]
+type Either = Small or Big       -- ∈[1, 20]
+type Outside = not Small         -- ∉[1, 10]
+local n: Both = 7
+```
+
+- Arithmetic in a type expression is allowed without parentheses and keeps
+  normal precedence: `type Seven = 1 + 3 * 2` is `7`.
+- An upcast keeps the inferred generic arguments: with `r: Box<string>`,
+  `local b: Box = r` leaves `b` as `Box<string>`.
+
+## Enums
+
+`enum` has three forms. All variants are named values declared inside the enum;
+they are nominally typed and module-qualified, so identical variant names in
+different enums or modules do not collide.
+
+ADT (default) — tagged variants; a payload variant is a constructor and a unit
+variant is a value:
+
+```duka
+enum Result<T>
+    Ok(T),
+    Err(string),
+    None
+end
+
+local a: Result<int> = Result.Ok(1)
+local b: Result<string> = Result.Err("bad")
+```
+
+Constant enum — plain constants of the underlying type; `Color.Red` has the
+underlying type (`int`), not `Color`:
+
+```duka
+enum Color: int
+    Red,
+    Green = 2
+end
+local n: int = Color.Green
+```
+
+Flags — a constant enum with bit-mask values and a `has` helper on the enum:
+
+```duka
+@flags
+enum Perm
+    Read,
+    Write,
+    Exec
+end
+
+local p = Perm.Read | Perm.Write
+assert(Perm.has(p, Perm.Read))
+```
+
+An object-style enum declares fields in parentheses after the name; each
+variant is a fixed instance of that enum type, with the fields usable directly:
+
+```duka
+enum Color(r: int, g: int, b: int)
+    Red(255, 0, 0),
+    Green { r = 0, g = 255, b = 0 }
+end
+
+local c: Color = Color.Red
+assert(c.r == 255)
+```
+
+Variant reads in a type annotation use the qualified path (`enum Color.Red`);
+matching a generic enum can pin the type argument: `Box<int>.Wrap(local x)`.
 
 ## Objects
 
@@ -340,6 +476,10 @@ assert(s:area() == 9)
 assert(s:describe() == "square:9")
 ```
 
+- `object A(b: int, c: float) end` declares constructor parameters in the
+  parentheses; `A.new(1, 2.0)` calls `init` with them. Only the parenthesized
+  names are constructor arguments. An object-style generic
+  `object Box<T>(value: T) end` makes `new` generic too.
 - `function name()` is static, called as `Obj.name()`.
 - `function :name()` is an instance method, called as `obj:name()`.
 - `super:method()` only inside instance methods.
@@ -460,3 +600,10 @@ ones that break code most often:
    are certain of the match semantics you need.
 10. Types are compile-time only. A wrong annotation is a compile error, never a
     runtime check; do not rely on them for validation.
+11. A plain `local E.Variant(x) = value` on a multi-variant enum is not checked
+    for exhaustiveness. Use an `else` block or a `match` with catch-all.
+12. Pattern bindings are `local` in `if` / `while` / `match` conditions, but a
+    plain `local` statement already binds, so its variant pattern omits the
+    inner `local`.
+13. The constant-enum form `enum A: int` gives variants the underlying type;
+    only `@flags` keeps a distinct nominal enum type.

@@ -550,6 +550,7 @@ pub(crate) enum ParamTypeName {
     Table(Option<Box<ParamTypeName>>, Option<Box<ParamTypeName>>),
     Function(Option<Box<FnSignature>>),
     Array(Option<Box<ParamTypeName>>),
+    Mutable(Box<ParamTypeName>),
     Any,
     Nil,
     Bytes,
@@ -728,6 +729,7 @@ impl ParamTypeName {
             }
             ParamTypeName::Array(None) => "array".to_owned(),
             ParamTypeName::Array(Some(inner)) => format!("array<{}>", inner.name()),
+            ParamTypeName::Mutable(inner) => format!("mutable {}", inner.name()),
             ParamTypeName::Any => "any".to_owned(),
             ParamTypeName::Nil => "nil".to_owned(),
             ParamTypeName::Bytes => "bytes".to_owned(),
@@ -807,6 +809,10 @@ impl ParamTypeName {
             ParamTypeName::Array(Some(inner)) => {
                 format!("{base}::Array(&{})", inner.to_doc_type_str()?)
             }
+            ParamTypeName::Mutable(inner) => format!(
+                "{base}::Modified(&{}, {root}::duka_shared::dtype::ReadonlyKind::Mutable)",
+                inner.to_doc_type_str()?
+            ),
             ParamTypeName::Table(None, None) => {
                 format!("{base}::Base({ty}::Table(None, None, None))")
             }
@@ -1072,6 +1078,7 @@ fn mentions_variable(ty: &ParamTypeName) -> bool {
     match ty {
         ParamTypeName::Param(..) => true,
         ParamTypeName::Array(Some(inner)) => mentions_variable(inner),
+        ParamTypeName::Mutable(inner) => mentions_variable(inner),
         ParamTypeName::Table(k, v) => {
             k.as_deref().is_some_and(mentions_variable)
                 || v.as_deref().is_some_and(mentions_variable)
@@ -1266,6 +1273,16 @@ impl TypeParser {
         };
         if word == "fn" {
             return self.parse_fn_sig();
+        }
+        if word == "mutable" {
+            if !self.eat('(') {
+                return Err(self.err("expected `(` after `mutable`".to_owned()));
+            }
+            let inner = self.parse()?;
+            if !self.eat(')') {
+                return Err(self.err("expected `)` after the mutable type".to_owned()));
+            }
+            return Ok(ParamTypeName::Mutable(Box::new(inner)));
         }
         // `userdata(File)` names the userdata type, and `userdata` on its own
         // is a userdata of any kind
@@ -1719,13 +1736,13 @@ impl Parse for TypeParamEntry {
             input.parse::<Token![const]>()?;
             if input.is_empty() {
                 (
-                    quote! { ::duka_shared::dtype::Kind::LiteralType(::duka_shared::dtype::Type::Any) },
+                    quote! { ::duka_shared::dtype::Kind::LiteralType(::duka_shared::dtype::Type::Any.into()) },
                     "const".to_owned(),
                 )
             } else {
                 let ty: syn::Expr = input.parse()?;
                 (
-                    quote! { ::duka_shared::dtype::Kind::LiteralType(#ty) },
+                    quote! { ::duka_shared::dtype::Kind::LiteralType((#ty).into()) },
                     format!("const {}", type_spelling(&ty)),
                 )
             }
@@ -1778,12 +1795,12 @@ impl Parse for TypeParamEntry {
                 && let Some(known) = named_type(&segment.to_string())
             {
                 (
-                    quote! { ::duka_shared::dtype::Kind::OfType(#known) },
+                    quote! { ::duka_shared::dtype::Kind::OfType((#known).into()) },
                     segment.to_string(),
                 )
             } else {
                 (
-                    quote! { ::duka_shared::dtype::Kind::OfType(#ty) },
+                    quote! { ::duka_shared::dtype::Kind::OfType((#ty).into()) },
                     type_spelling(&ty),
                 )
             }
@@ -2685,6 +2702,7 @@ fn collect_params(ty: &ParamTypeName, out: &mut Vec<String>) {
             }
         }
         ParamTypeName::Array(Some(inner)) => collect_params(inner, out),
+        ParamTypeName::Mutable(inner) => collect_params(inner, out),
         ParamTypeName::Table(k, v) => {
             if let Some(k) = k {
                 collect_params(k, out);
@@ -3633,6 +3651,25 @@ mod tests {
         assert!(bare.contains("Type::Function(None)"), "{bare}");
         let doc_union = parse("array<int>|nil").to_doc_type_str().unwrap();
         assert!(doc_union.contains("DocType::Union(&["), "{doc_union}");
+    }
+
+    #[test]
+    fn mutable_generic_types_reach_builtin_metadata() {
+        let ty = parse_type_name(
+            "mutable(array<T>)",
+            Span::call_site(),
+            "parameter",
+            PARAM_TYPE_HINT,
+        )
+        .unwrap();
+        assert_eq!(ty.name(), "mutable array<T>");
+        let doc = ty.to_doc_type_str().unwrap();
+        assert!(doc.contains("DocType::Modified(&"), "{doc}");
+        assert!(doc.contains("ReadonlyKind::Mutable"), "{doc}");
+
+        let mut names = vec![];
+        collect_params(&ty, &mut names);
+        assert_eq!(names, vec!["T".to_owned()]);
     }
 
     #[test]
