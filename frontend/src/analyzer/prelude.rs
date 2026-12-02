@@ -437,6 +437,42 @@ fn resolve_named_type(analysis: &ScopeAnalysis, name: &str, args: &[Type]) -> Op
     let span = Span::default();
     // what the name is decides how it is read: a type function is applied, and
     // anything else is the type it names
+    // A dotted name is a module-qualified type function: `Units.Of(T, int)`.
+    // Read it the way a type position reads any path, with the resolved
+    // arguments applied to the member.
+    if name.contains('.') {
+        let mut parts = name.split('.');
+        let first = parts.next()?;
+        let mut path = crate::parser::ast::Path::Base((first.to_owned(), span));
+        for part in parts {
+            path = crate::parser::ast::Path::Chain(
+                Box::new(path),
+                crate::parser::ast::PathSuffix::Dot((part.to_owned(), span)),
+            );
+        }
+        let args: Vec<crate::parser::ast::Node> = args
+            .iter()
+            .map(|a| {
+                crate::parser::ast::Node(
+                    crate::parser::ast::NodeKind::TypeLit(crate::parser::ast::TypeDesc::from_type(
+                        a.clone(),
+                    )),
+                    span,
+                )
+            })
+            .collect();
+        let call = crate::parser::ast::Node(
+            crate::parser::ast::NodeKind::Call(
+                Box::new(crate::parser::ast::Node(
+                    crate::parser::ast::NodeKind::Access(Box::new(path)),
+                    span,
+                )),
+                args.into_boxed_slice(),
+            ),
+            span,
+        );
+        return Some(ev.eval_type(&crate::parser::ast::TypeDesc::Expr(Box::new(call))).to_type());
+    }
     let symbol = analysis.symbols.lookup_anywhere(name);
     let applied = matches!(
         symbol.map(|s| &s.symbol_type),

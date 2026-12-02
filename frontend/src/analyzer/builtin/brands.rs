@@ -11,7 +11,10 @@ use crate::analyzer::{
 };
 
 duka_builtin_type_def! {
-    type mod brands
+    type mod Brands
+    name "Brands"
+    doc "Brands module"
+
     fn {
         #[duka_builtin(doc = "Clear all nominal labels", count = 1)]
         fn Clear(v: Box<[TypeValue]>) -> TypeResult {

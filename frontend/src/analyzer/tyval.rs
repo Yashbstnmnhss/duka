@@ -899,7 +899,7 @@ mod tests {
                 ConstValue::String(b"__mul".to_vec().into_boxed_slice()),
                 Box::new(DukaType::Ext(TypeLeaf::Closure(Box::new(
                     TypeClosure::rust(
-                        "MulUnit",
+                        "Units.Mul",
                         crate::analyzer::builtin::TypeFunctionBuiltin::Plain(unit_mul),
                     ),
                 )))),

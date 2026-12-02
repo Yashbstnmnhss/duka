@@ -1186,6 +1186,29 @@ impl TypeParser {
     /// A bare name is the usual form. A quoted one is how a userdata whose
     /// display name is not an identifier -- `Self` substitutes one in -- is
     /// still nameable.
+    /// `A.B.C` reads a type function through a module, as a type position does.
+    fn qualified_name(&mut self, first: String) -> String {
+        let mut name = first;
+        loop {
+            let save = self.pos;
+            if self.peek() != Some('.') {
+                break;
+            }
+            self.pos += 1;
+            match self.ident() {
+                Some(part) => {
+                    name.push('.');
+                    name.push_str(&part);
+                }
+                None => {
+                    self.pos = save;
+                    break;
+                }
+            }
+        }
+        name
+    }
+
     fn name_atom(&mut self) -> Result<Option<String>> {
         self.skip_ws();
         if self.peek() == Some('"') {
@@ -1271,6 +1294,7 @@ impl TypeParser {
                 self.label, self.hint
             )));
         };
+        let word = self.qualified_name(word);
         if word == "fn" {
             return self.parse_fn_sig();
         }

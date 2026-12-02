@@ -237,20 +237,23 @@ fn unit_algebra(
 }
 
 duka_builtin_type_def! {
-    type mod units
+    type mod Units
+    name "Units"
+    doc "Units module"
+
     fn {
         #[duka_builtin(doc = "Parse unit text into its normalized exponent table", count = 1)]
-        fn Unit(v: Box<[TypeValue]>) -> TypeResult {
+        fn New(v: Box<[TypeValue]>) -> TypeResult {
             let text = string_arg(&v[0])?;
             let units = Units::parse(&text)?;
             plain(unit_value(units))
         },
 
         #[duka_builtin(doc = "Give a number the unit a unit name stands for", count = 2)]
-        fn WithUnit(v: Box<[TypeValue]>) -> TypeResult {
+        fn With(v: Box<[TypeValue]>) -> TypeResult {
             let base = v[0].to_type();
             if !matches!(base.structural_base().kind, TypeKind::Int | TypeKind::Float) {
-                return Err(format!("WithUnit needs a number, got {base}"));
+                return Err(format!("Units.With needs a number, got {base}"));
             }
             let units = units_of(&v[1])?;
             if units.is_empty() {
@@ -262,17 +265,17 @@ duka_builtin_type_def! {
         },
 
         #[duka_builtin(doc = "The unit A·B", count = 2)]
-        fn MulUnit(v: Box<[TypeValue]>) -> TypeResult {
+        fn Mul(v: Box<[TypeValue]>) -> TypeResult {
             unit_algebra(&v[0], &v[1], Units::mul, false)
         },
 
         #[duka_builtin(doc = "The unit A/B", count = 2)]
-        fn DivUnit(v: Box<[TypeValue]>) -> TypeResult {
+        fn Div(v: Box<[TypeValue]>) -> TypeResult {
             unit_algebra(&v[0], &v[1], Units::div, true)
         },
 
         #[duka_builtin(doc = "The unit A^n, n a whole constant", count = 2)]
-        fn PowUnit(v: Box<[TypeValue]>) -> TypeResult {
+        fn Pow(v: Box<[TypeValue]>) -> TypeResult {
             let units = units_of(&v[0])?;
             let power = v[1].to_type();
             let n = match &power.kind {
@@ -290,10 +293,10 @@ duka_builtin_type_def! {
         },
 
         #[duka_builtin(doc = "The one unit a pack of numbers shares, on their widened type", count = 1)]
-        fn SameUnit(v: Box<[TypeValue]>) -> TypeResult { same_unit(v) },
+        fn Same(v: Box<[TypeValue]>) -> TypeResult { same_unit(v) },
 
         #[duka_builtin(doc = "The unit T carries, worn by B", count = 2)]
-        fn UnitOf(v: Box<[TypeValue]>) -> TypeResult { unit_of(v) },
+        fn Of(v: Box<[TypeValue]>) -> TypeResult { unit_of(v) },
 
         #[duka_builtin(doc = "The square root of T, halving its exponents", count = 1)]
         fn Sqrt(v: Box<[TypeValue]>) -> TypeResult { sqrt_of(v) },

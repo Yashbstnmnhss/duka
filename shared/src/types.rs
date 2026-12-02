@@ -49,12 +49,14 @@ pub enum UnOp {
 pub enum BinOp {
     #[tag(ari)]
     #[name("+")]
+    #[tag(comm)]
     Add,
     #[tag(ari)]
     #[name("-")]
     Sub,
     #[tag(ari)]
     #[name("*")]
+    #[tag(comm)]
     Multiply,
     #[tag(ari)]
     #[name("/")]
@@ -72,13 +74,16 @@ pub enum BinOp {
     #[tag(logic)]
     #[tag(short)]
     #[name("and")]
+    #[tag(comm)]
     And,
     #[tag(logic)]
     #[tag(short)]
     #[name("or")]
+    #[tag(comm)]
     Or,
     #[tag(logic)]
     #[name("xor")]
+    #[tag(comm)]
     Xor,
 
     #[tag(compare)]
@@ -108,12 +113,15 @@ pub enum BinOp {
 
     #[tag(bits)]
     #[name("&")]
+    #[tag(comm)]
     BitAnd,
     #[tag(bits)]
     #[name("|")]
+    #[tag(comm)]
     BitOr,
     #[tag(bits)]
     #[name("~")]
+    #[tag(comm)]
     BitXor,
     #[tag(bits)]
     #[name(">>")]

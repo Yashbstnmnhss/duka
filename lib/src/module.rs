@@ -1140,9 +1140,8 @@ name = "pkg2"
 
     #[test]
     fn a_where_pattern_survives_a_type_alias() {
-        let (analysis, errors) = analyzed(
-            "type Port = int & where(> 0 and <= 65535)\nlocal a: Port = 70000\n",
-        );
+        let (analysis, errors) =
+            analyzed("type Port = int & where(> 0 and <= 65535)\nlocal a: Port = 70000\n");
         assert!(errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
         let port = symbol_of(&analysis, "Port").expect("Port is declared");
         assert!(
@@ -1249,7 +1248,7 @@ want(s)
     #[test]
     fn a_unit_branded_number_accepts_a_literal_initializer() {
         let (_, errors) = analyzed(
-            "type V = Unit(\"m/s\")\ntype S = Unit(\"s\")\ntype M = (V * S)\ntype Vs = WithUnit(float, V)\ntype Ss = WithUnit(float, S)\nlocal v: WithUnit(float, V) = 1\nlocal d: WithUnit(float, M) = 1\n",
+            "type V = Units.New(\"m/s\")\ntype S = Units.New(\"s\")\ntype M = (V * S)\ntype Vs = Units.With(float, V)\ntype Ss = Units.With(float, S)\nlocal v: Units.With(float, V) = 1\nlocal d: Units.With(float, M) = 1\n",
         );
         assert!(!errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
     }
@@ -1268,7 +1267,7 @@ want(s)
 
     #[test]
     fn required_modules_have_the_type_prelude() {
-        let dep = "type V = Unit(\"m/s\")\n";
+        let dep = "type V = Units.New(\"m/s\")\n";
         let provider = TestProvider {
             modules: HashMap::from([("dep".into(), dep.as_bytes().into())]),
         };

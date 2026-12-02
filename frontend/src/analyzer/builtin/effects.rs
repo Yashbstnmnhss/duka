@@ -77,7 +77,10 @@ fn effects_meet(actual: Option<&EffectSet>, want: Option<&EffectSet>) -> bool {
 }
 
 duka_builtin_type_def! {
-    type mod effects
+    type mod Effects
+    name "Effects"
+    doc "Effects module"
+
     fn {
         #[duka_builtin(doc = "The effects a function type carries, as a table of `true` for held and `false` for denied", flags(@feature(effects)), params(F: function))]
         fn Get(v: Box<[TypeValue]>) -> TypeResult {

@@ -132,7 +132,7 @@ Only `for` (numeric & generic), `while`, `if`, `match` and variable definitions
 :::note
 Unlike functions in value-context, functions in type-context cannot return multiple values directly like `type fn() -> (A, B, C)`.
 
-However, you can still use `TypeTuple` (like `[int, string]`) to simulate it, that's how `return` and `break` with multiple expressions work in type-context.
+However, you can still use `Tuple` (like `[int, string]`) to simulate it, that's how `return` and `break` with multiple expressions work in type-context.
 :::
 
 ### Loops

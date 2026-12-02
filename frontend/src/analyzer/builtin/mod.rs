@@ -1,7 +1,9 @@
 use duka_macros::duka_builtin_type_def;
 use duka_shared::builtin::GlobalBuiltins;
 use duka_shared::constants::ctype;
-use duka_shared::dtype::{Constraint, DukaType, Immutability, NoExt, Subject, Type, TypeKind};
+use duka_shared::dtype::{
+    Constraint, DukaType, EnumId, Immutability, NoExt, ObjectId, Subject, Type, TypeKind,
+};
 use duka_shared::dtype::{FunctionType, Kind};
 use duka_shared::regex;
 use duka_shared::value::ConstValue;
@@ -10,12 +12,11 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{LazyLock, RwLock};
 
+use crate::analyzer::EnumType;
 use crate::analyzer::builtin::arg::{TypeResult, get_str, plain, string_arg};
 use crate::analyzer::modules::ModuleMap;
 use crate::analyzer::objects::ObjectType;
-use crate::analyzer::tyval::{
-    TypeLeaf, TypeValue, TypeValueExt, brand_value, has_typefn_value, unit_value,
-};
+use crate::analyzer::tyval::{TypeLeaf, TypeValue, TypeValueExt, has_typefn_value};
 
 pub mod arg;
 mod brands;
@@ -46,11 +47,11 @@ fn obligation(t: &Type) -> Option<Type> {
 #[derive(Clone, Copy, Debug)]
 pub enum TypeFunctionBuiltin {
     Plain(fn(Box<[TypeValue]>) -> TypeResult),
-    Env(fn(&mut TypeEvalContext<'_>, Box<[TypeValue]>) -> TypeResult),
+    Env(fn(&mut TypeNativeApi<'_>, Box<[TypeValue]>) -> TypeResult),
 }
 
 impl TypeFunctionBuiltin {
-    pub fn call(self, env: &mut TypeEvalContext<'_>, args: Box<[TypeValue]>) -> TypeResult {
+    pub fn call(self, env: &mut TypeNativeApi<'_>, args: Box<[TypeValue]>) -> TypeResult {
         match self {
             Self::Plain(f) => f(args),
             Self::Env(f) => f(env, args),
@@ -59,7 +60,7 @@ impl TypeFunctionBuiltin {
 }
 
 /// The evaluator, as a Rust type function sees it.
-pub struct TypeEvalContext<'a> {
+pub struct TypeNativeApi<'a> {
     /// What the calls that produced this call's arguments contributed.
     pub contributed: &'a Rc<RefCell<Vec<Constraint>>>,
     /// What this call promises, on top of its value.
@@ -67,15 +68,17 @@ pub struct TypeEvalContext<'a> {
     /// Where each argument started in `contributed`.
     pub marks: Option<&'a [Range<usize>]>,
     objects: &'a [ObjectType],
+    enums: &'a [EnumType],
     modules: Option<&'a ModuleMap>,
 }
 
-impl<'a> TypeEvalContext<'a> {
+impl<'a> TypeNativeApi<'a> {
     pub fn new(
         contributed: &'a Rc<RefCell<Vec<Constraint>>>,
         provided: &'a mut Vec<Constraint>,
         marks: Option<&'a [Range<usize>]>,
         objects: &'a [ObjectType],
+        enums: &'a [EnumType],
         modules: Option<&'a ModuleMap>,
     ) -> Self {
         Self {
@@ -83,8 +86,16 @@ impl<'a> TypeEvalContext<'a> {
             provided,
             marks,
             objects,
+            enums,
             modules,
         }
+    }
+
+    pub fn get_object_type(&self, id: ObjectId) -> Option<&ObjectType> {
+        self.objects.get(id)
+    }
+    pub fn get_enum_type(&self, id: EnumId) -> Option<&EnumType> {
+        self.enums.get(id)
     }
 
     /// Whether a class type has a member of this name, walking its bases.
@@ -92,9 +103,27 @@ impl<'a> TypeEvalContext<'a> {
     /// A class names its members by id rather than by what it declares, so the
     /// question needs the table the id indexes; a type function handed types
     /// alone could only answer `never` about every class.
-    pub fn has_member(&self, t: &Type, name: &[u8]) -> bool {
+    pub fn has_member(&self, t: &Type, name: &str) -> bool {
         match &(t).kind {
             TypeKind::Recursive(inner) => self.has_member(inner, name),
+            TypeKind::Enum { id, module, .. } => {
+                let table = match module {
+                    None => self.enums,
+                    Some(key) => match self.modules.and_then(|m| m.get(key.as_ref())) {
+                        Some(module) => &module.analysis.enums,
+                        None => return false,
+                    },
+                };
+
+                let Some(e) = table.get(*id) else {
+                    return false;
+                };
+
+                e.params
+                    .iter()
+                    .any(|p| p.name().is_some_and(|n| &n.0 == name))
+                    || e.variants.iter().any(|v| &*v.name == name)
+            }
             TypeKind::Object { id, module, .. } => {
                 let table = match module {
                     None => self.objects,
@@ -108,8 +137,8 @@ impl<'a> TypeEvalContext<'a> {
                     let Some(o) = table.get(i) else {
                         return false;
                     };
-                    if o.members.iter().any(|m| m.name.as_bytes() == name)
-                        || o.methods.iter().any(|m| m.name.as_bytes() == name)
+                    if o.members.iter().any(|m| &*m.name == name)
+                        || o.methods.iter().any(|m| &*m.name == name)
                     {
                         return true;
                     }
@@ -117,7 +146,7 @@ impl<'a> TypeEvalContext<'a> {
                 }
                 false
             }
-            TypeKind::Record(..) => std::str::from_utf8(name).is_ok_and(|n| t.field(n).is_some()),
+            TypeKind::Record(..) => t.field(name).is_some(),
             // a table holds whatever was put in it, and a variable is not decided
             TypeKind::Table(..) | TypeKind::Param(_) | TypeKind::Any => true,
             TypeKind::Union(us) => us.iter().any(|m| self.has_member(m, name)),
@@ -627,7 +656,7 @@ duka_builtin_type_def! {
         },
 
         #[duka_builtin(doc = "Narrow A when A has a member called B", params(A: type, B: type), env)]
-        fn Has(__env: &mut TypeEvalContext<'_>, v: Box<[TypeValue]>) -> TypeResult {
+        fn Has(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
             let mut v = v.into_iter();
             let first = v.next().expect("Checked").to_type();
             let second = v.next().expect("Checked").to_type();
@@ -639,7 +668,7 @@ duka_builtin_type_def! {
             // so the question is answered off the class table when the type is
             // one; everything else is answered by the type itself.
             let value = if matches!( &(first).kind, TypeKind::Object { .. } | TypeKind::Union(_) | TypeKind::Recursive(_)) {
-                if __env.has_member(&first, name.as_bytes()) {
+                if __env.has_member(&first, &name) {
                     first
                 } else {
                     Type::Never
@@ -660,7 +689,7 @@ duka_builtin_type_def! {
         },
 
         #[duka_builtin(doc = "A if it answers, otherwise B -- one of the two, whichever answers", params(A: type, B: type), env)]
-        fn Any(__env: &mut TypeEvalContext<'_>, v: Box<[TypeValue]>) -> TypeResult {
+        fn Any(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
             if let Some(marks) = __env.marks {
                 crate::analyzer::eval::compose_contributions(__env.contributed, "Any", &v, marks);
             }
@@ -684,7 +713,7 @@ duka_builtin_type_def! {
         },
 
         #[duka_builtin(doc = "Narrow A when both answer -- either side may be the one that narrowed", params(A: type, B: type), env)]
-        fn All(__env: &mut TypeEvalContext<'_>, v: Box<[TypeValue]>) -> TypeResult {
+        fn All(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
             if let Some(marks) = __env.marks {
                 crate::analyzer::eval::compose_contributions(__env.contributed, "All", &v, marks);
             }
@@ -707,15 +736,10 @@ duka_builtin_type_def! {
         },
 
         #[duka_builtin(doc = "Hand a type back while keeping the constraints its evaluation contributed", params(A: type), env)]
-        fn provide(__env: &mut TypeEvalContext<'_>, v: Box<[TypeValue]>) -> TypeResult {
+        fn provide(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
             if v.len() != 1 {
                 return Err("provide expects exactly one argument".to_owned());
             }
-            // The argument was evaluated before the call, so what it promised is
-            // the tail of the contribution list. Hand it back as the value this
-            // call denotes: a claim, not a type. Taking it out of the list is
-            // what makes `provide` more than a marker -- the enclosing
-            // combinator no longer sees it and cannot drop it.
             let constraints = match __env.marks.and_then(|m| m.first()).map(|r| r.start) {
                 Some(start) => __env.take_contributed(start),
                 None => vec![],
@@ -725,7 +749,7 @@ duka_builtin_type_def! {
         },
 
         #[duka_builtin(doc = "Narrow A when C does not answer -- impossible once C does", params(A: type, C: type), env)]
-        fn Not(__env: &mut TypeEvalContext<'_>, v: Box<[TypeValue]>) -> TypeResult {
+        fn Not(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
             if let Some(marks) = __env.marks {
                 crate::analyzer::eval::compose_contributions(__env.contributed, "Not", &v, marks);
             }
@@ -876,7 +900,7 @@ mod tests {
             .into_boxed_slice();
         let contributed = Rc::new(RefCell::new(Vec::new()));
         let mut provided = Vec::new();
-        let mut env = TypeEvalContext::new(&contributed, &mut provided, None, &[], None);
+        let mut env = TypeNativeApi::new(&contributed, &mut provided, None, &[], &[], None);
         func.call(&mut env, args).map(|(v, _)| v.to_type())
     }
 

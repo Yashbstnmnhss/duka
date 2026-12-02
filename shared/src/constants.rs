@@ -1,5 +1,7 @@
 use duka_macros::Info;
 
+use crate::types::BinOp;
+
 macro_rules! const_str {
     ($n: ident = $c: literal) => {
         pub const $n: &'static str = $c;
@@ -326,6 +328,33 @@ pub enum MetaMethod {
     Close,
     #[name("__tostring")]
     ToString,
+}
+
+impl MetaMethod {
+    pub fn from_binop(op: &BinOp) -> Option<(Self, bool)> {
+        Some(match op {
+            BinOp::Add => (Self::Add, false),
+            BinOp::Sub => (Self::Sub, false),
+            BinOp::Multiply => (Self::Mul, false),
+            BinOp::Divide => (Self::Div, false),
+            BinOp::IDivide => (Self::IDiv, false),
+            BinOp::Mod => (Self::Mod, false),
+            BinOp::Pow => (Self::Pow, false),
+            BinOp::Equal => (Self::Eq, false),
+            BinOp::NotEqual => (Self::Eq, true),
+            BinOp::Greater => (Self::LE, true),
+            BinOp::Less => (Self::LT, false),
+            BinOp::GreaterEqual => (Self::LT, true),
+            BinOp::LessEqual => (Self::LE, false),
+            BinOp::BitAnd => (Self::BAnd, false),
+            BinOp::BitOr => (Self::BOr, false),
+            BinOp::BitXor => (Self::BXor, false),
+            BinOp::ShiftL => (Self::ShL, false),
+            BinOp::ShiftR => (Self::ShR, false),
+            BinOp::Concat => (Self::Concat, false),
+            _ => return None,
+        })
+    }
 }
 
 impl TryFrom<u8> for MetaMethod {

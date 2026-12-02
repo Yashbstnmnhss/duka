@@ -573,8 +573,8 @@ return as.<Len>(2) * as.<Len>(3)
 fn a_literal_is_read_as_the_label_it_is_written_in() {
     simple_run(
         r#"
-type X = WithUnit(float, Unit("m"))
-type Tt = WithUnit(float, Unit("s"))
+type X = Units.With(float, Units.New("m"))
+type Tt = Units.With(float, Units.New("s"))
 local x: X = 1.0
 local t: Tt = 2.0
 return 1
@@ -605,7 +605,7 @@ fn a_variable_still_needs_its_own_label() {
     assert!(
         simple_run(
             r#"
-type X = WithUnit(float, Unit("m"))
+type X = Units.With(float, Units.New("m"))
 function takes(v: X): int
     return 1
 end
@@ -622,8 +622,8 @@ return takes(n)
 fn sqrt_halves_the_unit() {
     simple_run(
         r#"
-type Side = WithUnit(float, Unit("m"))
-type Area = WithUnit(float, Unit("m^2"))
+type Side = Units.With(float, Units.New("m"))
+type Area = Units.With(float, Units.New("m^2"))
 function takesLen(a: Side): int
     return 1
 end
@@ -638,7 +638,7 @@ fn sqrt_of_a_root_unit_is_refused() {
     assert!(
         simple_run(
             r#"
-type Side = WithUnit(float, Unit("m"))
+type Side = Units.With(float, Units.New("m"))
 return math.sqrt(as.<Side>(9.0))
 "#
         )
@@ -651,8 +651,8 @@ return math.sqrt(as.<Side>(9.0))
 fn floor_keeps_the_unit() {
     simple_run(
         r#"
-type Side = WithUnit(float, Unit("m"))
-type Whole = WithUnit(int, Unit("m"))
+type Side = Units.With(float, Units.New("m"))
+type Whole = Units.With(int, Units.New("m"))
 function takesWhole(a: Whole): int
     return 1
 end
@@ -668,8 +668,8 @@ fn max_refuses_two_different_units() {
     assert!(
         simple_run(
             r#"
-type Side = WithUnit(float, Unit("m"))
-type Time = WithUnit(float, Unit("s"))
+type Side = Units.With(float, Units.New("m"))
+type Time = Units.With(float, Units.New("s"))
 return math.max(as.<Side>(1.0), as.<Time>(2.0))
 "#
         )
@@ -682,8 +682,8 @@ return math.max(as.<Side>(1.0), as.<Time>(2.0))
 fn a_power_scales_the_exponents() {
     simple_run(
         r#"
-type V = WithUnit(float, Unit("m/s"))
-type Acc = WithUnit(float, Unit("m^2/s^2"))
+type V = Units.With(float, Units.New("m/s"))
+type Acc = Units.With(float, Units.New("m^2/s^2"))
 function takesAcc(a: Acc): int
     return 1
 end
@@ -712,7 +712,7 @@ fn the_zeroth_power_is_dimensionless() {
     assert!(
         simple_run(
             r#"
-type V = WithUnit(float, Unit("m/s"))
+type V = Units.With(float, Units.New("m/s"))
 function takesV(v: V): int
     return 1
 end
@@ -728,7 +728,7 @@ return takesV(as.<V>(2.0) ^ 0)
 fn a_nilable_local_keeps_its_unit() {
     let err = simple_run(
         r#"
-type V = WithUnit(float, Unit("m/s"))
+type V = Units.With(float, Units.New("m/s"))
 local v: V = 2.0
 local x: string = v ^ 2
 "#,
@@ -742,8 +742,8 @@ local x: string = v ^ 2
 fn a_unit_combines() {
     simple_run(
         r#"
-type Side = WithUnit(int, Unit("m"))
-type Area = WithUnit(int, Unit("m^2"))
+type Side = Units.With(int, Units.New("m"))
+type Area = Units.With(int, Units.New("m^2"))
 function square(s: Area): int
     return 1
 end

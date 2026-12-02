@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::{collections::HashMap, ops::Add};
 
-use duka_shared::constants::{ccallish, cpar, ctype};
+use duka_shared::constants::{MetaMethod, ccallish, cpar, ctype};
 use duka_shared::types::UnOp;
 use duka_shared::{
     dtype::{
@@ -21,7 +21,7 @@ use duka_shared::{
 };
 
 use crate::analyzer::CallResults;
-use crate::analyzer::builtin::concept_holds;
+use crate::analyzer::builtin::{TypeFunctionBuiltin, TypeNativeApi, concept_holds};
 use crate::analyzer::modules::{
     DukaSourceProvider, ExportedTypeKind, ModuleMap, ModuleType, resolve_module_type,
     sanitize_foreign,
@@ -55,6 +55,9 @@ fn kind_spelling(desc: &TypeDesc) -> bool {
         _ => false,
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct TypeEvalContext {}
 
 /// type-context
 pub struct TypeEval;
@@ -2165,7 +2168,7 @@ impl<'a> EvalCtx<'a> {
     fn call_rust(
         &mut self,
         name: &str,
-        func: crate::analyzer::builtin::TypeFunctionBuiltin,
+        func: TypeFunctionBuiltin,
         args: Box<[TypeValue]>,
         span: Span,
         marks: Option<Box<[Range<usize>]>>,
@@ -2176,11 +2179,12 @@ impl<'a> EvalCtx<'a> {
         // could use it (for example a `__mul` stored in a metatable).
         let args: Box<[TypeValue]> = args;
         let answer = {
-            let mut env = crate::analyzer::builtin::TypeEvalContext::new(
+            let mut env = TypeNativeApi::new(
                 &self.contributed,
                 &mut self.provided,
                 marks.as_deref(),
                 self.objects,
+                self.enums,
                 self.modules,
             );
             func.call(&mut env, args.clone())
@@ -3284,69 +3288,65 @@ impl<'a> EvalCtx<'a> {
         None
     }
 
-    fn ud_binary_expr(
+    fn get_type_metamethod(&self, tab: &TypeValue, who: &str) -> Option<TypeClosure> {
+        match &(tab.untag()).kind {
+            TypeKind::Record(_, Some(mt)) => match &(mt.as_ref()).kind {
+                TypeKind::Record(fields, _) => fields
+                    .iter()
+                    .find(|(k, _)| matches!(k, ConstValue::String(s) if &**s == who.as_bytes()))
+                    .and_then(|(_, m)| self.closure_of_value(m).map(|v| *v)),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+
+    fn user_binary_expr(
         &mut self,
         fn_name: &str,
         left: &Expr,
         right: &Expr,
         op: BinOp,
-    ) -> Option<ExprReturn<TypeValue>> {
-        let lhs: TypeValue = self.eval_expr_to_type(fn_name, left, left.1).into();
-        let ud = match &(lhs.untag()).kind {
-            TypeKind::Ext(TypeLeaf::UserData(d)) => Some(d.clone()),
-            _ => None,
-        }?;
-        let rhs: TypeValue = self.eval_expr_to_type(fn_name, right, right.1).into();
-        ud.payload.binary(op, &rhs).map(ExprReturn::Value)
-    }
-
-    fn table_binary(
-        &mut self,
-        left: &TypeValue,
-        right: &TypeValue,
-        op: &BinOp,
         span: Span,
     ) -> Option<TypeValue> {
-        if matches!(op, BinOp::BitAnd) {
-            for (base, pred) in [(left, right), (right, left)] {
-                if let Some(p) = as_pred(pred) {
-                    let mut result = base.clone();
-                    result.modifiers.push_mark(TypeMark::Pattern(p.clone()));
-                    return Some(result);
-                }
-            }
-        }
-        if let TypeKind::Ext(TypeLeaf::UserData(d)) = &(left.untag()).kind
-            && let Some(value) = d.payload.binary(op.clone(), right)
-        {
-            return Some(value);
-        }
+        let lhs: TypeValue = self.eval_expr_to_type(fn_name, left, left.1).into();
 
-        let name = match op {
-            BinOp::Multiply => "__mul",
-            BinOp::Divide => "__div",
-            BinOp::Pow => "__pow",
-            _ => return None,
-        };
-        let key = ConstValue::String(name.as_bytes().to_vec().into_boxed_slice());
-        for base in [left, right] {
-            let method: Option<Box<TypeClosure>> = match &(base.untag()).kind {
-                TypeKind::Record(_, Some(mt)) => match &(mt.as_ref()).kind {
-                    TypeKind::Record(fields, _) => fields
-                        .iter()
-                        .find(|(k, _)| *k == key)
-                        .and_then(|(_, m)| self.closure_of_value(m)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let Some(c) = method else {
-                continue;
-            };
-            let args: Box<[TypeValue]> = [left.clone(), right.clone()].into();
-            return Some(self.apply_closure_with(&c, args, span, None));
+        if let TypeKind::Ext(TypeLeaf::UserData(d)) = &(lhs.untag()).kind {
+            let rhs: TypeValue = self.eval_expr_to_type(fn_name, right, right.1).into();
+            d.payload.binary(op, &rhs)
+        } else if let Some((method, not)) = MetaMethod::from_binop(&op)
+            && let TypeKind::Record(_, Some(_)) = &(lhs.untag().kind)
+            && let Some(method) = self.get_type_metamethod(&lhs, method.name())
+        {
+            let rhs: TypeValue = self.eval_expr_to_type(fn_name, right, right.1).into();
+            let mut val = self.apply_closure_with(&method, [lhs, rhs].into(), span, None);
+
+            if not && let TypeKind::Literal(ConstValue::Bool(b)) = &mut val.kind {
+                *b = !*b;
+            }
+
+            Some(val)
+        } else if op.is_comm() {
+            let rhs: TypeValue = self.eval_expr_to_type(fn_name, right, right.1).into();
+            if let TypeKind::Ext(TypeLeaf::UserData(d)) = &(rhs.untag()).kind {
+                d.payload.binary(op, &lhs)
+            } else if let Some((method, not)) = MetaMethod::from_binop(&op)
+                && let TypeKind::Record(_, Some(_)) = &(rhs.untag().kind)
+                && let Some(method) = self.get_type_metamethod(&rhs, method.name())
+            {
+                let mut val = self.apply_closure_with(&method, [rhs, lhs].into(), span, None);
+
+                if not && let TypeKind::Literal(ConstValue::Bool(b)) = &mut val.kind {
+                    *b = !*b;
+                }
+
+                Some(val)
+            } else {
+                None
+            }
+        } else {
+            None
         }
-        None
     }
 
     fn closure_of_value(&self, value: &TypeValue) -> Option<Box<TypeClosure>> {
@@ -3356,9 +3356,6 @@ impl<'a> EvalCtx<'a> {
         }
     }
 
-    /// Every type closure inside a value, following unions. A value handed to a
-    /// type-function parameter can be a union that mixes closures with other
-    /// types; applying it means applying each closure it carries.
     fn closures_of_value(&self, value: &TypeValue) -> Vec<Box<TypeClosure>> {
         match &(value.untag()).kind {
             TypeKind::Ext(TypeLeaf::Closure(c)) => vec![c.clone()],
@@ -3661,8 +3658,8 @@ impl<'a> EvalCtx<'a> {
             // that succeeded reads the same whether it produced `true` or
             // `false` itself.
             NodeKind::Binary(a, b, op @ (BinOp::And | BinOp::Or)) => {
-                if let Some(v) = self.ud_binary_expr(fn_name, &a, &b, op.clone()) {
-                    return v;
+                if let Some(v) = self.user_binary_expr(fn_name, &a, &b, op.clone(), caller_span) {
+                    return ExprReturn::Value(v);
                 }
                 let left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
 
@@ -3684,8 +3681,8 @@ impl<'a> EvalCtx<'a> {
             }
             // `xor` reads both sides by definition, so it cannot short circuit.
             NodeKind::Binary(a, b, BinOp::Xor) => {
-                if let Some(v) = self.ud_binary_expr(fn_name, &a, &b, BinOp::Xor) {
-                    return v;
+                if let Some(v) = self.user_binary_expr(fn_name, &a, &b, BinOp::Xor, caller_span) {
+                    return ExprReturn::Value(v);
                 }
                 let left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
                 let left = Self::truth(&left);
@@ -3710,15 +3707,22 @@ impl<'a> EvalCtx<'a> {
                 let right =
                     TypeValue::from(self.eval_expr_to_type(fn_name, &b, caller_span)).without_tag();
 
-                if let Some(v) = self.table_binary(&left, &right, &op, caller_span) {
-                    return ExprReturn::Value(v);
+                if matches!(op, BinOp::BitAnd) {
+                    for (base, pred) in [(&left, &right), (&right, &left)] {
+                        if let Some(p) = as_pred(pred) {
+                            let mut result = base.clone();
+                            result.modifiers.push_mark(TypeMark::Pattern(p.clone()));
+                            return ExprReturn::Value(result);
+                        }
+                    }
+                }
+
+                if let Some(val) = self.user_binary_expr(fn_name, a, b, op.clone(), caller_span) {
+                    return ExprReturn::Value(val);
                 }
 
                 // then we only handle literal types
 
-                // A final type sits inside `Ext(Final(..))` in the type
-                // context, so read the literal off the materialized type
-                // rather than the context wrapper.
                 let left_lit = left.to_type().literal_value().cloned();
                 let right_lit = right.to_type().literal_value().cloned();
                 let left_ok = left_lit.is_some();

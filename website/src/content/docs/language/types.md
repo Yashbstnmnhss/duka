@@ -111,11 +111,11 @@ local e: int = as.<int>(c) -- Ok
 
 There are two special types both used in type-context and value-context.
 
-- `TypeTable`: `{ a: bool }`
+- `Record`: `{ a: bool }`
   A table-like type.
     - In value-context: a table with its fields' type exactly known
     - In type-context: acts as a table **value** like what in value-context
-- `TypeTuple`: `[string, int, ...]`
+- `Tuple`: `[string, int, ...]`
     - In value-context: an array with its items' type exactly known.
       And when the last item is `...`, it will skip checking elements after that, while when it is `...type`, it requires types of the rest elements(0 or more) all be the given `type` here.
     - In type-context: acts as an array **value** like what in value-context
@@ -148,7 +148,7 @@ All type function collapse into `any` when passed in value-context
 
 ## With `Metatable`
 
-`object`, `table` and `TypeTable` (table-like type) supports to carry on its metatable's type.
+`object`, `table` and `Record` (table-like type) supports to carry on its metatable's type.
 Two built-in type functions `WithMetatable` `GetMetatable` provide ability to fetch or modify metatable's type for given table-like type. And built-in functions like `set_metatable` use them as return value's type.
 
 ```duka {5}

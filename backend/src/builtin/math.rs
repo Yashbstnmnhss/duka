@@ -190,7 +190,7 @@ fn add(
     doc = "Calculate the maximum value in given values (or table/array)",
     type_params(...T),
     params(vals: vararg<T>),
-    returns(SameUnit(T))
+    returns(Units.Same(T))
 )]
 fn impl_max(
     sv: &mut CoState,
@@ -262,7 +262,7 @@ fn impl_max(
     doc = "Calculate the minimum value in given values (or table/array)",
     type_params(...T),
     params(vals: vararg<T>),
-    returns(SameUnit(T))
+    returns(Units.Same(T))
 )]
 fn impl_min(
     sv: &mut CoState,
@@ -334,7 +334,7 @@ fn impl_min(
     doc = "Calculate sum for given values (or table/array)",
     type_params(...T),
     params(vals: vararg<T>),
-    returns(SameUnit(T))
+    returns(Units.Same(T))
 )]
 fn impl_sum(
     sv: &mut CoState,
@@ -417,7 +417,7 @@ fn impl_abs(val: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     doc = "Returns the largest integer that is less than or equal to self",
     type_params(T: int | float),
     params(val: T),
-    returns(UnitOf(T, int))
+    returns(Units.Of(T, int))
 )]
 fn impl_floor(val: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     let val = as_float(val)?;
@@ -428,7 +428,7 @@ fn impl_floor(val: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     doc = "Returns the smallest integer that is greater than or equal to self",
     type_params(T: int | float),
     params(val: T),
-    returns(UnitOf(T, int))
+    returns(Units.Of(T, int))
 )]
 fn impl_ceil(val: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     let val = as_float(val)?;
@@ -439,7 +439,7 @@ fn impl_ceil(val: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     doc = "Returns the nearest integer to self. If a value is half-way between two integers, round away from 0.0",
     type_params(T: int | float),
     params(val: T),
-    returns(UnitOf(T, int))
+    returns(Units.Of(T, int))
 )]
 fn impl_round(val: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     let val = as_float(val)?;
@@ -516,7 +516,7 @@ fn impl_arctan2(val: DukaFloat, val2: DukaFloat) -> Result<RuntimeValue, DukaRun
     doc = "Returns the square root of a number. Returns NaN if self is a negative number other than -0.0",
     type_params(T: int | float),
     params(val: T),
-    returns(Sqrt(T))
+    returns(Units.Sqrt(T))
 )]
 fn impl_sqrt(val: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     let val = as_float(val)?;
@@ -649,7 +649,7 @@ fn impl_sign(val: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     doc = "Clamp a number into [lo, hi]",
     type_params(T: int | float),
     params(x: T, lo: T, hi: T),
-    returns(UnitOf(T, float)),
+    returns(Units.Of(T, float)),
 )]
 fn impl_clamp(
     x: RuntimeValue,
