@@ -13,11 +13,6 @@ macro_rules! constraints {
         ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Constraints($($t)*))
     };
 }
-macro_rules! tagged {
-    ($($t:tt)*) => {
-        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Tagged { $($t)* })
-    };
-}
 macro_rules! tvp {
     (TypeKind::Ext($($t:tt)*)) => {
         ::duka_shared::dtype::TypeKind::Ext($($t)*)
@@ -84,7 +79,7 @@ use duka_shared::{
     config::DukaAnalyzerConfig,
     constants::{catt, ccallish, cpar, ctype},
     docs::{BuiltinInfo, ConstraintMeta, WhereMeta},
-    dtype::{FunctionType, Type, TypeVar},
+    dtype::{FunctionType, Type, TypeVar, TypeVarBehavior, TypeVarMode},
     errors::{DukaErrorKind, DukaSemanticError, DukaSpannedError, Span},
     types::{DukaAdapter, DukaAnalyzer, SourceInfo},
     utils::{ScopeType, SymbolTable},
@@ -165,14 +160,15 @@ use crate::{
     },
     parser::ast::{
         Attrs, Block, DukaChunk, EnumDef, EnumVariant, Expr, FuncBody, If, IfClause, Match,
-        MatchClause, Node, NodeKind, ObjectDef, ObjectProperty, Param, ParamMode, Path, PathSuffix,
-        Stmt, TypeDesc, TypeFnParam, TypeParam, WhereClause, doc_text, has_attr,
+        MatchClause, Node, NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, Stmt,
+        TypeDesc, TypeFnParam, TypeParam, TypeParamBehavior, TypeParamMode, WhereClause, doc_text,
+        has_attr,
     },
 };
 
 pub use objects::{
     DeclaredTypeParam, EnumType, EnumVariantInfo, MethodLink, ObjectMember, ObjectMethod,
-    ObjectType, PatternVariant, declared_type_params,
+    ObjectType, PatternVariant, declared_type_params, declared_type_params_of,
 };
 
 pub trait Visit {
@@ -891,11 +887,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
                                 .base
                                 .as_ref()
                                 .map(|(b, sp)| (b.clone().into_boxed_str(), *sp)),
-                            type_params: od
-                                .type_params
-                                .iter()
-                                .map(|TypeParam((n, _), ..)| n.clone().into_boxed_str())
-                                .collect(),
+                            type_params: declared_type_params_of(&od.type_params),
                             members: members.into(),
                             methods: methods.into(),
                             decl_span: stmt.1,
@@ -1181,12 +1173,15 @@ fn method_sig(body: &FuncBody) -> FunctionType {
             .1
             .iter()
             .map(
-                |TypeParam((name, _), bound, default, mode, literal)| TypeVar {
+                |TypeParam((name, _), bound, default, mode, behavior)| TypeVar {
                     name: name.clone().into_boxed_str(),
                     bound: bound.as_ref().map(|b| Box::new(b.as_type())),
                     default: default.as_ref().map(|d| Box::new(d.as_type())),
-                    literal: *literal,
-                    pack: *mode == ParamMode::Pack,
+                    behavior: behavior.into_type_var(),
+                    mode: match mode {
+                        TypeParamMode::Fixed => TypeVarMode::Fixed,
+                        TypeParamMode::Pack => TypeVarMode::Pack,
+                    },
                 },
             )
             .collect(),
@@ -1405,11 +1400,7 @@ pub fn seed_objects(
                 .base
                 .as_ref()
                 .map(|(b, sp)| (b.clone().into_boxed_str(), *sp)),
-            type_params: od
-                .type_params
-                .iter()
-                .map(|TypeParam((n, _), ..)| n.clone().into_boxed_str())
-                .collect(),
+            type_params: declared_type_params_of(&od.type_params),
             members: members.into(),
             methods: methods.into(),
             decl_span: crate::analyzer::objects::object_span(od),
@@ -1470,7 +1461,7 @@ fn pattern_variant_of(path: &crate::parser::ast::Path) -> Option<PatternVariant>
 }
 
 pub fn collect_pattern_variants(chunk: &crate::parser::ast::DukaChunk) -> Vec<PatternVariant> {
-    use crate::parser::ast::{Destructuring, MatchClause, NodeKind, PatternTerm};
+    use crate::parser::ast::{Destructuring, NodeKind, PatternTerm};
     struct Walk(Vec<PatternVariant>);
     impl Visitor for Walk {
         fn visit_node(&mut self, node: &crate::parser::ast::Node) {
@@ -1641,11 +1632,7 @@ pub fn seed_enums(
                 global: ed.global,
                 base: None,
                 base_ref: None,
-                type_params: ed
-                    .type_params
-                    .iter()
-                    .map(|TypeParam((n, _), ..)| n.clone().into_boxed_str())
-                    .collect(),
+                type_params: declared_type_params_of(&ed.type_params),
                 members: members.into(),
                 methods: [].into(),
                 decl_span: ed.name.1,
@@ -1655,11 +1642,7 @@ pub fn seed_enums(
         analysis.enums.push(EnumType {
             name,
             global: ed.global,
-            type_params: ed
-                .type_params
-                .iter()
-                .map(|TypeParam((n, _), ..)| n.clone().into_boxed_str())
-                .collect(),
+            type_params: declared_type_params_of(&ed.type_params),
             repr: ed.repr.clone(),
             flags: crate::parser::ast::has_attr(&ed.attrs, catt::FLAGS),
             params: ed.params.clone(),

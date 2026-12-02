@@ -280,7 +280,7 @@ fn type_path(path: &Path) -> Result<TypePath, DukaTypeParseError> {
 }
 
 pub fn make_fn_decl(body: &crate::parser::ast::FuncBody) -> Option<Box<FnDecl>> {
-    use crate::parser::ast::{ParamMode, TypeParam};
+    use crate::parser::ast::{TypeParam, TypeParamMode};
     let params = body
         .1
         .iter()
@@ -297,8 +297,8 @@ pub fn make_fn_decl(body: &crate::parser::ast::FuncBody) -> Option<Box<FnDecl>> 
                     .map(|d| type_desc_to_type_expr(d))
                     .transpose()
                     .ok()?,
-                pack: *mode == ParamMode::Pack,
-                literal: *literal,
+                mode: mode.type_var(),
+                behavior: literal.into_type_var(),
             })
         })
         .collect::<Option<Box<[_]>>>()?;

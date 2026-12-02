@@ -8,7 +8,9 @@ use std::fmt::Display;
 use crate::{
     attributes::{self, AttrReturns, Attributes},
     constants::ctype,
-    dtype::{DukaType, FunctionType, ReadonlyKind, Type, TypeKind, TypeVar},
+    dtype::{
+        DukaType, FunctionType, Immutability, Type, TypeKind, TypeVar, TypeVarBehavior, TypeVarMode,
+    },
     value::ConstValue,
 };
 
@@ -328,8 +330,16 @@ impl MetaInfo {
                     .default
                     .clone()
                     .map(|d| Box::new(d.into_type_with(resolve))),
-                literal: v.literal,
-                pack: v.pack,
+                behavior: if v.literal {
+                    TypeVarBehavior::Const
+                } else {
+                    TypeVarBehavior::Default
+                },
+                mode: if v.pack {
+                    TypeVarMode::Pack
+                } else {
+                    TypeVarMode::Fixed
+                },
             })
             .collect()
     }
@@ -502,7 +512,7 @@ pub struct ParamMeta {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DocType {
     Base(Type),
-    Modified(&'static DocType, ReadonlyKind),
+    Modified(&'static DocType, Immutability),
     /// This is special for compile-time
     StringLiteral(&'static str),
     /// A type parameter the signature declares, written as the bare name. A
@@ -628,8 +638,16 @@ impl DocType {
                                 .default
                                 .clone()
                                 .map(|d| Box::new(d.into_type_with(resolve))),
-                            literal: v.literal,
-                            pack: v.pack,
+                            behavior: if v.literal {
+                                TypeVarBehavior::Const
+                            } else {
+                                TypeVarBehavior::Default
+                            },
+                            mode: if v.pack {
+                                TypeVarMode::Pack
+                            } else {
+                                TypeVarMode::Fixed
+                            },
                         })
                         .collect(),
                     decl: None,
@@ -647,11 +665,11 @@ impl Display for DocType {
             match self {
                 DocType::StringLiteral(sl) => format!("{sl:?}"),
                 DocType::Base(t) => t.to_string(),
-                DocType::Modified(inner, ReadonlyKind::Shallow) => {
+                DocType::Modified(inner, Immutability::Shallow) => {
                     format!("readonly(shallow) {inner}")
                 }
-                DocType::Modified(inner, ReadonlyKind::Deep) => format!("readonly {inner}"),
-                DocType::Modified(inner, ReadonlyKind::Mutable) => format!("mutable {inner}"),
+                DocType::Modified(inner, Immutability::Deep) => format!("readonly {inner}"),
+                DocType::Modified(inner, Immutability::Mutable) => format!("mutable {inner}"),
                 DocType::Param(name) => (*name).to_owned(),
                 DocType::Named(name, params) =>
                     if params.is_empty() {
@@ -913,6 +931,6 @@ mod tests {
         assert_eq!(var.name.as_ref(), "T");
         assert_eq!(var.bound.as_deref(), Some(&Type::Int));
         assert_eq!(var.default.as_deref(), Some(&Type::String));
-        assert!(var.pack);
+        assert!(matches!(var.mode, TypeVarMode::Pack));
     }
 }

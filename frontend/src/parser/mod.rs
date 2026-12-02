@@ -31,8 +31,8 @@ use crate::{
     parser::{
         ast::{
             Attr, AttrName, BangCollectedSource, BangDoNode, DestructingTableTerm, DestructingTerm,
-            Destructuring, ExprOrStmt, ParamMode, TypeField, TypeOp, TypeParam, WhereClause,
-            get_typeop_info, type_access, type_application,
+            Destructuring, ExprOrStmt, TypeField, TypeOp, TypeParam, TypeParamBehavior,
+            TypeParamMode, WhereClause, get_typeop_info, type_access, type_application,
         },
         bang::{BangExprHandler, BangHandler, BangHandlers, BangStmtHandler, ParserAPI},
     },
@@ -243,6 +243,9 @@ pub struct Parser<T> {
     typing_context: bool,
     kinding_context: bool,
     in_type_args: bool,
+    /// Set while a type is being read speculatively from an expression atom:
+    /// `and`/`or` then belong to the surrounding expression, not to the type.
+    suppress_type_logic: bool,
 
     // --! chunk-level attributes
     chunk_attrs: Attrs,
@@ -259,6 +262,7 @@ struct ParserCheckpoint {
     current_span: Span,
     logic_lengths: (usize, usize, usize),
     typing_context: bool,
+    suppress_type_logic: bool,
     in_type_args: bool,
     kind_position: bool,
 }
@@ -407,6 +411,7 @@ impl Parser<Token> {
             source_info: stream.source_info,
             config,
             typing_context: false,
+            suppress_type_logic: false,
             in_type_args: false,
             kinding_context: false,
             chunk_attrs: [].into(),
@@ -766,6 +771,7 @@ impl Parser<Token> {
                 self.logic.queries.len(),
             ),
             typing_context: self.typing_context,
+            suppress_type_logic: self.suppress_type_logic,
             in_type_args: self.in_type_args,
             kind_position: self.kinding_context,
         }
@@ -3195,10 +3201,18 @@ impl Parser<Token> {
     fn ty_par_def_list(&mut self) -> Result<Vec<TypeParam>, DukaSpannedError> {
         let mut res: Vec<TypeParam> = vec![];
         loop {
-            let (mode, literal) = oneof! {if self.then(TokenKind::Dots)? {
-                (ParamMode::Pack, false)
+            let (mode, behavior) = oneof! {if self.then(TokenKind::Dots)? {
+                (TypeParamMode::Pack, TypeParamBehavior::Default)
             } else {
-                (ParamMode::Fixed, self.then_keyword(ctype::CONST)?)
+                (TypeParamMode::Fixed, if self.then_keyword(ctype::CONST)? {
+                    TypeParamBehavior::Const
+                } else if self.then(TokenKind::In)? {
+                    TypeParamBehavior::In
+                } else if self.then_keyword("out")? {
+                    TypeParamBehavior::Out
+                } else {
+                    TypeParamBehavior::Default
+                })
             }};
             let name = self.must_type_name()?;
             let read_type = |p: &mut Self| {
@@ -3218,7 +3232,7 @@ impl Parser<Token> {
             } else {
                 None
             }];
-            res.push(TypeParam(name, bound, default, mode, literal));
+            res.push(TypeParam(name, bound, default, mode, behavior));
             if !self.then(TokenKind::Comma)? {
                 break;
             }
@@ -3849,7 +3863,12 @@ impl Parser<Token> {
         }
         let saved = self.config.default_nonnilable;
         self.config.default_nonnilable = true;
+        // A type read from an expression atom stops at the atom: `a and b` is
+        // the expression's `and`, not a type-level conjunction of two values.
+        let saved_logic = self.suppress_type_logic;
+        self.suppress_type_logic = true;
         let result = self.parse_annotated(0);
+        self.suppress_type_logic = saved_logic;
         self.config.default_nonnilable = saved;
         result.map(Some)
     }
@@ -3992,7 +4011,9 @@ impl Parser<Token> {
         let Some(mut atom) = self.try_type_atom_inner()? else {
             return Ok(None);
         };
-        while matches!(&self.peek_token(0)?.0, TokenKind::And | TokenKind::Or) {
+        while !self.suppress_type_logic
+            && matches!(&self.peek_token(0)?.0, TokenKind::And | TokenKind::Or)
+        {
             let op = if self.then(TokenKind::And)? {
                 BinOp::And
             } else {
@@ -5481,6 +5502,7 @@ impl Parser<Token> {
                     queries: previous.logic.queries.to_slice()[..queries].to_vec().into(),
                 };
                 parser.typing_context = checkpoint.typing_context;
+                parser.suppress_type_logic = checkpoint.suppress_type_logic;
                 parser.in_type_args = checkpoint.in_type_args;
                 parser.kinding_context = checkpoint.kind_position;
                 prefix.extend(previous.nodes.into_iter().take(index));

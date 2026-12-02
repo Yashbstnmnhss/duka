@@ -53,27 +53,6 @@ type function NonEmpty(T) = [T, ...T]
 local pair: Pair(int) = [1, 2]
 ```
 
-## Nilable & nonnilable
-
-- With `default_nonnilable = true`, all values are nonnilable in default. Write
-  `type?` to mark one nilable, same as `type | nil`.
-- With `default_nonnilable = false`, everything accepts `nil` in default. Write
-  `type!` to mark one nonnilable.
-
-`default_nonnilable` is **true** by default.
-
-```duka del={2}
--- default_nonnilable = true
-local a: int = nil -- TypeMismatchErr
-local b: int? = nil -- Ok
-```
-
-```duka del={3}
--- default_nonnilable = false
-local a: int = nil -- Ok
-local b: int! = nil -- TypeMismatchErr
-```
-
 ## Union type
 
 Make one with `|`. `any` cannot sit in a union, the whole thing collapses into
@@ -167,11 +146,7 @@ You can directly pass a type function as a **type fn** type. `type fn() ... end`
 All type function collapse into `any` when passed in value-context
 :::
 
-## With some marks
-
-Types support to carry some kinds of marks.
-
-### With `Metatable`
+## With `Metatable`
 
 `object`, `table` and `TypeTable` (table-like type) supports to carry on its metatable's type.
 Two built-in type functions `WithMetatable` `GetMetatable` provide ability to fetch or modify metatable's type for given table-like type. And built-in functions like `set_metatable` use them as return value's type.
@@ -187,7 +162,40 @@ local c: bool = #a
 
 **For type-context**: you can use metamethod in type-context when a metamethod with `type fn` type is defined in that type table, evaluator will call it automatically like runtime-behaviour in type-context.
 
-### With `Brand`
+## Type modifiers
+
+### Immutability
+
+All types are mutable by default, but with `Readonly`, `ShallowReadonly` and `Mutable` type functions, you can change the immutability (or mutability) of a type. Here are the differnces:
+
+- `int`: default, mutable.
+- `readonly int`: created by `Readonly(int)` or `ShallowReadonly`, immutable. Former protects the type deeply (like for object itself and its properties), while latter only protects shallowly the type itself without its children.
+- `mutable int`: created by `Readonly(int)`, this is useful in parameter of a function, where you require the parameter must be able to change.
+
+### Nilability
+
+- With `default_nonnilable = true`, all values are nonnilable in default. Write
+  `type?` to mark one nilable, same as `type | nil`. Type function `Optional`.
+- With `default_nonnilable = false`, everything accepts `nil` in default. Write
+  `type!` to mark one nonnilable. Type function `NonNil`.
+
+`default_nonnilable` is **true** by default.
+
+```duka del={2}
+-- default_nonnilable = true
+local a: int = nil -- TypeMismatchErr
+local b: int? = nil -- Ok
+```
+
+```duka del={3}
+-- default_nonnilable = false
+local a: int = nil -- Ok
+local b: int! = nil -- TypeMismatchErr
+```
+
+### Markers
+
+#### With `Brand`
 
 A brand is a name a type carries. `WithBrand(T, "name")` puts one on any type.
 
@@ -208,7 +216,7 @@ A label has no algebra: `a + a` is another `UserId`, but `a * a` is a type
 error, because an id is not a quantity. If you want multiplication, you want a
 unit.
 
-### With `Unit`
+#### With `Unit`
 
 A unit is a type table: `Unit("m/s^2")` parses the text into a **unit type-context userdata**,
 and `WithUnit(T, U)` puts that unit on a number. Only `int` and `float` can wear one.
@@ -263,7 +271,7 @@ for the half power; it is the same operation with a written-down rule.
 they were handed. String, json and io builtins do not know about units: they
 read a labelled value as its base.
 
-### With `Pattern`
+#### With `Pattern`
 
 A pattern is a value constraint carried by a type. Write it after `& where()`:
 `int & where(> 0 and <= 65535)` is the type of an integer in that range. `&` takes intersection of them. A pattern travels with the type and
@@ -317,7 +325,7 @@ A label and a pattern compose, and the label is outside:
 type Port = WithBrand(int & where(0, 65536), "port") --int ∈[0, 65536) ::port::
 ```
 
-### Affinity
+##### Affinity
 
 ## Function type
 
@@ -471,6 +479,26 @@ function f<T>(x: T) where T: Point, Sized(T), type V = T
 - `type V = T` — a type-level binding, `type {A, B} = T` binds more than one
 
 The whole list is optional, each clause is checked on its own.
+
+### Modes
+
+There are two modes for generics: `Fixed` (by default) and `Pack` (like vararg).
+
+```duka
+function f<Single, ...Many>()
+end
+
+f.<int, string, bool>() -- Single = int; Many = [string, bool]
+```
+
+### Behavior
+
+There are valid behaviors:
+
+- By default: **invariant**, the exact same type.
+- `out`: **covariant**, like `array<Dog>` accepts `array<Animal>`.
+- `in`: **contravariant**, like `Func<Animal>` accepts `Func<Dog>`.
+- `const`: prefers to be derived as **literal type**, like `1` is derived as `1 (literal type)` instead of `int`. See `as_const` built-in function.
 
 ## Kinds
 

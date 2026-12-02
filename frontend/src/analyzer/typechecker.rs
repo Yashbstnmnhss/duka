@@ -21,6 +21,7 @@ use duka_shared::{
     value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt},
 };
 
+use crate::analyzer::builtin::arg::units_of;
 use crate::analyzer::{BindingKind, BuiltinRules, GenericBinding, ModuleType, attributes};
 
 use crate::solver;
@@ -34,13 +35,14 @@ use crate::{
     },
     parser::ast::{
         Attrs, Block, DestructingTerm, Destructuring, DukaChunk, Expr, Field, FuncBody,
-        FunctionSig, If, IfClause, Match, MatchClause, Node, NodeKind, Param, ParamMode, Path,
-        PathSuffix, ReturnAnnotation, Stmt, TypeDesc, TypeFnParam, TypeParam, WhereClause,
+        FunctionSig, If, IfClause, Match, MatchClause, Node, NodeKind, Param, Path, PathSuffix,
+        ReturnAnnotation, Stmt, TypeDesc, TypeFnParam, TypeParam, TypeParamBehavior, TypeParamMode,
+        WhereClause,
     },
 };
 use duka_shared::attributes::AttrReturns;
 use duka_shared::docs::{ConstraintMeta, DocType, WhereMeta};
-use duka_shared::dtype::{DukaType, ReadonlyKind, TypeMark};
+use duka_shared::dtype::{DukaType, Immutability, TypeMark, TypeVarBehavior, TypeVarMode};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeChecker;
@@ -466,7 +468,7 @@ fn path_last_name(path: &crate::parser::ast::Path) -> Option<Box<str>> {
 fn enum_named(checker: &mut TypeCheckerCtx<'_>, name: &str) -> Option<Type> {
     let id = checker.env.enums.iter().position(|e| &*e.name == name)?;
     let e = &checker.env.enums[id];
-    let names: Vec<&str> = e.type_params.iter().map(|n| &**n).collect();
+    let names: Vec<&str> = e.type_params.iter().map(|p| p.name.as_ref()).collect();
     let value = TypeKind::Enum {
         id,
         name: e.name.clone(),
@@ -482,8 +484,10 @@ fn enum_named(checker: &mut TypeCheckerCtx<'_>, name: &str) -> Option<Type> {
     let vars: Vec<TypeVar> = e
         .type_params
         .iter()
-        .map(|n| TypeVar {
-            name: n.clone(),
+        .map(|p| TypeVar {
+            name: p.name.clone(),
+            behavior: p.behavior,
+            mode: p.mode,
             ..Default::default()
         })
         .collect();
@@ -935,6 +939,15 @@ fn build_concept_err(node: &NodeKind, args: Option<&str>) -> DukaSemanticError {
     }
 }
 
+pub(crate) fn is_unit_descriptor(value: &TypeValue) -> bool {
+    match &(value.untag().to_type()).kind {
+        TypeKind::Record(_, Some(mt)) => {
+            matches!( &(*mt).kind, TypeKind::Record(fields, _) if fields.iter().any(|(k, _)| matches!(k, ConstValue::String(s) if s.as_ref() == b"__mul")))
+        }
+        _ => false,
+    }
+}
+
 impl<'a> TypeCheckerCtx<'a> {
     fn new(
         source: Arc<SourceInfo>,
@@ -1232,7 +1245,7 @@ impl<'a> TypeCheckerCtx<'a> {
 
         let symbol = self.env.viewer.lookup_anywhere(name)?;
         match &symbol.symbol_type {
-            SymbolType::Constant(cv) => Some(cv.type_of().readonly(ReadonlyKind::Deep)),
+            SymbolType::Constant(cv) => Some(cv.type_of().readonly(Immutability::Deep)),
             SymbolType::TypeAlias(id) => alias_type(&self.env.aliases.get(*id)?.1),
             _ => symbol.ty.as_deref().cloned(),
         }
@@ -1368,13 +1381,11 @@ impl<'a> TypeCheckerCtx<'a> {
     /// Declares each name a destructuring binds, with the type that value has at
     /// that place in the pattern.
     fn declare_destructured(&mut self, pattern: &Destructuring, value: &Type) {
-        if let Destructuring::Variant(_, _, terms) = pattern
+        if let Destructuring::Variant(path, _, terms) = pattern
             && let TypeKind::Enum {
-                id,
-                module,
-                variant: Some(v),
-                ..
+                id, args, module, ..
             } = &(value).kind
+            && let Some(want) = path_last_name(path)
         {
             let en = match module {
                 Some(m) => self
@@ -1385,13 +1396,20 @@ impl<'a> TypeCheckerCtx<'a> {
                 None => self.env.enums.get(*id),
             };
             if let Some(en) = en
-                && let Some(info) = en.variants.iter().find(|x| x.name.as_ref() == v.as_ref())
+                && let Some(info) = en.variants.iter().find(|x| x.name == want)
             {
+                let names: Vec<&str> = en.type_params.iter().map(|p| p.name.as_ref()).collect();
                 for (idx, term) in terms.iter().enumerate() {
                     if let DestructingTerm::Bind(name) = term
                         && let Some(param) = info.params.as_ref().and_then(|ps| ps.get(idx))
                     {
                         let ty = self.resolve_type_quiet(param);
+                        let subst: HashMap<Box<str>, Type> = names
+                            .iter()
+                            .zip(args.iter())
+                            .map(|(name, arg)| ((*name).into(), arg.clone()))
+                            .collect();
+                        let ty = substitute_params(&ty, &subst);
                         self.declare_inferred(&name.0, name.1, ty, true);
                     }
                 }
@@ -1933,8 +1951,8 @@ impl<'a> TypeCheckerCtx<'a> {
             .with_self_ty(self_ty);
         match &(ev.eval_type(td).without_tag()).kind {
             TypeKind::Ext(TypeLeaf::UserData(d)) => Some(d.payload.display()),
-            other if crate::analyzer::builtin::is_unit_descriptor(&DukaType::new(other.clone())) => {
-                crate::analyzer::builtin::units_of(&DukaType::new(other.clone()))
+            other if is_unit_descriptor(&DukaType::new(other.clone())) => {
+                units_of(&DukaType::new(other.clone()))
                     .ok()
                     .map(|units| format!("<{units}>"))
             }
@@ -2061,10 +2079,9 @@ impl TypeCheckerCtx<'_> {
                         splice_ty = builtin;
                         return None;
                     }
-                    if !type_params
-                        .iter()
-                        .any(|TypeParam((n, _), .., mode, _)| n == name && *mode == ParamMode::Pack)
-                        && !bound_names.contains(&name.as_str())
+                    if !type_params.iter().any(|TypeParam((n, _), .., mode, _)| {
+                        n == name && *mode == TypeParamMode::Pack
+                    }) && !bound_names.contains(&name.as_str())
                     {
                         self.err(DukaSemanticError::UnknownType(name.clone().into()), *span);
                     }
@@ -2113,8 +2130,8 @@ impl TypeCheckerCtx<'_> {
                     ))
                 }),
 
-                literal: *prefer_literal,
-                pack: *mode == ParamMode::Pack,
+                behavior: prefer_literal.into_type_var(),
+                mode: mode.type_var(),
             });
         }
         let effects = match attributes::get_effects(attrs) {
@@ -2182,7 +2199,7 @@ impl TypeCheckerCtx<'_> {
             var_arg_bind: body.var_arg_bind().map(|(name, span)| {
                 if !type_params
                     .iter()
-                    .any(|TypeParam((n, _), .., mode, _)| n == name && *mode == ParamMode::Pack)
+                    .any(|TypeParam((n, _), .., mode, _)| n == name && *mode == TypeParamMode::Pack)
                 {
                     self.err(DukaSemanticError::UnknownType(name.clone().into()), *span);
                 }
@@ -4078,10 +4095,18 @@ impl TypeCheckerCtx<'_> {
     fn infer_if_expr(&mut self, if_: &If) -> Type {
         let mut parts = vec![];
         for clause in std::iter::once(&if_.0).chain(if_.1.iter()) {
-            parts.push(self.infer_branch_value(&clause.0));
+            self.visit_block(true);
+            let ty = self.infer_branch_value(&clause.0);
+            self.visit_block(false);
+            parts.push(ty);
         }
         match &if_.2 {
-            Some(els) => parts.push(self.infer_branch_value(els)),
+            Some(els) => {
+                self.visit_block(true);
+                let ty = self.infer_branch_value(els);
+                self.visit_block(false);
+                parts.push(ty);
+            }
             None => parts.push(Type::Nil),
         }
         parts.retain(|t| *t != Type::Never);
@@ -4147,6 +4172,15 @@ impl TypeCheckerCtx<'_> {
     }
 
     fn infer_branch_value(&mut self, block: &Block) -> Type {
+        // The statements before the value declare the names the value reads.
+        // In an expression-position `if`/`match` they have not been walked yet,
+        // so their types have to be established before the trailing value is
+        // inferred.
+        if block.0.len() > 1 {
+            for stmt in &block.0[..block.0.len() - 1] {
+                stmt.visit(self);
+            }
+        }
         match block.0.last() {
             Some(Node(NodeKind::Expr(e), _)) => self.infer_expr(e),
             Some(Node(NodeKind::Return(values, _), _)) => values
@@ -4232,7 +4266,7 @@ impl TypeCheckerCtx<'_> {
                     } else {
                         c.type_params
                             .iter()
-                            .map(|n| Type::Param(n.clone()))
+                            .map(|p| Type::Param(p.name.clone()))
                             .collect()
                     },
                     module: module.clone(),
@@ -4313,7 +4347,7 @@ impl TypeCheckerCtx<'_> {
             args: obj
                 .type_params
                 .iter()
-                .map(|n| Type::Param(n.clone()))
+                .map(|p| Type::Param(p.name.clone()))
                 .collect(),
             module: self.env.module.clone(),
             mt: None,
@@ -4370,13 +4404,13 @@ impl TypeCheckerCtx<'_> {
                             _ => c
                                 .type_params
                                 .iter()
-                                .map(|n| Type::Param(n.clone()))
+                                .map(|p| Type::Param(p.name.clone()))
                                 .collect(),
                         }
                     } else {
                         c.type_params
                             .iter()
-                            .map(|n| Type::Param(n.clone()))
+                            .map(|p| Type::Param(p.name.clone()))
                             .collect()
                     },
                     module: match &(ty).kind {
@@ -4456,7 +4490,7 @@ impl TypeCheckerCtx<'_> {
             bindings: class
                 .type_params
                 .iter()
-                .cloned()
+                .map(|p| p.name.clone())
                 .zip(args.iter().cloned())
                 .collect(),
             ..Default::default()
@@ -4471,9 +4505,10 @@ impl TypeCheckerCtx<'_> {
     /// unresolved lookup answers `any`. The arguments go in afterwards, because it
     /// is the resolved type that mentions them.
     fn member_type_of(&mut self, recv: &Type, declared: &TypeDesc, self_ty: Option<&Type>) -> Type {
-        let names: Option<Vec<Box<str>>> = self
-            .object_class(recv)
-            .and_then(|class| (!class.type_params.is_empty()).then(|| class.type_params.to_vec()));
+        let names: Option<Vec<Box<str>>> = self.object_class(recv).and_then(|class| {
+            (!class.type_params.is_empty())
+                .then(|| class.type_params.iter().map(|p| p.name.clone()).collect())
+        });
         let self_ty = self_ty.cloned();
         let resolved = match names {
             Some(names) => {
@@ -4661,7 +4696,7 @@ impl TypeCheckerCtx<'_> {
                     None => self.env.enums.get(*id),
                 };
                 let type_names: Vec<&str> = en
-                    .map(|e| e.type_params.iter().map(|p| p.as_ref()).collect())
+                    .map(|e| e.type_params.iter().map(|p| p.name.as_ref()).collect())
                     .unwrap_or_default();
                 en.and_then(|en| en.variants.iter().find(|x| x.name.as_ref() == v.as_ref()))
                     .and_then(|info| info.params.as_ref())
@@ -4670,12 +4705,17 @@ impl TypeCheckerCtx<'_> {
                             params
                                 .iter()
                                 .map(|p| {
-                                    if let TypeDesc::Pure(DukaType {
-                                        kind: TypeKind::Param(n),
-                                        ..
-                                    }) = &(p)
+                                    let name = match p {
+                                        TypeDesc::Pure(DukaType {
+                                            kind: TypeKind::Param(n),
+                                            ..
+                                        }) => Some(n.as_ref()),
+                                        TypeDesc::Named(n, _) => Some(n.as_ref()),
+                                        _ => None,
+                                    };
+                                    if let Some(name) = name
                                         && let Some(i) =
-                                            type_names.iter().position(|tp| *tp == n.as_ref())
+                                            type_names.iter().position(|tp| *tp == name)
                                         && let Some(ty) = args.get(i)
                                     {
                                         return ty.clone();
@@ -4688,7 +4728,7 @@ impl TypeCheckerCtx<'_> {
                     })
                     .unwrap_or(Type::Any)
             }
-            ty @ TypeKind::Enum {
+            TypeKind::Enum {
                 id, module, args, ..
             } => {
                 if name == csugar::ENUM_VALUE {
@@ -4715,8 +4755,7 @@ impl TypeCheckerCtx<'_> {
                                         .iter()
                                         .map(|x| subst_vars(x.clone(), args, names))
                                         .collect(),
-                                    rest
-                                        .as_deref()
+                                    rest.as_deref()
                                         .map(|r| Box::new(subst_vars(r.clone(), args, names))),
                                 ),
                                 TypeKind::Union(items) => Type::from_union_kept(
@@ -4728,7 +4767,8 @@ impl TypeCheckerCtx<'_> {
                                 other => DukaType::new(other.clone()),
                             }
                         }
-                        let names: Vec<&str> = en.type_params.iter().map(|p| p.as_ref()).collect();
+                        let names: Vec<&str> =
+                            en.type_params.iter().map(|p| p.name.as_ref()).collect();
                         let arity = en
                             .variants
                             .iter()
@@ -5435,12 +5475,8 @@ impl TypeCheckerCtx<'_> {
                 default: v.default.as_deref().cloned(),
                 // a builtin is written in no file a reader can point at
                 span: Span::EMPTY,
-                shape: if v.pack {
-                    ParamMode::Pack
-                } else {
-                    ParamMode::Fixed
-                },
-                literal: v.literal,
+                mode: v.mode,
+                behavior: v.behavior,
             })
             .collect()
     }
@@ -5468,7 +5504,9 @@ impl TypeCheckerCtx<'_> {
             let Some(name) = param_of(formal) else {
                 continue;
             };
-            let wants_literal = vars.iter().any(|v| v.literal && *v.name == **name);
+            let wants_literal = vars
+                .iter()
+                .any(|v| v.behavior == TypeVarBehavior::Const && *v.name == **name);
             if !wants_literal {
                 continue;
             }
@@ -5926,9 +5964,7 @@ impl TypeCheckerCtx<'_> {
                 s.as_bytes().to_vec().into_boxed_slice(),
             ))),
             DocType::Param(name) => TypeDesc::Named((*name).into(), span),
-            DocType::UserData(name) => {
-                TypeDesc::Pure(Type::UserData((*name).into(), None))
-            }
+            DocType::UserData(name) => TypeDesc::Pure(Type::UserData((*name).into(), None)),
             DocType::Named(name, args) => {
                 // a called type function is an expression, not a generic
                 // constructor: the evaluator reaches it through a call node
@@ -6340,7 +6376,7 @@ impl TypeCheckerCtx<'_> {
         if let Some(bind) = &ft.var_arg_bind
             && vars
                 .iter()
-                .any(|v| v.name.as_ref() == bind.as_ref() && v.shape == ParamMode::Pack)
+                .any(|v| v.name.as_ref() == bind.as_ref() && v.mode == TypeVarMode::Pack)
         {
             let start = ft.params.len().min(arg_types.len());
             let items = arg_types[start..].to_vec();
@@ -6361,7 +6397,7 @@ impl TypeCheckerCtx<'_> {
     /// `given` are the type arguments written at the call site, which take
     /// precedence over what the arguments imply.
     fn decl_of(&self, ft: &FunctionType) -> Option<GenericDecl> {
-        use crate::analyzer::typechecker::{GenericDecl, ParamMode};
+        use crate::analyzer::typechecker::{GenericDecl, TypeParamMode};
         use crate::parser::ast::{ReturnAnnotation, TypeParam, WhereClause};
 
         let decl = ft.decl.as_ref()?;
@@ -6377,12 +6413,8 @@ impl TypeCheckerCtx<'_> {
                     p.default
                         .as_ref()
                         .map(|d| crate::analyzer::tcx::type_expr_to_type_desc(d)),
-                    if p.pack {
-                        ParamMode::Pack
-                    } else {
-                        ParamMode::Fixed
-                    },
-                    p.literal,
+                    TypeParamMode::from_type_var(p.mode),
+                    TypeParamBehavior::from_type_var(p.behavior),
                 )
             })
             .collect();

@@ -184,8 +184,23 @@ pub fn inject_builtins(
             }
         }
     }
-    let names: Vec<Box<str>> = analysis.userdata_types.keys().cloned().collect();
-    for name in names {
+    // A userdata that a module declares belongs to that module: `io.File` is
+    // read through `io`, and `userdata io.File` names the same type. Only a
+    // userdata the runtime registers globally is a bare name here.
+    let global_userdata: Vec<Box<str>> = registrations
+        .iter()
+        .filter(|(scope, _)| *scope == MetaScope::Global)
+        .filter_map(|(_, meta)| match &meta.info {
+            MetaItemInfo::Module { inner } => Some(inner.as_ref()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|member| match &member.info {
+            MetaItemInfo::UserData { ty_name, .. } => Some((*ty_name).into()),
+            _ => None,
+        })
+        .collect();
+    for name in global_userdata {
         declare(
             analysis,
             &name,
@@ -351,11 +366,18 @@ fn declare_module(analysis: &mut ScopeAnalysis, meta: &MetaInfo, cfg: &DukaAnaly
         _ => None,
     };
     let Some(fields) = fields else { return };
+    let table = Type::TypeTable(fields, None);
+    // A module is readable from a type position too: `io.File` is a member of
+    // the table `io`, and `userdata io.File` reads the same table.
+    analysis.type_values.insert(
+        meta.name.into(),
+        crate::analyzer::tyval::tv(table.clone()),
+    );
     declare(
         analysis,
         meta.name,
         SymbolType::Variable,
-        Type::TypeTable(fields, None),
+        table,
         meta.attributes(),
     );
 }

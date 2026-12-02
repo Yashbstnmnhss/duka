@@ -27,11 +27,11 @@ impl<L: Display + PartialEq> Display for DukaType<L> {
                 TypeMark::Pattern(pred) => format!("{rendered} & {pred}"),
             };
         }
-        if let Some(readonly) = self.modifiers.readonly {
+        if let Some(readonly) = self.modifiers.immutability {
             rendered = match readonly {
-                ReadonlyKind::Shallow => format!("readonly(shallow) {rendered}"),
-                ReadonlyKind::Deep => format!("readonly {rendered}"),
-                ReadonlyKind::Mutable => format!("mutable {rendered}"),
+                Immutability::Shallow => format!("readonly(shallow) {rendered}"),
+                Immutability::Deep => format!("readonly {rendered}"),
+                Immutability::Mutable => format!("mutable {rendered}"),
             };
         }
         f.write_str(&rendered)
@@ -100,9 +100,9 @@ pub enum TypeKind<L> {
     Ext(L),
 }
 
-/// 类型的可变性
+/// 类型的不可变性
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Info)]
-pub enum ReadonlyKind {
+pub enum Immutability {
     Shallow,
     Deep,
     Mutable,
@@ -132,12 +132,25 @@ pub enum Nilability {
 /// readonly(brand(pattern(int))) while preserving combinations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct TypeModifiers {
-    pub readonly: Option<ReadonlyKind>,
+    pub immutability: Option<Immutability>,
     pub nilability: Option<Nilability>,
     pub marks: Vec<TypeMark>,
 }
 
 impl TypeModifiers {
+    pub fn clear_nominal_marks(&mut self) {
+        self.marks
+            .retain(|i| matches!(i, TypeMark::Pattern(_) | TypeMark::Brand(Label::Unit(_))));
+    }
+    pub fn set_nominal_mark(&mut self, mark: impl Into<Box<str>>) {
+        self.clear_nominal_marks();
+        self.marks
+            .push(TypeMark::Brand(Label::Nominal(mark.into())))
+    }
+    pub fn remove_nominal_mark(&mut self, who: &str) {
+        self.marks
+            .retain(|i| !matches!(i, TypeMark::Brand(Label::Nominal(l)) if &**l == who));
+    }
     pub fn push_mark(&mut self, mark: TypeMark) {
         match &mark {
             TypeMark::Brand(Label::Unit(_)) => {
@@ -184,7 +197,7 @@ impl<L: Clone> DukaType<L> {
         Self {
             kind,
             modifiers: TypeModifiers {
-                readonly: None,
+                immutability: None,
                 nilability: None,
                 marks: Vec::new(),
             },
@@ -319,8 +332,8 @@ impl<L: Clone> DukaType<L> {
         Self::new(TypeKind::Ext(ext))
     }
 
-    pub fn readonly(mut self, kind: ReadonlyKind) -> Self {
-        self.modifiers.readonly = Some(kind);
+    pub fn readonly(mut self, kind: Immutability) -> Self {
+        self.modifiers.immutability = Some(kind);
         self
     }
 }
@@ -342,12 +355,12 @@ impl DukaType<NoExt> {
     }
 
     pub fn deep_readonly(mut self) -> Self {
-        self.modifiers.readonly = Some(ReadonlyKind::Deep);
+        self.modifiers.immutability = Some(Immutability::Deep);
         self
     }
 
     pub fn shallow_readonly(mut self) -> Self {
-        self.modifiers.readonly = Some(ReadonlyKind::Shallow);
+        self.modifiers.immutability = Some(Immutability::Shallow);
         self
     }
 
@@ -362,7 +375,9 @@ impl DukaType<NoExt> {
 
 impl<L> std::ops::Deref for DukaType<L> {
     type Target = TypeKind<L>;
-    fn deref(&self) -> &Self::Target { &self.kind }
+    fn deref(&self) -> &Self::Target {
+        &self.kind
+    }
 }
 
 impl<L: Clone> TypeKind<L> {
@@ -553,10 +568,10 @@ impl DukaType<NoExt> {
             }
         }
 
-        if let Some(required) = self.modifiers.readonly {
-            match (required, actual.modifiers.readonly) {
-                (ReadonlyKind::Mutable, Some(ReadonlyKind::Shallow | ReadonlyKind::Deep))
-                | (ReadonlyKind::Deep, Some(ReadonlyKind::Shallow)) => return false,
+        if let Some(required) = self.modifiers.immutability {
+            match (required, actual.modifiers.immutability) {
+                (Immutability::Mutable, Some(Immutability::Shallow | Immutability::Deep))
+                | (Immutability::Deep, Some(Immutability::Shallow)) => return false,
                 _ => {}
             }
         }
@@ -802,8 +817,8 @@ pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
                     name: v.name.clone(),
                     bound: v.bound.as_deref().map(|b| Box::new(map_type(b, f))),
                     default: v.default.as_deref().map(|d| Box::new(map_type(d, f))),
-                    literal: v.literal,
-                    pack: v.pack,
+                    behavior: v.behavior,
+                    mode: v.mode,
                 })
                 .collect(),
             decl: ft.decl.clone(),
@@ -2304,8 +2319,8 @@ pub struct FnTypeParam {
     pub name: TypeName,
     pub bound: Option<TypeExpr>,
     pub default: Option<TypeExpr>,
-    pub pack: bool,
-    pub literal: bool,
+    pub mode: TypeVarMode,
+    pub behavior: TypeVarBehavior,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2324,6 +2339,48 @@ pub struct FnDecl {
     pub returns: Option<FnReturn>,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, Serialize, Deserialize, Hash)]
+pub enum TypeVarBehavior {
+    #[default]
+    Default,
+    /// <const T>
+    Const,
+    /// <in T>
+    In,
+    /// <out T>
+    Out,
+}
+
+impl Display for TypeVarBehavior {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TypeVarBehavior::Default => write!(f, ""),
+            TypeVarBehavior::Const => write!(f, "const "),
+            TypeVarBehavior::In => write!(f, "in "),
+            TypeVarBehavior::Out => write!(f, "out "),
+        }
+    }
+}
+
+/// This type parameter can be a fixed one, var_arg (many)
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, Serialize, Deserialize, Hash)]
+pub enum TypeVarMode {
+    /// One type, `T`.
+    #[default]
+    Fixed,
+    /// A list of types, `...Ts`.
+    Pack,
+}
+
+impl Display for TypeVarMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fixed => write!(f, ""),
+            Self::Pack => write!(f, "..."),
+        }
+    }
+}
+
 /// A type parameter a signature declares, the `T` of `as.<T>(v: any): T`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct TypeVar {
@@ -2334,19 +2391,14 @@ pub struct TypeVar {
     pub default: Option<Box<Type>>,
     /// `literal T`: the variable wants what the argument *is*, not the type the
     /// argument widens to
-    pub literal: bool,
+    pub behavior: TypeVarBehavior,
     /// `...Ts`: the variable takes the rest of the type arguments as a list
-    pub pack: bool,
+    pub mode: TypeVarMode,
 }
 
 impl Display for TypeVar {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.pack {
-            write!(f, "...")?;
-        }
-        if self.literal {
-            write!(f, "const ")?;
-        }
+        write!(f, "{}{}", self.mode, self.behavior)?;
         write!(f, "{}", self.name)?;
         if let Some(b) = &self.bound {
             write!(f, ": {b}")?;
@@ -2453,24 +2505,143 @@ impl FunctionType {
                     name: v.name.clone(),
                     bound: v.bound.as_deref().map(|b| Box::new(to_param(b))),
                     default: v.default.as_deref().map(|d| Box::new(to_param(d))),
-                    literal: v.literal,
-                    pack: v.pack,
+                    behavior: v.behavior,
+                    mode: v.mode,
                 })
                 .collect(),
             ..self.clone()
         }
     }
 
+    /// The two signatures with every written type-parameter name replaced by
+    /// its index, so `fn<A>(x: A): A` and `fn<B>(x: B): B` compare alike.
+    fn normalized(&self) -> FunctionType {
+        let names: HashMap<&str, usize> = self
+            .type_vars
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.name.as_ref(), i))
+            .collect();
+        let rename = |t: &Type| {
+            map_type(t, &mut |leaf| match &leaf.kind {
+                TypeKind::Param(name) => names.get(name.as_ref()).map(|i| Type::Var(*i)),
+                _ => None,
+            })
+        };
+        FunctionType {
+            params: self.params.iter().map(rename).collect(),
+            returns: self.returns.iter().map(rename).collect(),
+            return_var_arg: self.return_var_arg.as_deref().map(|t| Box::new(rename(t))),
+            type_vars: self
+                .type_vars
+                .iter()
+                .map(|v| TypeVar {
+                    name: v.name.clone(),
+                    bound: v.bound.as_deref().map(|b| Box::new(rename(b))),
+                    default: v.default.as_deref().map(|d| Box::new(rename(d))),
+                    behavior: v.behavior,
+                    mode: v.mode,
+                })
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether a variable occurs anywhere under a type.
+    fn mentions(ty: &Type, index: usize) -> bool {
+        let mut found = false;
+        map_type(ty, &mut |leaf| {
+            if matches!(&leaf.kind, TypeKind::Var(i) if *i == index) {
+                found = true;
+            }
+            None
+        });
+        found
+    }
+
+    /// `out T` may only flow out (returns), `in T` only in (parameters). A bare
+    /// or const parameter has no position restriction.
+    fn variance_positions_ok(&self) -> bool {
+        let ft = self.normalized();
+        ft.type_vars
+            .iter()
+            .enumerate()
+            .all(|(i, v)| match v.behavior {
+                TypeVarBehavior::Out => {
+                    ft.params.iter().all(|p| !Self::mentions(p, i))
+                        && ft
+                            .return_var_arg
+                            .as_deref()
+                            .is_none_or(|t| !Self::mentions(t, i))
+                }
+                TypeVarBehavior::In => {
+                    ft.returns.iter().all(|r| !Self::mentions(r, i))
+                        && ft
+                            .return_var_arg
+                            .as_deref()
+                            .is_none_or(|t| !Self::mentions(t, i))
+                }
+                TypeVarBehavior::Const | TypeVarBehavior::Default => true,
+            })
+    }
+
+    /// A more permissive annotation can stand where a less permissive one is
+    /// wanted; `const` is only an inference hint and never blocks compatibility.
+    fn behavior_compatible(want: TypeVarBehavior, have: TypeVarBehavior) -> bool {
+        if want == TypeVarBehavior::Const || have == TypeVarBehavior::Const {
+            return true;
+        }
+        match want {
+            TypeVarBehavior::Const | TypeVarBehavior::Default => true,
+            TypeVarBehavior::Out => have == TypeVarBehavior::Out,
+            TypeVarBehavior::In => have == TypeVarBehavior::In,
+        }
+    }
+
+    /// Same variables, same variance, and bounds compared in the wanted
+    /// direction.
+    fn type_vars_match(&self, other: &FunctionType) -> bool {
+        if self.type_vars.len() != other.type_vars.len() {
+            return false;
+        }
+        self.type_vars
+            .iter()
+            .zip(other.type_vars.iter())
+            .all(|(want, have)| {
+                if want.mode != have.mode
+                    || !Self::behavior_compatible(want.behavior, have.behavior)
+                {
+                    return false;
+                }
+                match (&want.bound, &have.bound) {
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                    (Some(want_bound), Some(have_bound)) => match want.behavior {
+                        TypeVarBehavior::In => have_bound.accepts(want_bound),
+                        TypeVarBehavior::Out => want_bound.accepts(have_bound),
+                        TypeVarBehavior::Const | TypeVarBehavior::Default => {
+                            want_bound == have_bound
+                        }
+                    },
+                }
+            })
+    }
+
     pub fn accepts(&self, other: &FunctionType) -> bool {
+        if !self.variance_positions_ok() || !other.variance_positions_ok() {
+            return false;
+        }
+        let (want, have) = (self.normalized(), other.normalized());
         // the pre-strict direction on parameters: the wanted signature's
         // parameter types take the given one's, which reads the pair the wrong
         // way round but is what `strict: false` asks for
-        self.params
+        want.params
             .iter()
-            .zip(other.params.iter())
+            .zip(have.params.iter())
             .all(|(a, b)| a.accepts(b))
-            && self.returns_match(other)
-            && self.effects_match(other)
+            && want.returns_match(&have)
+            && want.effects_match(&have)
+            && want.type_vars_match(&have)
     }
 
     /// The direction a call runs in: a signature can stand where another is
@@ -2478,13 +2649,17 @@ impl FunctionType {
     /// the *given* signature's parameters have to accept the *wanted* one's.
     /// Returns keep their ordinary direction -- what comes back flows out.
     pub fn accepts_strict(&self, other: &FunctionType) -> bool {
-        other
-            .params
+        if !self.variance_positions_ok() || !other.variance_positions_ok() {
+            return false;
+        }
+        let (want, have) = (self.normalized(), other.normalized());
+        have.params
             .iter()
-            .zip(self.params.iter())
+            .zip(want.params.iter())
             .all(|(given, wanted)| given.accepts(wanted))
-            && self.returns_match(other)
-            && self.effects_match(other)
+            && want.returns_match(&have)
+            && want.effects_match(&have)
+            && want.type_vars_match(&have)
     }
 
     pub fn effects_match(&self, other: &FunctionType) -> bool {
@@ -2772,10 +2947,10 @@ impl Type {
         (!self.modifiers.eq(&TypeModifiers::default())).then_some(&self.modifiers)
     }
 
-    pub fn is_readonly(&self) -> Option<ReadonlyKind> {
+    pub fn is_readonly(&self) -> Option<Immutability> {
         self.modifiers
-            .readonly
-            .filter(|kind| matches!(kind, ReadonlyKind::Shallow | ReadonlyKind::Deep))
+            .immutability
+            .filter(|kind| matches!(kind, Immutability::Shallow | Immutability::Deep))
     }
 
     #[inline]
@@ -3166,11 +3341,6 @@ impl BitOr for Type {
     }
 }
 
-fn rec_accepts(expected: &Type, actual: &Type) -> bool {
-    let mut visited = std::collections::HashSet::new();
-    rec_bisim_ctx(expected, actual, &mut visited, &mut vec![])
-}
-
 pub(crate) fn rec_bisim(
     expected: &Type,
     actual: &Type,
@@ -3334,10 +3504,41 @@ impl Constraint {
 #[cfg(test)]
 mod tests {
     use super::{
-        Brand, CmpOp, DukaType, FunctionType, Label, NumPred, NumSet, Pattern, Pred, ReadonlyKind,
-        TextPred, Type, TypeKind, TypeMark, TypeModifiers, Units,
+        Brand, CmpOp, DukaType, FunctionType, Immutability, Label, NumPred, NumSet, Pattern, Pred,
+        TextPred, Type, TypeKind, TypeMark, TypeModifiers, TypeVar, TypeVarBehavior, Units,
     };
     use crate::value::{ConstValue, DukaInt};
+
+    #[test]
+    fn function_generics_use_variance_and_are_alpha_equivalent() {
+        let var = |name: &str, behavior| TypeVar {
+            name: name.into(),
+            behavior,
+            ..Default::default()
+        };
+        let fn_ty = |name: &str, behavior, param: Type, ret: Type| FunctionType {
+            params: [param].into(),
+            returns: [ret].into(),
+            type_vars: [var(name, behavior)].into(),
+            ..Default::default()
+        };
+
+        // `out T` may only flow out: using it as a parameter is not well formed.
+        let bad_out = fn_ty("T", TypeVarBehavior::Out, Type::Var(0), Type::Int);
+        assert!(!bad_out.accepts(&bad_out));
+
+        let out = fn_ty("T", TypeVarBehavior::Out, Type::Int, Type::Var(0));
+        let plain = fn_ty("T", TypeVarBehavior::Default, Type::Int, Type::Var(0));
+        assert!(plain.accepts(&out), "a covariant generic fits a plain one");
+        assert!(!out.accepts(&plain), "but not the other way round");
+
+        let a = fn_ty("A", TypeVarBehavior::Out, Type::Int, Type::Var(0));
+        let b = fn_ty("B", TypeVarBehavior::Out, Type::Int, Type::Var(0));
+        assert!(
+            a.accepts(&b),
+            "type-parameter names are bound, not compared"
+        );
+    }
 
     #[test]
     fn accepts_subtyping() {
@@ -3363,20 +3564,20 @@ mod tests {
 
     #[test]
     fn readonly_modifier_is_canonical() {
-        let readonly = Type::Int.readonly(ReadonlyKind::Deep);
+        let readonly = Type::Int.readonly(Immutability::Deep);
         let modified = readonly.modifiers().expect("readonly modifier");
-        assert_eq!(modified.readonly, Some(ReadonlyKind::Deep));
+        assert_eq!(modified.immutability, Some(Immutability::Deep));
     }
 
     #[test]
     fn type_kind_children_keep_their_modifiers() {
-        let legacy = Type::Array(Some(Box::new(Type::Int.readonly(ReadonlyKind::Deep))));
+        let legacy = Type::Array(Some(Box::new(Type::Int.readonly(Immutability::Deep))));
         let migrated = DukaType::from_type(&legacy);
         let TypeKind::Array(Some(inner)) = migrated.kind else {
             panic!("expected array type");
         };
 
-        assert_eq!(inner.modifiers.readonly, Some(ReadonlyKind::Deep));
+        assert_eq!(inner.modifiers.immutability, Some(Immutability::Deep));
         assert_eq!(
             DukaType {
                 kind: TypeKind::Array(Some(inner)),
@@ -3388,10 +3589,10 @@ mod tests {
 
     #[test]
     fn mutable_modifier_rejects_readonly_values() {
-        let mutable = Type::Array(Some(Box::new(Type::Int))).readonly(ReadonlyKind::Mutable);
+        let mutable = Type::Array(Some(Box::new(Type::Int))).readonly(Immutability::Mutable);
         let shallow_readonly =
-            Type::Array(Some(Box::new(Type::Int))).readonly(ReadonlyKind::Shallow);
-        let deep_readonly = Type::Array(Some(Box::new(Type::Int))).readonly(ReadonlyKind::Deep);
+            Type::Array(Some(Box::new(Type::Int))).readonly(Immutability::Shallow);
+        let deep_readonly = Type::Array(Some(Box::new(Type::Int))).readonly(Immutability::Deep);
         let plain = Type::Array(Some(Box::new(Type::Int)));
 
         assert!(mutable.accepts(&plain));
@@ -3399,12 +3600,12 @@ mod tests {
         assert!(!mutable.accepts(&deep_readonly));
         assert!(
             Type::Array(Some(Box::new(Type::Int)))
-                .readonly(ReadonlyKind::Shallow)
+                .readonly(Immutability::Shallow)
                 .accepts(&mutable)
         );
         assert!(
             !Type::Array(Some(Box::new(Type::Int)))
-                .readonly(ReadonlyKind::Deep)
+                .readonly(Immutability::Deep)
                 .accepts(&shallow_readonly)
         );
         assert!(plain.accepts(&deep_readonly));
@@ -3415,11 +3616,11 @@ mod tests {
         let mutable = DukaType::new(TypeKind::Array(Some(Box::new(DukaType::new(
             TypeKind::Int,
         )))))
-        .readonly(ReadonlyKind::Mutable);
+        .readonly(Immutability::Mutable);
         let readonly = DukaType::new(TypeKind::Array(Some(Box::new(DukaType::new(
             TypeKind::Int,
         )))))
-        .readonly(ReadonlyKind::Deep);
+        .readonly(Immutability::Deep);
         assert!(!mutable.accepts(&readonly));
 
         let brand = |name: &str| {
@@ -3635,14 +3836,7 @@ mod tests {
         assert_ne!(plain, with);
         assert_ne!(
             Type::Object(0, "A".into(), None, [].into(), None, None),
-            Type::Object(
-                0,
-                "A".into(),
-                None,
-                [].into(),
-                None,
-                Some(Box::new(meta()))
-            )
+            Type::Object(0, "A".into(), None, [].into(), None, Some(Box::new(meta())))
         );
     }
 
@@ -3714,7 +3908,7 @@ mod tests {
                 None,
                 [].into(),
                 None,
-                Some(Box::new(Type::Int))
+                Some(Box::new(Type::Int)),
             ),
         ] {
             assert_eq!(DukaType::from_type(&ty).to_string(), ty.to_string());
@@ -3816,7 +4010,7 @@ mod tests {
         assert_eq!(unit(Type::Float, "m/s^2").to_string(), "float <m/s^2>");
         assert_eq!(
             pat(Type::Int, Pred::Int(NumPred::half_open(0, 65535))).to_string(),
-            "int ∈[0, 65535)"
+            "int & ∈[0, 65535)"
         );
         assert_eq!(
             brand(
@@ -3824,7 +4018,7 @@ mod tests {
                 "len"
             )
             .to_string(),
-            "int ∈[0, 65535) ::len::"
+            "int & ∈[0, 65535) ::len::"
         );
         assert_eq!(
             (brand(Type::Int, "len") | Type::Nil).to_string(),

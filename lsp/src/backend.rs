@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use duka_lib::duka_frontend::analyzer::DeclaredTypeParam;
 use duka_lib::duka_frontend::analyzer::{
     EnumType, EnumVariantInfo, ObjectType, objects::ObjectMethod,
 };
 use duka_lib::duka_frontend::lexer::token::TokenKind;
 use duka_lib::duka_shared::constants::{ccallish, cgen, cpar, csugar, ctype};
+use duka_lib::duka_shared::utils::Symbol;
 use duka_lib::duka_shared::{
-    dtype::{FunctionType, Type, TypeKind},
+    dtype::{FunctionType, Type, TypeKind, TypeVarMode},
     effects::EffectSet,
     errors::Span,
     types::SourceName,
@@ -4318,29 +4320,17 @@ fn generic_binding_note(analysis: &compile::DocAnalysis, span: Span) -> Option<S
     }
     Some(format!("\n\n{}", card.render()))
 }
-/// The signature of a type function, read off the body the analyzer kept.
-///
-/// A type function's signature is its `FuncBody`: the symbol carries only the
-/// index into `type_fns`, and the parameters and the return annotation are read
-/// from the body rather than back out of the text.
-fn type_fn_signature(
-    analysis: &compile::DocAnalysis,
-    symbol: &duka_lib::duka_shared::utils::Symbol,
-    name: &str,
-) -> String {
-    use duka_lib::duka_frontend::analyzer::typechecker::normalize_generic_names;
-    use duka_lib::duka_frontend::parser::ast::{ReturnAnnotation, TypeDesc, TypeFnParam};
 
-    // a name in a type position that is one of this function's own parameters is
-    // that parameter, not a lookup that finds nothing
+fn type_fn_signature(analysis: &compile::DocAnalysis, symbol: &Symbol, name: &str) -> String {
+    use duka_lib::duka_frontend::analyzer::typechecker::normalize_generic_names;
+    use duka_lib::duka_frontend::parser::ast::{
+        ReturnAnnotation, TypeDesc, TypeFnParam, TypeParam,
+    };
+
     fn type_param_names(body: &duka_lib::duka_frontend::parser::ast::FuncBody) -> Vec<Box<str>> {
         body.1
             .iter()
-            .map(
-                |duka_lib::duka_frontend::parser::ast::TypeParam((n, _), ..)| {
-                    n.as_str().to_owned().into_boxed_str()
-                },
-            )
+            .map(|TypeParam((n, _), ..)| n.as_str().to_owned().into_boxed_str())
             .collect()
     }
     fn show(ty: &TypeDesc, names: &[Box<str>]) -> String {
@@ -4435,9 +4425,6 @@ fn type_fn_signature(
             )
         }),
         SymbolType::InlineTypeFunction(id) => analysis.scope.inline_type_fns.get(*id).map(|f| {
-            // the body is a single type, and a name inside it that the
-            // parameters introduce is that parameter -- leaving it unnamed
-            // would resolve it to `any` at every use, in the hover too
             let names: Vec<_> = f
                 .params
                 .iter()
@@ -4473,21 +4460,7 @@ fn type_fn_signature(
 }
 
 /// The `<T, ...V = int>` a declaration was written with, as recorded.
-///
-/// Placeholders and their defaults, in the order they were written, and nothing
-/// else: a bound is a constraint rather than a slot, so it belongs to the `where`
-/// line -- which carries all of them, in order, whether they were written after
-/// the name or below the signature. The parser folds the two spellings into one
-/// so nothing has to answer for both.
-///
-/// The list is read from the analysis, not from the text: the analyzer keeps each
-/// declaration's parameters as they were written, because order and the `...` in
-/// front of a parameter are part of what was written and a name-keyed table
-/// cannot answer them.
-fn declared_generics(
-    analysis: &compile::DocAnalysis,
-    symbol: &duka_lib::duka_shared::utils::Symbol,
-) -> Option<String> {
+fn declared_generics(analysis: &compile::DocAnalysis, symbol: &Symbol) -> Option<String> {
     let list = analysis
         .scope
         .declared_type_params
@@ -4495,9 +4468,10 @@ fn declared_generics(
         .iter()
         .map(|p| {
             let mut one = String::new();
-            if p.pack {
+            if p.mode == TypeVarMode::Pack {
                 one.push_str("...");
             }
+            one.push_str(&p.behavior.to_string());
             one.push_str(&p.name);
             if let Some(default) = &p.default {
                 one.push_str(" = ");
@@ -4510,15 +4484,6 @@ fn declared_generics(
     (!list.is_empty()).then(|| format!("<{list}>"))
 }
 
-/// The hover for a symbol that has a shape of its own: a type function, a type
-/// parameter, a member or a parameter. Everything else is left to the generic
-/// rendering, which reads `SymbolType` on its own.
-/// Spells a type out, or names it when spelling it out stops being useful.
-///
-/// A record renders as one field per line, and a standard library value like
-/// `string` is a record of forty methods: printing those turns a hover into a
-/// wall of text that says less than the name does. A small record still gets
-/// written out, because an anonymous one has no name to fall back on.
 fn type_label<'a>(name: &'a str, rendered: &'a str) -> Cow<'a, str> {
     let fields = rendered.lines().count();
     if fields > 6 {
@@ -4581,21 +4546,25 @@ fn variant_detail(en: &EnumType, variant: &EnumVariantInfo) -> String {
     }
 }
 
+fn object_type_params(generics: &[DeclaredTypeParam]) -> String {
+    if generics.is_empty() {
+        return String::new();
+    }
+
+    format!(
+        "<{}>",
+        generics
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 fn enum_card(en: Option<&EnumType>, name: &str) -> Card {
     let signature = match en {
         Some(en) => {
-            let generics = if en.type_params.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "<{}>",
-                    en.type_params
-                        .iter()
-                        .map(|p| &**p)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
+            let generics = object_type_params(&en.type_params);
             let repr = en
                 .repr
                 .as_ref()
@@ -4675,8 +4644,6 @@ fn symbol_hover(
         ));
     }
 
-    // A variant written in its own declaration reaches here as the function
-    // the rewrite produced, whose display type says nothing about the enum.
     if let Some((en, variant)) = analysis.scope.enums.iter().find_map(|en| {
         en.variants
             .iter()
@@ -4688,10 +4655,6 @@ fn symbol_hover(
         return Some(convert::to_member_hover(text, token, base, &detail));
     }
 
-    // An enum variant read through its enum (`Color.Red`) reaches here as a
-    // symbol whose kind is whatever the lowered variant happens to be, so the
-    // name alone would render as a function or as the enum itself. Read it off
-    // the enum declaration instead.
     if let Some((en, variant)) = member_base(analysis, token.1)
         .and_then(|base| enum_named(analysis, &base))
         .and_then(|en| {
@@ -4717,13 +4680,13 @@ fn symbol_hover(
                 source: None,
                 is_module: false,
             };
-            // a type context builtin is not a symbol, so this is the only place
-            // its documentation can come from
+
             if let Some(builtin) = docs::type_builtin_view(name) {
                 view.content = builtin.content;
                 view.example = builtin.example;
                 view.source = builtin.source;
             }
+
             convert::to_markup_hover(text, token, &view.render())
         }
         SymbolType::TypeBuiltin => {
@@ -4743,9 +4706,6 @@ fn symbol_hover(
             convert::to_markup_hover(text, token, &card.render())
         }
         SymbolType::TypeBinding { source } => {
-            // Reads as a binding rather than a parameter: `where type V = E` is
-            // not a slot with a bound and a default, it is a name standing for a
-            // type that was written somewhere above.
             let card = Card::new().signature(format!("(type binding) {name} -- from {source}"));
             convert::to_markup_hover(text, token, &card.render())
         }
@@ -4768,10 +4728,6 @@ fn symbol_hover(
         }
         SymbolType::Function => {
             let generics = declared_generics(analysis, symbol);
-            // At a call the signature that answers is the one this call produced,
-            // not the one the declaration was written with -- so the solution goes
-            // into the analysed type, which is the only one of the two a type can
-            // be walked through.
             let solution = call_bindings.and_then(|bs| {
                 let bindings: std::collections::HashMap<_, _> = bs
                     .iter()
@@ -4787,15 +4743,6 @@ fn symbol_hover(
                     ..Default::default()
                 })
             });
-
-            // let effects_note = symbol
-            //     .ty
-            //     .as_deref()
-            //     .and_then(|ty| match ty {
-            //         Type::Function(Some(ft)) => Some(docs::effects_suffix(ft.effects)),
-            //         _ => None,
-            //     })
-            //     .unwrap_or_default();
 
             let signature = match symbol.ty.as_deref().and_then(as_function) {
                 Some(sig) => {
@@ -4849,7 +4796,9 @@ fn symbol_hover(
             }
             hover
         }
-        SymbolType::Variable | SymbolType::Constant(_) => {
+        st @ SymbolType::Variable | st @ SymbolType::Constant(_) => {
+            let is_const = matches!(st, SymbolType::Constant(_));
+
             if let Some(ty) = symbol.ty.as_deref()
                 && let TypeKind::Record(fields, _) = &ty.kind
                 && let Some(first) = fields.first().map(|(_, v)| v.as_ref())
@@ -4865,13 +4814,17 @@ fn symbol_hover(
                 convert::append_markup(&mut hover, convert::DECLARED_NOTE);
                 return Some(hover);
             }
+
             let ty = symbol.ty_display.as_deref().filter(|t| !t.is_empty());
             let signature = match ty {
-                Some(ty) => format!("{name}: {}", type_label(name, ty)),
-                // a name the pass could not type yet is still a name, and showing
-                // it beats showing nothing
+                Some(ty) => format!(
+                    "{}{name}: {}",
+                    if is_const { "const " } else { "" },
+                    type_label(name, ty)
+                ),
                 None => name.to_string(),
             };
+
             let mut card = Card::new().signature(signature);
             if let Some(ty) = symbol.ty.as_deref()
                 && matches!(ty.kind, TypeKind::UserData { .. })
@@ -4895,15 +4848,16 @@ fn symbol_hover(
         }
         _ => return None,
     };
+
     if let Some(note) = generic_note {
         convert::append_markup(&mut hover, note);
     }
-    // What the declaration had to say about itself, carried on the symbol so it
-    // answers the same whether the cursor sits on the declaration or a use.
+
     if let Some(doc) = symbol.attributes.get_doc() {
         let prose = Card::new().prose(doc.as_ref()).render();
         convert::append_markup(&mut hover, &format!("\n\n{prose}"));
     }
+
     if let Some(info) = symbol.attributes.deprecated() {
         let mut note = String::from("\n\n**Deprecated**");
         if !info.reason.is_empty() {

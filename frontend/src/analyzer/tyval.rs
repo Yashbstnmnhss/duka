@@ -4,7 +4,7 @@ use duka_shared::{
     constants::ctype,
     dtype::{
         Brand, Constraint, DukaType, Kind, KindShape, NoExt, Pattern, Pred, Type, TypeKind,
-        TypeMark, Units,
+        TypeMark, TypeModifiers, Units,
     },
     types::{BinOp, UnOp},
     value::ConstValue,
@@ -107,7 +107,23 @@ fn units_from(value: &TypeValue) -> Option<Units> {
     {
         return d.payload.as_any().downcast_ref::<Units>().cloned();
     }
-    crate::analyzer::builtin::units_of(value).ok()
+    crate::analyzer::builtin::arg::units_of(value).ok()
+}
+
+pub(crate) fn unit_table_type(units: &Units) -> Type {
+    Type::TypeTable(
+        units
+            .0
+            .iter()
+            .map(|(name, exp)| {
+                (
+                    ConstValue::String(name.as_bytes().to_vec().into_boxed_slice()),
+                    Box::new(Type::Literal(ConstValue::Int(*exp as i64))),
+                )
+            })
+            .collect(),
+        None,
+    )
 }
 
 impl TypeUserDataPayload for Units {
@@ -127,7 +143,7 @@ impl TypeUserDataPayload for Units {
             .is_some_and(|u| u == self)
     }
     fn as_type(&self) -> Type {
-        crate::analyzer::builtin::unit_table_type(self)
+        unit_table_type(self)
     }
     fn display(&self) -> String {
         format!("<{self}>")
@@ -279,10 +295,30 @@ pub fn brand_value(brand: Brand) -> TypeValue {
 /// The type a value denotes when only comparison or printing matters: a
 /// closure is `any` because there is no table to intern it into, and the
 /// containers are rebuilt around that.
+/// Carries modifiers the type context attached to a value onto the final type
+/// it denotes. `int & where(...)` is `Ext(Final(int))` with a pattern mark on
+/// the context wrapper, so dropping them would drop the pattern.
+fn with_context_modifiers(mut ty: Type, modifiers: &TypeModifiers) -> Type {
+    if ty.modifiers.immutability.is_none() {
+        ty.modifiers.immutability = modifiers.immutability;
+    }
+    if ty.modifiers.nilability.is_none() {
+        ty.modifiers.nilability = modifiers.nilability;
+    }
+    for mark in &modifiers.marks {
+        ty.modifiers.push_mark(mark.clone());
+    }
+    ty
+}
+
 pub fn to_type_lossy(value: &TypeContext) -> Type {
     let kind = match &value.kind {
-        TypeKind::Ext(TypeLeaf::Final(ty)) => return ty.clone(),
-        TypeKind::Ext(TypeLeaf::Tagged { ty, .. }) => return to_type_lossy(ty),
+        TypeKind::Ext(TypeLeaf::Final(ty)) => {
+            return with_context_modifiers(ty.clone(), &value.modifiers);
+        }
+        TypeKind::Ext(TypeLeaf::Tagged { ty, .. }) => {
+            return with_context_modifiers(to_type_lossy(ty), &value.modifiers);
+        }
         TypeKind::Ext(TypeLeaf::Closure(_)) | TypeKind::Ext(TypeLeaf::Constraints(_)) => {
             return Type::Any;
         }
@@ -712,7 +748,7 @@ pub fn collapse(value: &TypeContext) -> Type {
         TypeLeaf::UserData(d) => d.payload.as_type(),
     };
     if let TypeKind::Ext(ext) = &value.kind {
-        return leaf(ext);
+        return with_context_modifiers(leaf(ext), &value.modifiers);
     }
     let kind = match &value.kind {
         TypeKind::Union(ts) => TypeKind::Union(ts.iter().map(collapse).collect()),

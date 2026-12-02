@@ -1,12 +1,12 @@
 use duka_shared::{
-    dtype::{FnDecl, FnWhere, FunctionType, ObjectId, Type, TypeKind},
+    dtype::{
+        FnDecl, FnWhere, FunctionType, ObjectId, Type, TypeKind, TypeVarBehavior, TypeVarMode,
+    },
     errors::Span,
     value::ConstValue,
 };
 
-use crate::parser::ast::{
-    FuncBody, ObjectDef, ObjectProperty, Param, ParamMode, TypeDesc, TypeParam,
-};
+use crate::parser::ast::{FuncBody, ObjectDef, ObjectProperty, Param, TypeDesc, TypeParam};
 
 /// object中的成员(properties)
 #[derive(Debug, Clone, PartialEq)]
@@ -38,10 +38,10 @@ pub struct ObjectType {
     ///
     /// A member that mentions one of them is a function of what the class was
     /// applied to -- the first field of a `Pair<int, string>` is an `int` -- so
-    /// the names are kept here rather than left to resolve as ordinary lookups,
-    /// where a name nobody declared would answer `any` and every application of
-    /// the class would lose its arguments.
-    pub type_params: Box<[Box<str>]>,
+    /// the declarations are kept here rather than left to resolve as ordinary
+    /// lookups, where a name nobody declared would answer `any` and every
+    /// application of the class would lose its arguments.
+    pub type_params: Box<[DeclaredTypeParam]>,
     pub members: Box<[ObjectMember]>,
     pub methods: Box<[ObjectMethod]>,
     pub decl_span: Span,
@@ -67,7 +67,7 @@ pub struct EnumVariantInfo {
 pub struct EnumType {
     pub name: Box<str>,
     pub global: bool,
-    pub type_params: Box<[Box<str>]>,
+    pub type_params: Box<[DeclaredTypeParam]>,
     pub repr: Option<TypeDesc>,
     pub flags: bool,
     pub params: Box<[Param]>,
@@ -124,11 +124,40 @@ pub fn accepts(expected: &Type, actual: &Type, objects: &[ObjectType], fn_types:
                     return false;
                 }
                 if id == aid {
-                    return args.iter().zip(aargs.iter()).all(|(a, b)| a.accepts(b));
+                    let variances = objects.get(id).map(|o| o.type_params.as_ref());
+                    return args
+                        .iter()
+                        .zip(aargs.iter())
+                        .enumerate()
+                        .all(|(i, (a, b))| {
+                            variance_accepts(
+                                a,
+                                b,
+                                variances.and_then(|v| v.get(i)).map(|p| &p.behavior),
+                                objects,
+                                fn_types,
+                            )
+                        });
                 }
                 is_transitively(id, abase, objects) || is_transitively(aid, base, objects)
             },
         ),
+    }
+}
+
+/// How one instantiated type argument is compared. `in T` reverses the check:
+/// a sink of a wider type is usable where a sink of a narrower one is wanted.
+fn variance_accepts(
+    expected: &Type,
+    actual: &Type,
+    behavior: Option<&TypeVarBehavior>,
+    objects: &[ObjectType],
+    fn_types: bool,
+) -> bool {
+    match behavior {
+        Some(TypeVarBehavior::In) => accepts(actual, expected, objects, fn_types),
+        Some(TypeVarBehavior::Out) => accepts(expected, actual, objects, fn_types),
+        Some(TypeVarBehavior::Const | TypeVarBehavior::Default) | None => expected == actual,
     }
 }
 
@@ -143,7 +172,7 @@ fn where_entails(have: Option<&FnDecl>, want: Option<&FnDecl>) -> bool {
     let want_bounds: Vec<_> = want
         .params
         .iter()
-        .filter(|p| p.bound.is_some() || p.pack)
+        .filter(|p| p.bound.is_some() || p.mode == TypeVarMode::Pack)
         .collect();
     if want.wheres.is_empty() && want_bounds.is_empty() {
         return true;
@@ -156,9 +185,12 @@ fn where_entails(have: Option<&FnDecl>, want: Option<&FnDecl>) -> bool {
         .iter()
         .all(|w| have.wheres.iter().any(|h| clause_entails(h, w)));
     let want_bounds_ok = want_bounds.iter().all(|wp| {
-        have.params
-            .iter()
-            .any(|hp| hp.name.0 == wp.name.0 && hp.bound == wp.bound && hp.pack == wp.pack)
+        have.params.iter().any(|hp| {
+            hp.name.0 == wp.name.0
+                && hp.bound == wp.bound
+                && hp.mode == wp.mode
+                && hp.behavior == wp.behavior
+        })
     });
     want_wheres && want_bounds_ok
 }
@@ -240,8 +272,31 @@ pub struct DeclaredTypeParam {
     pub bound: Option<Box<str>>,
     pub default: Option<Box<str>>,
     /// `...V` takes the rest of the type arguments as a list; `V` takes one.
-    pub pack: bool,
-    pub literal: bool,
+    pub mode: TypeVarMode,
+    /// `in V`, `out V`, `const V`: how the parameter varies in a subtype.
+    pub behavior: TypeVarBehavior,
+}
+
+impl std::fmt::Display for DeclaredTypeParam {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}{}{}{}{}",
+            self.mode,
+            self.behavior,
+            self.name,
+            if let Some(bound) = &self.bound {
+                format!(": {bound}")
+            } else {
+                "".to_owned()
+            },
+            if let Some(default) = &self.default {
+                format!(" = {default}")
+            } else {
+                "".to_owned()
+            }
+        )
+    }
 }
 
 /// The span an object covers: its name and everything written inside it.
@@ -288,28 +343,36 @@ pub fn object_span(object: &ObjectDef) -> Span {
 ///
 /// `__`-named ones are, and they are read as instance methods: the operation's
 /// receiver is `self`, and the parameters after it are the other operands.
+#[inline]
 pub fn is_metamethod_name(name: &str) -> bool {
     name.starts_with("__")
 }
 
 /// Where a body is, which is what a checker walking into it has to match on.
+#[inline]
 pub fn func_body_span(body: &FuncBody) -> Span {
     body.4.0.last().map_or(Span::EMPTY, |stmt| stmt.1)
 }
 
-/// Reads the list a signature was written with, in the order it was written.
-pub fn declared_type_params(body: &FuncBody) -> Box<[DeclaredTypeParam]> {
-    body.1
+/// Reads one written type-parameter list, in the order it was written.
+pub fn declared_type_params_of(params: &[TypeParam]) -> Box<[DeclaredTypeParam]> {
+    params
         .iter()
         .map(
-            |TypeParam((name, span), bound, default, shape, literal)| DeclaredTypeParam {
+            |TypeParam((name, span), bound, default, mode, behavior)| DeclaredTypeParam {
                 name: name.clone().into_boxed_str(),
                 span: *span,
                 bound: bound.as_ref().map(|b| b.to_string().into_boxed_str()),
                 default: default.as_ref().map(|d| d.to_string().into_boxed_str()),
-                pack: matches!(shape, ParamMode::Pack),
-                literal: *literal,
+                mode: mode.type_var(),
+                behavior: behavior.into_type_var(),
             },
         )
         .collect()
+}
+
+/// Reads the list a signature was written with, in the order it was written.
+#[inline]
+pub fn declared_type_params(body: &FuncBody) -> Box<[DeclaredTypeParam]> {
+    declared_type_params_of(&body.1)
 }

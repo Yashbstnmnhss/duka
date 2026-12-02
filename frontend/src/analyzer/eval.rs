@@ -10,9 +10,9 @@ use duka_shared::constants::{ccallish, cpar, ctype};
 use duka_shared::types::UnOp;
 use duka_shared::{
     dtype::{
-        CmpOp, Constraint, DukaType, FunctionType, Kind, NoExt, NumPred, Pattern, Pred,
-        REC_PARAM_PREFIX, SELF_MARKER, Subject, TextPred, Type, TypeKind, TypeMark, rec_marker,
-        self_marker, substitute_self,
+        CmpOp, Constraint, DukaType, FunctionType, Kind, NoExt, NumPred, Pred, REC_PARAM_PREFIX,
+        SELF_MARKER, Subject, TextPred, Type, TypeKind, TypeMark, rec_marker, self_marker,
+        substitute_self,
     },
     errors::{DukaSemanticError, DukaSpannedError, Span},
     types::{BinOp, DukaAnalyzer, SourceInfo},
@@ -978,7 +978,7 @@ impl<'a> EvalCtx<'a> {
                 Some(tv!(*inner.clone()))
             }
             (
-                ty @ TypeKind::Enum {
+                TypeKind::Enum {
                     id,
                     name: ename,
                     args,
@@ -1129,6 +1129,26 @@ impl<'a> EvalCtx<'a> {
                 range_pred(Some(&a), Some(&b), *inclusive)
             }
         }
+    }
+
+    /// A userdata named through a module: `userdata io.File` reads the same
+    /// member that `io.File` does. The member tables are where a module keeps
+    /// its types, so the path is read there rather than guessed from the name.
+    fn qualified_userdata(
+        &mut self,
+        name: &crate::parser::ast::QualName,
+        span: Span,
+    ) -> Option<TypeValue> {
+        let mut path = Path::Base((name.modules.first()?.to_string(), span));
+        for module in name.modules.iter().skip(1) {
+            path = Path::Chain(Box::new(path), PathSuffix::Dot((module.to_string(), span)));
+        }
+        path = Path::Chain(
+            Box::new(path),
+            PathSuffix::Dot((name.local().to_string(), span)),
+        );
+        let value = self.eval_path_to_type("annotation", &path, span)?;
+        matches!(value.to_type().kind, TypeKind::UserData { .. }).then_some(value)
     }
 
     fn qualified_local(&self, kind: QualKind, local: &str, args: &[Type]) -> Option<TypeValue> {
@@ -1456,7 +1476,7 @@ impl<'a> EvalCtx<'a> {
             }
             TypeDesc::Qualified(kind, name, args, span) => {
                 let args: Box<[Type]> = args.iter().map(|a| self.eval_type(a).to_type()).collect();
-                let found = if name.modules.is_empty() {
+                let mut found = if name.modules.is_empty() {
                     self.qualified_local(*kind, name.local(), &args)
                 } else if name.modules.len() == 1
                     && let Some(base) = self.qualified_local(*kind, &name.modules[0], &args)
@@ -1500,6 +1520,9 @@ impl<'a> EvalCtx<'a> {
                         }
                     })
                 };
+                if found.is_none() && *kind == QualKind::UserData {
+                    found = self.qualified_userdata(name, *span);
+                }
                 match found {
                     Some(value) => value,
                     None => {
@@ -3693,8 +3716,13 @@ impl<'a> EvalCtx<'a> {
 
                 // then we only handle literal types
 
-                let left_ok = matches!(&left.kind, TypeKind::Literal(_));
-                let right_ok = matches!(&right.kind, TypeKind::Literal(_));
+                // A final type sits inside `Ext(Final(..))` in the type
+                // context, so read the literal off the materialized type
+                // rather than the context wrapper.
+                let left_lit = left.to_type().literal_value().cloned();
+                let right_lit = right.to_type().literal_value().cloned();
+                let left_ok = left_lit.is_some();
+                let right_ok = right_lit.is_some();
                 if !left_ok || !right_ok {
                     let (span, related, msg, note) = match (left_ok, right_ok) {
                         (false, true) => (
@@ -3719,10 +3747,7 @@ impl<'a> EvalCtx<'a> {
                     self.err_related(fn_name, msg, span, related, note);
                     return ExprReturn::Value(tv!(Type::Any));
                 }
-                let (Some(a), Some(b)) = (
-                    left.literal_value().cloned(),
-                    right.literal_value().cloned(),
-                ) else {
+                let (Some(a), Some(b)) = (left_lit, right_lit) else {
                     unreachable!()
                 };
                 // an integer operation that cannot hold its answer reports the

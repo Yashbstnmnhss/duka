@@ -10,7 +10,7 @@ use unicode_ident::{is_xid_continue, is_xid_start};
 
 use crate::{
     attributes::Attributes,
-    dtype::{EnumId, ObjectId, ReadonlyKind, Type},
+    dtype::{EnumId, ObjectId, Immutability, Type},
     errors::Span,
     value::ConstValue,
 };
@@ -725,7 +725,7 @@ impl SymbolTable {
         span: Span,
         val: ConstValue,
     ) -> usize {
-        let ty = val.type_of().readonly(ReadonlyKind::Deep);
+        let ty = val.type_of().readonly(Immutability::Deep);
         self.declare_with(
             key,
             SymbolType::Constant(val),

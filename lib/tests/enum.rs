@@ -182,7 +182,7 @@ fn a_builtin_userdata_name_resolves() {
     // Builtin userdata names are registered globally and can be used directly.
     simple_run(
         r#"
-local ok, f: userdata File = io.open("a.txt", "r")
+local ok, f: userdata io.File = io.open("a.txt", "r")
 return 1
 "#,
     )

@@ -15,7 +15,7 @@ use duka_shared::{
     constants::{catt, ccallish, cpar, ctype},
     dtype::{
         CmpOp, DukaType, FunctionKind, FunctionType, Kind, KindShape, NoExt, Quant, Type, TypeKind,
-        self_marker,
+        TypeVarBehavior, TypeVarMode, self_marker,
     },
     effects::EffectSet,
     errors::Span,
@@ -825,13 +825,13 @@ pub struct TypeParam(
     /// `T = int`, used when inference determines nothing
     pub Option<TypeDesc>,
     /// `<...Ts>` against `<T>`
-    pub ParamMode,
-    /// if it prefers literal
-    pub bool,
+    pub TypeParamMode,
+    /// const, in, out
+    pub TypeParamBehavior,
 );
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, Serialize, Deserialize, SpanMut)]
-pub enum TypeParamBehaviour {
+pub enum TypeParamBehavior {
     #[default]
     Default,
     /// <const T>
@@ -842,14 +842,50 @@ pub enum TypeParamBehaviour {
     Out,
 }
 
+impl TypeParamBehavior {
+    pub fn into_type_var(self) -> TypeVarBehavior {
+        match self {
+            TypeParamBehavior::Default => TypeVarBehavior::Default,
+            TypeParamBehavior::Const => TypeVarBehavior::Const,
+            TypeParamBehavior::In => TypeVarBehavior::In,
+            TypeParamBehavior::Out => TypeVarBehavior::Out,
+        }
+    }
+
+    pub fn from_type_var(behavior: TypeVarBehavior) -> Self {
+        match behavior {
+            TypeVarBehavior::Default => TypeParamBehavior::Default,
+            TypeVarBehavior::Const => TypeParamBehavior::Const,
+            TypeVarBehavior::In => TypeParamBehavior::In,
+            TypeVarBehavior::Out => TypeParamBehavior::Out,
+        }
+    }
+}
+
 /// This type parameter can be a fixed one, var_arg (many)
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Default, Serialize, Deserialize, SpanMut)]
-pub enum ParamMode {
+pub enum TypeParamMode {
     /// One type, `T`.
     #[default]
     Fixed,
     /// A list of types, `...Ts`.
     Pack,
+}
+
+impl TypeParamMode {
+    pub fn type_var(self) -> TypeVarMode {
+        match self {
+            TypeParamMode::Fixed => TypeVarMode::Fixed,
+            TypeParamMode::Pack => TypeVarMode::Pack,
+        }
+    }
+
+    pub fn from_type_var(mode: TypeVarMode) -> Self {
+        match mode {
+            TypeVarMode::Fixed => TypeParamMode::Fixed,
+            TypeVarMode::Pack => TypeParamMode::Pack,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize, SpanMut)]
@@ -1219,9 +1255,7 @@ pub fn type_access(
         TypeDesc::Pure(DukaType {
             kind: TypeKind::Literal(ConstValue::String(name)),
             ..
-        }) => {
-            PathSuffix::Dot((String::from_utf8_lossy(&name).into_owned(), span))
-        }
+        }) => PathSuffix::Dot((String::from_utf8_lossy(&name).into_owned(), span)),
         other => PathSuffix::Index(Box::new(Node(NodeKind::TypeLit(other.clone()), span))),
     };
     let path = Path::Chain(Box::new(base_path), suffix);

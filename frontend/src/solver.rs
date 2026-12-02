@@ -6,11 +6,12 @@
 
 use std::collections::HashMap;
 
-use duka_shared::dtype::{DukaType, FunctionType, Type, TypeKind};
+use duka_shared::dtype::{
+    DukaType, FunctionType, Type, TypeKind, TypeVarBehavior, TypeVarMode,
+};
 use duka_shared::errors::Span;
 
 use crate::analyzer::objects::{self, ObjectType};
-use crate::parser::ast::ParamMode;
 
 /// A type variable declared by a generic signature
 #[derive(Debug, Clone)]
@@ -22,14 +23,14 @@ pub struct VarDecl {
     pub default: Option<Type>,
     pub span: Span,
     /// `...Ts` takes the remaining type arguments as a list rather than one type
-    pub shape: ParamMode,
-    /// `literal T`: the variable wants what the argument *is*, not the type the
+    pub mode: TypeVarMode,
+    /// `const T`: the variable wants what the argument *is*, not the type the
     /// argument widens to.
     ///
     /// The solver has no way to act on this -- by the time it is handed a list
     /// of types the literal is gone -- so it is read by whoever pairs the
     /// arguments up, and kept here because that is where a variable is.
-    pub literal: bool,
+    pub behavior: TypeVarBehavior,
 }
 
 /// `T = candidate`, produced by pairing a parameter type with an argument type
@@ -136,7 +137,7 @@ impl<'a> Solver<'a> {
             let fixed = self
                 .vars
                 .iter()
-                .filter(|v| v.shape == ParamMode::Fixed)
+                .filter(|v| v.mode == TypeVarMode::Fixed)
                 .count();
             // The upper bound is only a bound when nothing absorbs the rest. A
             // pack exists precisely to take however many type arguments are
@@ -146,7 +147,10 @@ impl<'a> Solver<'a> {
             //
             // `fixed` is the real requirement and does not move: a signature
             // `<T, ...Ts>` still needs one type for `T`.
-            let absorbs_rest = self.vars.last().is_some_and(|v| v.shape == ParamMode::Pack);
+            let absorbs_rest = self
+                .vars
+                .last()
+                .is_some_and(|v| v.mode == TypeVarMode::Pack);
             if given.len() < fixed || (!absorbs_rest && given.len() > self.vars.len()) {
                 self.solution.diagnostics.push(Diagnostic::ArityMismatch {
                     expected: fixed,
@@ -160,12 +164,14 @@ impl<'a> Solver<'a> {
                     // The list is a `Type::TypeTuple` like any other, which is
                     // what lets `Ts` be indexed, concatenated and counted with
                     // the operations that already work on tuples.
-                    let ty = match var.shape {
-                        ParamMode::Fixed => match rest.next() {
+                    let ty = match var.mode {
+                        TypeVarMode::Fixed => match rest.next() {
                             Some(ty) => ty.clone(),
                             None => Type::Any,
                         },
-                        ParamMode::Pack => Type::TypeTuple(rest.by_ref().cloned().collect(), None),
+                        TypeVarMode::Pack => {
+                            Type::TypeTuple(rest.by_ref().cloned().collect(), None)
+                        }
                     };
                     self.solution.bindings.insert(var.name.clone(), ty);
                 }
@@ -800,8 +806,8 @@ mod tests {
             bound: None,
             default: None,
             span: span(),
-            shape: ParamMode::Fixed,
-            literal: false,
+            mode: TypeVarMode::Fixed,
+            behavior: TypeVarBehavior::Default,
         }
     }
 
@@ -829,7 +835,7 @@ mod tests {
 
     #[test]
     fn mutable_array_parameter_still_infers_its_element_type() {
-        let formal = array(param("T")).readonly(duka_shared::dtype::ReadonlyKind::Mutable);
+        let formal = array(param("T")).readonly(duka_shared::dtype::Immutability::Mutable);
         let mut solver = Solver::new(vec![var("T")]);
         solver.constrain_call(&[formal], &[array(Type::Int)], span());
 

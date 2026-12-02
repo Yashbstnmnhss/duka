@@ -1,11 +1,8 @@
-use duka_macros::{duka_builtin, duka_builtin_type_def};
+use duka_macros::duka_builtin_type_def;
 use duka_shared::builtin::GlobalBuiltins;
 use duka_shared::constants::ctype;
-use duka_shared::dtype::{
-    Brand, Constraint, DukaType, Label, NoExt, ReadonlyKind, Subject, Type, TypeKind, TypeMark, Units,
-};
+use duka_shared::dtype::{Constraint, DukaType, Immutability, NoExt, Subject, Type, TypeKind};
 use duka_shared::dtype::{FunctionType, Kind};
-use duka_shared::effects::{EFFECT_ATOMS, Effect, EffectSet};
 use duka_shared::regex;
 use duka_shared::value::ConstValue;
 use std::cell::RefCell;
@@ -13,7 +10,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{LazyLock, RwLock};
 
-use crate::analyzer::builtin::arg::{TypeResult, plain};
+use crate::analyzer::builtin::arg::{TypeResult, get_str, plain, string_arg};
 use crate::analyzer::modules::ModuleMap;
 use crate::analyzer::objects::ObjectType;
 use crate::analyzer::tyval::{
@@ -145,291 +142,6 @@ pub fn builtin_value(name: &str) -> Option<TypeValue> {
     bi.get(&name).cloned()
 }
 
-#[inline]
-fn get_str(bytes: &[u8]) -> Result<&str, String> {
-    str::from_utf8(bytes).map_err(|e| e.to_string())
-}
-
-pub(crate) fn string_arg(value: &TypeValue) -> Result<String, String> {
-    match &(value.to_type()).kind {
-        TypeKind::Literal(ConstValue::String(bytes)) => {
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        }
-        other => Err(format!("expected a string literal, got {other}")),
-    }
-}
-
-pub(crate) fn unit_table_type(units: &Units) -> Type {
-    Type::TypeTable(
-        units
-            .0
-            .iter()
-            .map(|(name, exp)| {
-                (
-                    ConstValue::String(name.as_bytes().to_vec().into_boxed_slice()),
-                    Box::new(Type::Literal(ConstValue::Int(*exp as i64))),
-                )
-            })
-            .collect(),
-        None,
-    )
-}
-
-fn unit_table(units: &Units, mt: Option<Box<TypeValue>>) -> TypeValue {
-    DukaType::TypeTable(
-        units
-            .0
-            .iter()
-            .map(|(name, exp)| {
-                (
-                    ConstValue::String(name.as_bytes().to_vec().into_boxed_slice()),
-                    Box::new(tv!(Type::Literal(ConstValue::Int(*exp as i64)))),
-                )
-            })
-            .collect(),
-        mt,
-    )
-}
-
-pub(crate) fn is_unit_descriptor(value: &TypeValue) -> bool {
-    match &(value.untag().to_type()).kind {
-        TypeKind::Record(_, Some(mt)) => {
-            matches!( &(*mt).kind, TypeKind::Record(fields, _) if fields.iter().any(|(k, _)| matches!(k, ConstValue::String(s) if s.as_ref() == b"__mul")))
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn units_of(value: &TypeValue) -> Result<Units, String> {
-    let ty = value.to_type();
-    let TypeKind::Record(fields, _) = &(ty).kind else {
-        return Err(format!("expected a unit, got {ty}"));
-    };
-    let mut items = Vec::with_capacity(fields.len());
-    for (key, value) in fields.iter() {
-        let ConstValue::String(name) = key else {
-            return Err("a unit table is keyed by symbol names".to_owned());
-        };
-        let TypeKind::Literal(ConstValue::Int(exp)) = &(**value).kind else {
-            return Err("a unit table holds whole exponents".to_owned());
-        };
-        let exp = i32::try_from(*exp).map_err(|_| "a unit exponent is out of range".to_owned())?;
-        items.push((
-            String::from_utf8_lossy(name).into_owned().into_boxed_str(),
-            exp,
-        ));
-    }
-    Ok(Units::normalized(items))
-}
-
-fn unit_brand(value: &TypeValue) -> Option<Brand> {
-    let ty = value.to_type();
-    if let Some(label) = ty.brand_mark() {
-        let mut base = ty.clone();
-        base.modifiers
-            .marks
-            .retain(|mark| !matches!(mark, TypeMark::Brand(_)));
-        return Some(Brand { base, label });
-    }
-    match &(value.untag()).kind {
-        TypeKind::Ext(TypeLeaf::UserData(d)) if &*d.name == ctype::UNIT_UD => {
-            d.payload.as_any().downcast_ref::<Brand>().cloned()
-        }
-        _ => None,
-    }
-}
-
-fn unit_algebra(
-    left: &TypeValue,
-    right: &TypeValue,
-    op: fn(&Units, &Units) -> Units,
-    not_closed: bool, // division is not closed
-) -> TypeResult {
-    if let Some(Brand {
-        base,
-        label: Label::Unit(unit),
-    }) = unit_brand(left)
-        && let Some(Brand {
-            base: base2,
-            label: Label::Unit(unit2),
-        }) = unit_brand(right)
-        && base.is_numeric()
-        && base2.is_numeric()
-    {
-        let float = not_closed
-            || matches!(&(base).kind, TypeKind::Float)
-            || matches!(&(base2).kind, TypeKind::Float);
-        let unit = op(&unit, &unit2);
-        return plain(brand_value(Brand {
-            base: if float {
-                DukaType::Float
-            } else {
-                DukaType::Int
-            },
-            label: Label::Unit(unit),
-        }));
-    }
-
-    let a = units_of(left)?;
-    let b = units_of(right)?;
-    let carried = match &(left.to_type()).kind {
-        TypeKind::Record(_, Some(mt)) => Some(Box::new(tv!((**mt).clone()))),
-        _ => match &(right.to_type()).kind {
-            TypeKind::Record(_, Some(mt)) => Some(Box::new(tv!((**mt).clone()))),
-            _ => None,
-        },
-    };
-    plain(unit_table(&op(&a, &b), carried))
-}
-
-fn collect_label(t: &Type, found: &mut Option<Label>) -> Result<(), String> {
-    if let Some(label) = t.brand_mark() {
-        match found {
-            Some(seen) if *seen != label => {
-                return Err(format!("`{seen}` and `{label}` are different units"));
-            }
-            _ => *found = Some(label),
-        }
-        let mut base = t.clone();
-        base.modifiers
-            .marks
-            .retain(|mark| !matches!(mark, TypeMark::Brand(_)));
-        return collect_label(&base, found);
-    }
-    match &(t).kind {
-        TypeKind::Tuple(items, _) => {
-            for item in items {
-                collect_label(item, found)?;
-            }
-            Ok(())
-        }
-        TypeKind::Array(Some(inner)) => collect_label(inner, found),
-        TypeKind::Table(_, Some(value), _) => collect_label(value, found),
-        _ => Ok(()),
-    }
-}
-
-fn collect_numbers(t: &Type, wide: &mut Option<Type>) -> Option<()> {
-    match &(t.structural_base()).kind {
-        TypeKind::Tuple(items, _) => {
-            for item in items {
-                collect_numbers(&item, wide)?;
-            }
-            Some(())
-        }
-        TypeKind::Array(Some(inner)) => collect_numbers(inner.as_ref(), wide),
-        TypeKind::Table(_, Some(value), _) => collect_numbers(value.as_ref(), wide),
-        TypeKind::Int | TypeKind::Literal(ConstValue::Int(_)) => {
-            if !matches!(wide.as_ref(), Some(t) if t.kind == TypeKind::Float) {
-                *wide = Some(Type::Int);
-            }
-            Some(())
-        }
-        TypeKind::Float | TypeKind::Literal(ConstValue::Float(_)) => {
-            *wide = Some(Type::Float);
-            Some(())
-        }
-        _ => None,
-    }
-}
-
-fn widen_of(pack: &Type) -> Option<Type> {
-    let mut wide = None;
-    collect_numbers(pack, &mut wide)?;
-    Some(wide.unwrap_or(Type::Any))
-}
-
-/// The label a single type carries, if it carries one.
-fn label_of(t: &Type) -> Option<Label> {
-    t.brand_mark()
-}
-
-fn with_label(base: Type, label: Option<Label>) -> Type {
-    match label {
-        Some(label) => Type::Brand(Box::new(Brand { base, label })),
-        None => base,
-    }
-}
-
-fn union_of(pack: &Type) -> Type {
-    fn walk(t: &Type, out: &mut Vec<Type>) {
-        match &(t).kind {
-            TypeKind::Tuple(items, _) => {
-                for item in items {
-                    walk(item, out);
-                }
-            }
-            other => out.push(DukaType::new(other.clone())),
-        }
-    }
-    let mut flat = Vec::new();
-    walk(pack, &mut flat);
-    if flat.is_empty() {
-        Type::Any
-    } else {
-        Type::from_union_kept(flat)
-    }
-}
-
-fn same_unit(v: Box<[TypeValue]>) -> TypeResult {
-    let pack = v.into_iter().next().expect("Checked").to_type();
-    let mut label = None;
-    collect_label(&pack, &mut label)?;
-    let answer = match widen_of(&pack) {
-        Some(base) => with_label(base, label),
-        None => union_of(&pack),
-    };
-    // one collection answers `T?`: it may hold nothing to pick from
-    let empty_maybe = matches!( &(pack).kind,
-        TypeKind::Tuple(items, _) if items.len() == 1
-            && matches!( &(items[0].structural_base()).kind,
-                TypeKind::Array(_) | TypeKind::Table(..) | TypeKind::Tuple(..)
-            )
-    );
-    plain(tv!(if empty_maybe {
-        answer | Type::Nil
-    } else {
-        answer
-    }))
-}
-
-fn unit_of(v: Box<[TypeValue]>) -> TypeResult {
-    let mut v = v.into_iter();
-    let source = v.next().expect("Checked").to_type();
-    let base = v.next().expect("Checked").to_type();
-    let mut label = None;
-    collect_label(&source, &mut label)?;
-    plain(tv!(with_label(base, label)))
-}
-
-fn sqrt_of(v: Box<[TypeValue]>) -> TypeResult {
-    let source = v.into_iter().next().expect("Checked").to_type();
-    match label_of(&source) {
-        None => plain(tv!(Type::Float)),
-        Some(Label::Nominal(name)) => Err(format!(
-            "the square root of `{name}` has no meaning: a name is not a quantity"
-        )),
-        Some(Label::Unit(units)) => {
-            for (name, exp) in units.0.iter() {
-                if exp % 2 != 0 {
-                    return Err(format!(
-                        "the square root of `{units}` has no whole exponent for `{name}`"
-                    ));
-                }
-            }
-            let halved: Vec<(Box<str>, i32)> = units
-                .0
-                .iter()
-                .map(|(name, exp)| (name.clone(), exp / 2))
-                .collect();
-            plain(brand_value(Brand {
-                base: Type::Float,
-                label: Label::Unit(Units(halved.into_boxed_slice())),
-            }))
-        }
-    }
-}
-
 /// The members a union, tuple or record holds, or `None` for anything else.
 fn member_types(t: &Type) -> Option<Vec<Type>> {
     match &(t).kind {
@@ -438,76 +150,6 @@ fn member_types(t: &Type) -> Option<Vec<Type>> {
         TypeKind::Record(fields, _) => Some(fields.iter().map(|(_, v)| (**v).clone()).collect()),
         _ => None,
     }
-}
-
-fn effects_table(effects: Option<&EffectSet>) -> Type {
-    let mut fields: Vec<(ConstValue, Box<Type>)> = vec![];
-    if let Some(es) = effects {
-        for atom in EFFECT_ATOMS {
-            if es.yes_has(*atom) {
-                fields.push((
-                    ConstValue::String(atom.name().as_bytes().into()),
-                    Box::new(Type::Literal(ConstValue::Bool(true))),
-                ));
-            } else if es.no_has(*atom) {
-                fields.push((
-                    ConstValue::String(atom.name().as_bytes().into()),
-                    Box::new(Type::Literal(ConstValue::Bool(false))),
-                ));
-            }
-        }
-    }
-    Type::TypeTable(fields, None)
-}
-
-fn effects_of(v: &TypeValue) -> Result<Option<EffectSet>, String> {
-    let mut set = EffectSet::default();
-    let ty = v.to_type();
-    let fields = match &ty.kind {
-        TypeKind::Nil => return Ok(None),
-        TypeKind::Record(fields, _) => fields,
-        other => return Err(format!("expected an effects table, got {other}")),
-    };
-    for (key, value) in fields.iter() {
-        let ConstValue::String(name) = key else {
-            return Err("an effects table is keyed by effect names".to_owned());
-        };
-        let text = String::from_utf8_lossy(name);
-        let Some(atom) = Effect::parse(&text) else {
-            return Err(format!("`{text}` is not an effect name"));
-        };
-        let TypeKind::Literal(ConstValue::Bool(on)) = &(**value).kind else {
-            return Err(format!("the effect `{text}` wants a bool, got {}", **value));
-        };
-        if *on {
-            let _ = set.with(atom);
-        } else {
-            let _ = set.deny(atom);
-        }
-    }
-    Ok((set != EffectSet::default()).then_some(set))
-}
-
-/// One effect by its name.
-fn effect_atom(name: &str) -> Result<Effect, String> {
-    Effect::parse(name).ok_or_else(|| format!("`{name}` is not an effect name"))
-}
-
-/// Whether an effect set has what a policy asks: an effect the policy turns on
-/// is met when the set holds it, one it denies is met when the set denies it,
-/// and one the policy leaves out is not looked at. A set that says nothing
-/// about an effect does not meet it.
-fn effects_meet(actual: Option<&EffectSet>, want: Option<&EffectSet>) -> bool {
-    let (Some(actual), Some(want)) = (actual, want) else {
-        return want.is_none();
-    };
-    EFFECT_ATOMS
-        .iter()
-        .all(|atom| match (want.yes_has(*atom), want.no_has(*atom)) {
-            (true, _) => actual.yes_has(*atom),
-            (_, true) => actual.no_has(*atom),
-            _ => true,
-        })
 }
 
 duka_builtin_type_def! {
@@ -1108,38 +750,11 @@ duka_builtin_type_def! {
             ))
         },
 
-        #[duka_builtin(doc = "Give T the nominal label NAME, `int ::len::`", count = 2)]
-        fn WithBrand(v: Box<[TypeValue]>) -> TypeResult {
-            let mut v = v.into_iter();
-            let base = v.next().expect("Checked").to_type();
-            let name = string_arg(&v.next().expect("Checked"))?;
-            if name.is_empty() || name.contains("::") {
-                return Err("WithBrand wants a non-empty name without `::`".to_owned());
-            }
-            let mut modified = DukaType::from_type(&base);
-            modified.modifiers.push_mark(TypeMark::Brand(Label::Nominal(name.into())));
-            plain(tv!(Type::Modified(Box::new(modified))))
-        },
-
-
-        #[duka_builtin(doc = "Whether T has given brand", count = 2)]
-        fn HasBrand(v: Box<[TypeValue]>) -> TypeResult {
-            let mut v = v.into_iter();
-            let base = v.next().expect("Checked").to_type();
-            let name = string_arg(&v.next().expect("Checked"))?;
-            if name.is_empty() || name.contains("::") {
-                return Err("HasBrand wants a non-empty name without `::`".to_owned());
-            }
-            let mut modified = DukaType::from_type(&base);
-            modified.modifiers.push_mark(TypeMark::Brand(Label::Nominal(name.into())));
-            plain(tv!(Type::Modified(Box::new(modified))))
-        },
-
         #[duka_builtin(doc = "Mark a non-readonly type", count = 1)]
         fn Mutable(v: Box<[TypeValue]>) -> TypeResult {
             let base = v[0].to_type();
             let mut modified = DukaType::from_type(&base);
-            modified.modifiers.readonly = Some(ReadonlyKind::Mutable);
+            modified.modifiers.immutability = Some(Immutability::Mutable);
             plain(tv!(Type::Modified(Box::new(modified))))
         },
 
@@ -1147,7 +762,7 @@ duka_builtin_type_def! {
         fn Readonly(v: Box<[TypeValue]>) -> TypeResult {
             let base = v[0].to_type();
             let mut modified = DukaType::from_type(&base);
-            modified.modifiers.readonly = Some(ReadonlyKind::Deep);
+            modified.modifiers.immutability = Some(Immutability::Deep);
             plain(tv!(Type::Modified(Box::new(modified))))
         },
 
@@ -1155,7 +770,7 @@ duka_builtin_type_def! {
         fn ShallowReadonly(v: Box<[TypeValue]>) -> TypeResult {
             let base = v[0].to_type();
             let mut modified = DukaType::from_type(&base);
-            modified.modifiers.readonly = Some(ReadonlyKind::Shallow);
+            modified.modifiers.immutability = Some(Immutability::Shallow);
             plain(tv!(Type::Modified(Box::new(modified))))
         },
 
@@ -1177,157 +792,6 @@ duka_builtin_type_def! {
                 }
             }))
         },
-
-        #[duka_builtin(doc = "Parse unit text into its normalized exponent table", count = 1)]
-        fn Unit(v: Box<[TypeValue]>) -> TypeResult {
-            let text = string_arg(&v[0])?;
-            let units = Units::parse(&text)?;
-            plain(unit_value(units))
-        },
-
-        #[duka_builtin(doc = "Give a number the unit a unit name stands for", count = 2)]
-        fn WithUnit(v: Box<[TypeValue]>) -> TypeResult {
-            let base = v[0].to_type();
-            if !matches!(base.structural_base().kind, TypeKind::Int | TypeKind::Float) {
-                return Err(format!("WithUnit needs a number, got {base}"));
-            }
-            let units = units_of(&v[1])?;
-            if units.is_empty() {
-                return plain(tv!(base));
-            }
-            let mut modified = DukaType::from_type(&base);
-            modified.modifiers.push_mark(TypeMark::Brand(Label::Unit(units)));
-            plain(tv!(Type::Modified(Box::new(modified))))
-        },
-
-        #[duka_builtin(doc = "The unit A·B", count = 2)]
-        fn MulUnit(v: Box<[TypeValue]>) -> TypeResult {
-            unit_algebra(&v[0], &v[1], Units::mul, false)
-        },
-
-        #[duka_builtin(doc = "The unit A/B", count = 2)]
-        fn DivUnit(v: Box<[TypeValue]>) -> TypeResult {
-            unit_algebra(&v[0], &v[1], Units::div, true)
-        },
-
-        #[duka_builtin(doc = "The unit A^n, n a whole constant", count = 2)]
-        fn PowUnit(v: Box<[TypeValue]>) -> TypeResult {
-            let units = units_of(&v[0])?;
-            let power = v[1].to_type();
-            let n = match &power.kind {
-                TypeKind::Literal(ConstValue::Int(n)) => *n,
-                other => return Err(format!("a unit power needs a whole constant, got {other}")),
-            };
-            let Ok(n) = i32::try_from(n) else {
-                return Err("a unit exponent is out of range".to_owned());
-            };
-            let carried = match &(v[0].to_type()).kind {
-                TypeKind::Record(_, mt) => mt.as_deref().map(|m| Box::new(tv!(m.clone()))),
-                _ => None,
-            };
-            plain(unit_table(&units.pow(n), carried))
-        },
-
-        #[duka_builtin(doc = "The one unit a pack of numbers shares, on their widened type", count = 1)]
-        fn SameUnit(v: Box<[TypeValue]>) -> TypeResult { same_unit(v) },
-
-        #[duka_builtin(doc = "The unit T carries, worn by B", count = 2)]
-        fn UnitOf(v: Box<[TypeValue]>) -> TypeResult { unit_of(v) },
-
-        #[duka_builtin(doc = "The square root of T, halving its exponents", count = 1)]
-        fn Sqrt(v: Box<[TypeValue]>) -> TypeResult { sqrt_of(v) },
-
-        #[duka_builtin(doc = "The effects a function type carries, as a table of `true` for held and `false` for denied", flags(@feature(effects)), params(F: function))]
-        fn GetEffects(v: Box<[TypeValue]>) -> TypeResult {
-            let v = v.into_iter().next().expect("Checked");
-            plain(tv!(
-                match &(v.to_type()).kind {
-                    TypeKind::Function(Some(f)) => effects_table(f.effects.as_ref()),
-                    _ => Type::Nil
-                }
-            ))
-        },
-
-        #[duka_builtin(doc = "Fold an effects table into a function type's own effects", flags(@feature(effects)), params(F: function, policy: type))]
-        fn MergeEffects(v: Box<[TypeValue]>) -> TypeResult {
-            let mut v = v.into_iter();
-            let f = v.next().expect("Checked");
-            let es = effects_of(&v.next().expect("Checked"))?;
-            let mut ty = f.to_type();
-            if let TypeKind::Function(Some(ft)) = &mut ty.kind {
-                let mut written = ft.effects.unwrap_or_default();
-                written.merge(&es.unwrap_or_default());
-                ft.effects = (written != EffectSet::default()).then_some(written);
-                plain(tv!(ty))
-            } else {
-                plain(tv!(Type::Nil))
-            }
-        },
-
-        #[duka_builtin(doc = "Give a function type exactly the effects a table describes, nil or an empty table takes them off", flags(@feature(effects)), params(F: function, policy: type))]
-        fn SetEffects(v: Box<[TypeValue]>) -> TypeResult {
-            let mut v = v.into_iter();
-            let f = v.next().expect("Checked");
-            let es = effects_of(&v.next().expect("Checked"))?;
-            let mut ty = f.to_type();
-            if let TypeKind::Function(Some(ft)) = &mut ty.kind {
-                ft.effects = es;
-                plain(tv!(ty))
-            } else {
-                plain(tv!(Type::Nil))
-            }
-        },
-
-        #[duka_builtin(doc = "Whether a function type has the effects a policy asks for: `true` one it must hold, `false` one it must not hold, one left out is not looked at", flags(@feature(effects)), params(F: function, policy: type))]
-        fn HasEffects(v: Box<[TypeValue]>) -> TypeResult {
-            let mut v = v.into_iter();
-            let f = v.next().expect("Checked");
-            let policy = effects_of(&v.next().expect("Checked"))?;
-            plain(tv!(
-                match &(f.to_type()).kind {
-                    TypeKind::Function(Some(f)) => Type::Literal(ConstValue::Bool(effects_meet(
-                        f.effects.as_ref(),
-                        policy.as_ref()
-                    ))),
-                    _ => Type::Nil
-                }
-            ))
-        },
-
-        #[duka_builtin(doc = "Give a function type one effect, taking it off the ones it denies", flags(@feature(effects)), params(F: function, effect: string))]
-        fn WithEffect(v: Box<[TypeValue]>) -> TypeResult {
-            let mut v = v.into_iter();
-            let f = v.next().expect("Checked");
-            let atom = effect_atom(&string_arg(&v.next().expect("Checked"))?)?;
-            let mut ty = f.to_type();
-            if let TypeKind::Function(Some(ft)) = &mut ty.kind {
-                let mut es = ft.effects.unwrap_or_default();
-                es.yes.insert(atom);
-                es.no.remove(atom);
-                ft.effects = Some(es);
-                plain(tv!(ty))
-            } else {
-                plain(tv!(Type::Nil))
-            }
-        },
-
-        #[duka_builtin(doc = "Deny a function type one effect, taking it off the ones it holds", flags(@feature(effects)), params(F: function, effect: string))]
-        fn WithoutEffect(v: Box<[TypeValue]>) -> TypeResult {
-            let mut v = v.into_iter();
-            let f = v.next().expect("Checked");
-            let atom = effect_atom(&string_arg(&v.next().expect("Checked"))?)?;
-            let mut ty = f.to_type();
-            if let TypeKind::Function(Some(ft)) = &mut ty.kind {
-                let mut es = ft.effects.unwrap_or_default();
-                es.yes.remove(atom);
-                es.no.insert(atom);
-                ft.effects = Some(es);
-                plain(tv!(ty))
-            } else {
-                plain(tv!(Type::Nil))
-            }
-        },
-
         #[duka_builtin(doc = "Attach metatable MT to T, or take it off when MT is nil", count = 2)]
         fn WithMetatable(v: Box<[TypeValue]>) -> TypeResult {
             let arg1 = v[1].untag().clone();

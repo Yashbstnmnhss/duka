@@ -1116,6 +1116,157 @@ name = "pkg2"
     }
 
     #[test]
+    fn select_spreads_the_tuple_a_type_function_returns() {
+        let (analysis, errors) = analyzed(
+            "@declare function ISME(): (int, bool, \"\", ...)\nlocal a,b,c,d = select([1,2,0], ISME())\n",
+        );
+        assert!(!errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
+        let kind = |name| {
+            symbol_of(&analysis, name)
+                .and_then(|s| s.ty.as_deref())
+                .map(|t| &t.kind)
+                .cloned()
+        };
+        assert_eq!(kind("a"), Some(duka_shared::dtype::TypeKind::Bool), "a");
+        assert_eq!(
+            kind("b"),
+            Some(duka_shared::dtype::TypeKind::Literal(
+                duka_shared::value::ConstValue::String([].into())
+            )),
+            "b"
+        );
+        assert_eq!(kind("c"), Some(duka_shared::dtype::TypeKind::Int), "c");
+    }
+
+    #[test]
+    fn a_where_pattern_survives_a_type_alias() {
+        let (analysis, errors) = analyzed(
+            "type Port = int & where(> 0 and <= 65535)\nlocal a: Port = 70000\n",
+        );
+        assert!(errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
+        let port = symbol_of(&analysis, "Port").expect("Port is declared");
+        assert!(
+            port.ty
+                .as_deref()
+                .is_some_and(|t| t.pattern_mark().is_some()),
+            "the pattern is part of the alias: {:?}",
+            port.ty
+        );
+    }
+
+    #[test]
+    fn enum_variant_bindings_keep_generic_payload_types() {
+        let (analysis, errors) = analyzed(
+            r#"
+enum SSS<T>
+    Ok(T),
+    Err(string)
+end
+local r = SSS.Ok("1232")
+local bv: SSS = r
+local bbb = match bv then
+    SSS.Err(local msg) -> msg;
+    else -> "";
+end
+local SSS.Ok(who) = bv else
+    return true
+end
+"#,
+        );
+        assert!(!errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
+        for name in ["bbb", "who"] {
+            let sym = symbol_of(&analysis, name).expect("the binding is declared");
+            assert!(
+                sym.ty
+                    .as_deref()
+                    .is_some_and(|t| t.kind == duka_shared::dtype::TypeKind::String),
+                "{name} is the variant's payload type: {:?}",
+                sym.ty
+            );
+        }
+    }
+
+    #[test]
+    fn an_out_parameter_is_covariant() {
+        let (_, errors) = analyzed(
+            r#"
+object Box<out T>
+    value: T
+    function :init(v: T) self.value = v end
+end
+function want(b: Box<float>): float return b.value end
+local b: Box<int> = Box.new(1)
+local x: float = want(b)
+return x
+"#,
+        );
+        assert!(!errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
+    }
+
+    #[test]
+    fn a_plain_parameter_is_invariant() {
+        let (_, errors) = analyzed(
+            r#"
+object Box<T>
+    value: T
+    function :init(v: T) self.value = v end
+end
+function want(b: Box<float>) end
+local b: Box<int> = Box.new(1)
+want(b)
+"#,
+        );
+        assert!(
+            errors.iter().any(DukaDiagnose::is_error),
+            "a plain type parameter compares exactly: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn an_in_parameter_is_contravariant() {
+        let (_, errors) = analyzed(
+            r#"
+object Sink<in T>
+    value: T
+    function :init(v: T) self.value = v end
+end
+function want(s: Sink<int>) end
+local s: Sink<float> = Sink.new(1.0)
+want(s)
+"#,
+        );
+        assert!(!errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
+    }
+
+    #[test]
+    fn a_modified_type_accepts_a_literal_initializer() {
+        let (analysis, errors) = analyzed("type RE = Readonly(int)\nlocal bbb: RE = 123\n");
+        assert!(!errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
+        let bbb = symbol_of(&analysis, "bbb").expect("bbb is declared");
+        assert_eq!(bbb.ty_display.as_deref(), Some("readonly int"));
+    }
+
+    #[test]
+    fn a_unit_branded_number_accepts_a_literal_initializer() {
+        let (_, errors) = analyzed(
+            "type V = Unit(\"m/s\")\ntype S = Unit(\"s\")\ntype M = (V * S)\ntype Vs = WithUnit(float, V)\ntype Ss = WithUnit(float, S)\nlocal v: WithUnit(float, V) = 1\nlocal d: WithUnit(float, M) = 1\n",
+        );
+        assert!(!errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
+    }
+
+    #[test]
+    fn a_module_userdata_is_reached_through_its_module() {
+        let (analysis, errors) = analyzed(
+            "local ok, f = io.open(\"x\")\nlocal g: io.File = f\nfunction h(x: userdata io.File) end\n",
+        );
+        assert!(!errors.iter().any(DukaDiagnose::is_error), "{errors:?}");
+        assert!(
+            symbol_of(&analysis, "File").is_none(),
+            "a module userdata is not a global name"
+        );
+    }
+
+    #[test]
     fn required_modules_have_the_type_prelude() {
         let dep = "type V = Unit(\"m/s\")\n";
         let provider = TestProvider {

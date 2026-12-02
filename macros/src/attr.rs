@@ -810,7 +810,7 @@ impl ParamTypeName {
                 format!("{base}::Array(&{})", inner.to_doc_type_str()?)
             }
             ParamTypeName::Mutable(inner) => format!(
-                "{base}::Modified(&{}, {root}::duka_shared::dtype::ReadonlyKind::Mutable)",
+                "{base}::Modified(&{}, {root}::duka_shared::dtype::Immutability::Mutable)",
                 inner.to_doc_type_str()?
             ),
             ParamTypeName::Table(None, None) => {
@@ -3665,7 +3665,7 @@ mod tests {
         assert_eq!(ty.name(), "mutable array<T>");
         let doc = ty.to_doc_type_str().unwrap();
         assert!(doc.contains("DocType::Modified(&"), "{doc}");
-        assert!(doc.contains("ReadonlyKind::Mutable"), "{doc}");
+        assert!(doc.contains("Immutability::Mutable"), "{doc}");
 
         let mut names = vec![];
         collect_params(&ty, &mut names);

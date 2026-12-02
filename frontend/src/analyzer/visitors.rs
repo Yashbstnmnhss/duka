@@ -2726,7 +2726,6 @@ impl DesugarTransformer {
                     Param::Named(_, ty, _) => ty.clone()?,
                     _ => return None,
                 };
-                let mut generic = false;
                 let rendered = ty.to_string();
                 let generic = ed.type_params.iter().any(|tp| {
                     rendered
