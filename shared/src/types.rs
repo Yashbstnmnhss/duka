@@ -139,6 +139,9 @@ pub enum BinOp {
     #[tag(sugar)]
     #[name("<|")]
     PipelineL,
+    #[tag(sugar)]
+    #[name("??")]
+    NilOr,
 }
 
 pub type Spanned<T> = (T, Span);

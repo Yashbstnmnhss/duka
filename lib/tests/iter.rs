@@ -197,12 +197,11 @@ return b[0] + b[1] + b[2]
 fn iter_pipeline_chain() {
     let r = simple_run_last(
         r#"
-local { map, filter, to_array } = iter
 local nums = [1, 2, 3, 4, 5, 6]
 local out = nums
-    |> map(fn(x) x * 10)
-    |> filter(fn(x) x > 30)
-    |> to_array()
+    |> iter.map(fn(x) x * 10)
+    |> iter.filter(fn(x) x > 30)
+    |> iter.to_array()
 return out[0] + out[1] + out[2]
 "#,
     )

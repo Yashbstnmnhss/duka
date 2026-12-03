@@ -1,6 +1,6 @@
 use duka_macros::duka_builtin_type_def;
-use duka_shared::builtin::GlobalBuiltins;
 use duka_shared::constants::ctype;
+use duka_shared::docs::{MetaInfo, MetaItemInfo, TypeParamMeta};
 use duka_shared::dtype::{
     Constraint, DukaType, EnumId, Immutability, NoExt, ObjectId, Subject, Type, TypeKind,
 };
@@ -8,15 +8,15 @@ use duka_shared::dtype::{FunctionType, Kind};
 use duka_shared::regex;
 use duka_shared::value::ConstValue;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{LazyLock, RwLock};
 
 use crate::analyzer::EnumType;
 use crate::analyzer::builtin::arg::{TypeResult, get_str, plain, string_arg};
 use crate::analyzer::modules::ModuleMap;
 use crate::analyzer::objects::ObjectType;
-use crate::analyzer::tyval::{TypeLeaf, TypeValue, TypeValueExt, has_typefn_value};
+use crate::analyzer::tyval::{TypeClosure, TypeLeaf, TypeValue, TypeValueExt, has_typefn_value};
 
 pub mod arg;
 mod brands;
@@ -165,10 +165,99 @@ impl<'a> TypeNativeApi<'a> {
     }
 }
 
-#[inline]
-pub fn builtin_value(name: &str) -> Option<TypeValue> {
-    let bi = TYPE_BUILTINS.read().ok()?;
-    bi.get(&name).cloned()
+/// 类型上下文的 builtin 注册表，对应 backend 的 `VMContext`：每个分析持有
+/// 一个实例，不再有进程级的可变全局表。`values` 是求值用的类型值，`decls`
+/// 是把名字声明进类型命名空间用的元数据（内建模块树或用户登记的条目）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TypeBuiltinsContext {
+    values: HashMap<Box<str>, TypeValue>,
+    decls: Vec<MetaInfo>,
+}
+
+impl TypeBuiltinsContext {
+    /// 空上下文，供宿主登记自己的类型 builtin。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 带全部内建类型 builtin 的上下文。
+    pub fn with_builtins() -> Self {
+        let mut ctx = Self::new();
+        register_all(&mut ctx);
+        ctx
+    }
+
+    /// 登记一个类型值。
+    pub fn register_value(&mut self, name: impl Into<Box<str>>, value: TypeValue) -> &mut Self {
+        self.values.insert(name.into(), value);
+        self
+    }
+
+    /// 登记一个 Rust 类型函数：值与声明一次完成，不需要静态元数据配合。
+    pub fn register_func(
+        &mut self,
+        name: &'static str,
+        doc: &'static str,
+        params: &'static [TypeParamMeta],
+        func: TypeFunctionBuiltin,
+    ) -> &mut Self {
+        self.decls.push(MetaInfo {
+            name,
+            doc,
+            example: None,
+            info: MetaItemInfo::Type { params },
+            flags: &[],
+        });
+        self.register_value(
+            name,
+            DukaType::Ext(TypeLeaf::Closure(Box::new(TypeClosure::rust(name, func)))),
+        )
+    }
+
+    /// 登记已有声明（内建模块树或单个条目）。
+    pub fn register_decl(&mut self, meta: MetaInfo) -> &mut Self {
+        self.decls.push(meta);
+        self
+    }
+
+    /// 按名字取回类型值。
+    pub fn value(&self, name: &str) -> Option<TypeValue> {
+        self.values.get(name).cloned()
+    }
+
+    /// 顶层声明，供注入器遍历。
+    pub fn decls(&self) -> &[MetaInfo] {
+        &self.decls
+    }
+}
+
+/// 对应 backend 的 `builtin::register_all(heap, &mut VMContext)`：把宏生成的
+/// `registry()` 和静态元数据源装进一个上下文实例。
+pub fn register_all(ctx: &mut TypeBuiltinsContext) {
+    ctx.register_decl(TYPE_MODULE_META);
+    for (name, value) in registry().into_inner() {
+        ctx.register_value(name, value);
+    }
+    // A module is one record value in the type context. Building it from the
+    // module's own registry keeps its members from being replaced by a short
+    // name another module happens to share (`With`, `Has`, ...).
+    for (module, values) in [
+        ("Patterns", patterns::registry().into_inner()),
+        ("Effects", effects::registry().into_inner()),
+        ("Brands", brands::registry().into_inner()),
+        ("Units", units::registry().into_inner()),
+    ] {
+        let fields: Vec<(ConstValue, Box<TypeValue>)> = values
+            .into_iter()
+            .map(|(name, value)| {
+                (
+                    ConstValue::String(name.as_bytes().to_vec().into_boxed_slice()),
+                    Box::new(value),
+                )
+            })
+            .collect();
+        ctx.register_value(module, DukaType::TypeTable(fields, None));
+    }
 }
 
 /// The members a union, tuple or record holds, or `None` for anything else.
@@ -873,8 +962,6 @@ duka_builtin_type_def! {
     mod { patterns, effects, brands ,units }
 }
 
-pub static TYPE_BUILTINS: GlobalBuiltins<TypeValue> = LazyLock::new(|| RwLock::new(registry()));
-
 pub use self::TYPE_MODULE_META as TYPE_BUILTINS_META;
 
 #[cfg(test)]
@@ -885,8 +972,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    fn apply(name: &str, args: Box<[Type]>) -> Result<Type, String> {
-        let value = builtin_value(name).ok_or_else(|| "missing".to_owned())?;
+    fn call_value(value: TypeValue, args: Box<[Type]>) -> Result<Type, String> {
         let TypeKind::Ext(TypeLeaf::Closure(c)) = value.kind else {
             return Err("not a function".to_owned());
         };
@@ -902,6 +988,24 @@ mod tests {
         let mut provided = Vec::new();
         let mut env = TypeNativeApi::new(&contributed, &mut provided, None, &[], &[], None);
         func.call(&mut env, args).map(|(v, _)| v.to_type())
+    }
+
+    fn apply(name: &str, args: Box<[Type]>) -> Result<Type, String> {
+        let ctx = TypeBuiltinsContext::with_builtins();
+        let value = ctx.value(name).ok_or_else(|| "missing".to_owned())?;
+        call_value(value, args)
+    }
+
+    /// The effects functions live in their own type module; read them from it
+    /// rather than from the flattened root registry, where short names like
+    /// `With` and `Has` collide with the other sub modules.
+    fn apply_effects(name: &str, args: Box<[Type]>) -> Result<Type, String> {
+        let registry = super::effects::registry();
+        let value = registry
+            .get(&name)
+            .cloned()
+            .ok_or_else(|| "missing".to_owned())?;
+        call_value(value, args)
     }
 
     fn obj() -> Type {
@@ -944,6 +1048,66 @@ mod tests {
         assert_eq!(params.len(), 2);
         assert_eq!(params[0].name, "A");
         assert_eq!(params[0].kind, "type");
+    }
+
+    #[test]
+    fn a_user_registered_type_builtin_is_injected() {
+        use crate::analyzer::prelude::inject_type_builtins;
+
+        let mut ctx = TypeBuiltinsContext::new();
+        ctx.register_func(
+            "MyConst",
+            "a user type builtin",
+            &[],
+            TypeFunctionBuiltin::Plain(|_| plain(tv!(Type::Int))),
+        );
+
+        let mut analysis = crate::analyzer::ScopeAnalysis::default();
+        inject_type_builtins(&mut analysis, &Default::default(), &ctx);
+
+        assert!(analysis.symbols.lookup_anywhere("MyConst").is_some());
+        let value = analysis.type_values.get("MyConst").expect("declared");
+        let TypeKind::Ext(TypeLeaf::Closure(c)) = &value.kind else {
+            panic!("the registered builtin is a closure");
+        };
+        let TypeClosure::Rust { func, .. } = &**c else {
+            panic!("the registered builtin is a Rust closure");
+        };
+        let contributed = Rc::new(RefCell::new(Vec::new()));
+        let mut provided = Vec::new();
+        let mut env = TypeNativeApi::new(&contributed, &mut provided, None, &[], &[], None);
+        let (result, _) = func.call(&mut env, [].into()).expect("call");
+        assert_eq!(result.to_type(), Type::Int);
+    }
+
+    #[test]
+    fn a_user_builtin_can_shadow_a_shipped_one() {
+        use crate::analyzer::prelude::inject_type_builtins;
+
+        let mut ctx = TypeBuiltinsContext::with_builtins();
+        ctx.register_func(
+            "Elem",
+            "a replacement for Elem",
+            &[],
+            TypeFunctionBuiltin::Plain(|_| plain(tv!(Type::Bool))),
+        );
+        let mut analysis = crate::analyzer::ScopeAnalysis::default();
+        inject_type_builtins(&mut analysis, &Default::default(), &ctx);
+
+        let value = analysis.type_values.get("Elem").expect("declared");
+        let TypeKind::Ext(TypeLeaf::Closure(c)) = &value.kind else {
+            panic!("the registered builtin is a closure");
+        };
+        let TypeClosure::Rust { func, .. } = &**c else {
+            panic!("the registered builtin is a Rust closure");
+        };
+        let contributed = Rc::new(RefCell::new(Vec::new()));
+        let mut provided = Vec::new();
+        let mut env = TypeNativeApi::new(&contributed, &mut provided, None, &[], &[], None);
+        let (result, _) = func
+            .call(&mut env, [tv(Type::Int)].into())
+            .expect("call");
+        assert_eq!(result.to_type(), Type::Bool);
     }
 
     #[test]
@@ -998,7 +1162,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            apply("GetEffects", [Type::Function(Some(held.clone()))].into())
+            apply_effects("Get", [Type::Function(Some(held.clone()))].into())
                 .expect("effects read back"),
             Type::TypeTable(
                 vec![
@@ -1015,8 +1179,8 @@ mod tests {
             )
         );
 
-        let cleared = apply(
-            "SetEffects",
+        let cleared = apply_effects(
+            "Set",
             [Type::Function(Some(held.clone())), Type::Nil].into(),
         )
         .expect("nil takes the effects off");
@@ -1025,8 +1189,8 @@ mod tests {
         };
         assert_eq!(ft.effects, None);
 
-        let merged = apply(
-            "MergeEffects",
+        let merged = apply_effects(
+            "Merge",
             [
                 Type::Function(Some(held)),
                 Type::TypeTable(
@@ -1063,8 +1227,8 @@ mod tests {
             None,
         );
         assert!(
-            apply(
-                "SetEffects",
+            apply_effects(
+                "Set",
                 [Type::Function(Some(FunctionType::default())), bad].into()
             )
             .is_err(),
@@ -1096,7 +1260,7 @@ mod tests {
             ..Default::default()
         }));
 
-        let turned_on = apply("WithEffect", [held.clone(), name_arg("throw")].into())
+        let turned_on = apply_effects("With", [held.clone(), name_arg("throw")].into())
             .expect("an effect turns on");
         let TypeKind::Function(Some(ft)) = turned_on.kind else {
             panic!("expected a function type back, got {turned_on}");
@@ -1110,7 +1274,7 @@ mod tests {
             })
         );
 
-        let turned_off = apply("WithoutEffect", [held.clone(), name_arg("mutable")].into())
+        let turned_off = apply_effects("Without", [held.clone(), name_arg("mutable")].into())
             .expect("an effect turns off");
         let TypeKind::Function(Some(ft)) = turned_off.kind else {
             panic!("expected a function type back, got {turned_off}");
@@ -1125,8 +1289,8 @@ mod tests {
         );
 
         let meets = |policy: Vec<(ConstValue, Box<Type>)>| {
-            apply(
-                "HasEffects",
+            apply_effects(
+                "Has",
                 [held.clone(), Type::TypeTable(policy, None)].into(),
             )
             .expect("policy checked")
@@ -1150,17 +1314,17 @@ mod tests {
         assert_eq!(meets(vec![]), Type::Literal(ConstValue::Bool(true)));
 
         assert_eq!(
-            apply("HasEffects", [held.clone(), Type::Nil].into()).expect("no policy, no claim"),
+            apply_effects("Has", [held.clone(), Type::Nil].into()).expect("no policy, no claim"),
             Type::Literal(ConstValue::Bool(true))
         );
         let unknown = Type::Function(Some(FunctionType::default()));
         assert_eq!(
-            apply("HasEffects", [unknown.clone(), Type::Nil].into()).expect("empty policy met"),
+            apply_effects("Has", [unknown.clone(), Type::Nil].into()).expect("empty policy met"),
             Type::Literal(ConstValue::Bool(true))
         );
         assert_eq!(
-            apply(
-                "HasEffects",
+            apply_effects(
+                "Has",
                 [
                     unknown,
                     Type::TypeTable(vec![field("external", true)], None)
@@ -1171,8 +1335,8 @@ mod tests {
             Type::Literal(ConstValue::Bool(false))
         );
 
-        assert!(apply("WithEffect", [held.clone(), name_arg("explode")].into()).is_err());
-        assert!(apply("WithEffect", [held.clone(), Type::Int].into()).is_err());
+        assert!(apply_effects("With", [held.clone(), name_arg("explode")].into()).is_err());
+        assert!(apply_effects("With", [held.clone(), Type::Int].into()).is_err());
     }
 
     #[test]
@@ -1191,9 +1355,10 @@ mod tests {
             walk(inner, &mut names);
         }
         assert!(!names.is_empty());
+        let ctx = TypeBuiltinsContext::with_builtins();
         for name in names {
             assert!(
-                builtin_value(&name).is_some(),
+                ctx.value(&name).is_some(),
                 "`{name}` is in the meta but not in the registry"
             );
         }

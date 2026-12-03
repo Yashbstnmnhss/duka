@@ -87,6 +87,7 @@ use duka_shared::{
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+pub use builtin::TypeBuiltinsContext;
 pub use eval::TypeEval;
 pub use modules::{
     DukaSourceProvider, ModuleBuildCache, ModuleMap, ModuleType, build_module_types,
@@ -151,18 +152,17 @@ impl DukaTypeChecker for TypeChecker {
 
 use crate::{
     analyzer::{
-        builtin::TYPE_BUILTINS_META,
         prelude::{inject_builtins, inject_type_builtins, inject_type_prelude},
         visitors::{
             CalcFoldTransformer, DesugarTransformer, ExportDesugarer, LabelChecker, LoopChecker,
-            MeaninglessTransformer, ParamDefaultDesugar, VarArgChecker,
+            MeaninglessTransformer, ParamDefaultDesugar, ParamDestructureDesugar, VarArgChecker,
         },
     },
     parser::ast::{
         Attrs, Block, DukaChunk, EnumDef, EnumVariant, Expr, FuncBody, If, IfClause, Match,
         MatchClause, Node, NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, Stmt,
-        TypeDesc, TypeFnParam, TypeParam, TypeParamBehavior, TypeParamMode, WhereClause, doc_text,
-        has_attr,
+        TypeDesc, TypeField, TypeFnParam, TypeParam, TypeParamBehavior, TypeParamMode, WhereClause,
+        doc_text, has_attr,
     },
 };
 
@@ -984,6 +984,17 @@ impl DukaAnalyzer for ScopeAnalyzer {
                                     ty.as_ref().map_or(Type::Any, |ty| ty.as_type()),
                                 );
                             }
+                            Param::Destructure(pattern, ty, _) => {
+                                let declared =
+                                    ty.as_ref().map_or(Type::Any, |ty| ty.as_type());
+                                for name in crate::analyzer::destructuring::names(pattern) {
+                                    self.0.symbols.declare_parameter(
+                                        name.0.as_str(),
+                                        name.1,
+                                        declared.clone(),
+                                    );
+                                }
+                            }
                             Param::Var(..) | Param::Pack(..) => {}
                         }
                     }
@@ -1191,7 +1202,29 @@ fn method_sig(body: &FuncBody) -> FunctionType {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct TypeAnalyzer<'a>(pub &'a [BuiltinInfo]);
+pub struct TypeAnalyzer<'a> {
+    builtins: &'a [BuiltinInfo],
+    checker: TypeChecker,
+}
+
+impl<'a> TypeAnalyzer<'a> {
+    /// 用运行时注册表和默认的类型 builtin 上下文构造。
+    pub fn new(builtins: &'a [BuiltinInfo]) -> Self {
+        Self {
+            builtins,
+            checker: TypeChecker::default(),
+        }
+    }
+
+    /// 由宿主提供自己的类型 builtin 上下文。
+    pub fn with_type_context(builtins: &'a [BuiltinInfo], ctx: TypeBuiltinsContext) -> Self {
+        Self {
+            builtins,
+            checker: TypeChecker::with_type_context(ctx),
+        }
+    }
+}
+
 impl DukaTypeChecker for TypeAnalyzer<'_> {
     type OutputData = AnalyzerData;
     fn check(
@@ -1202,9 +1235,9 @@ impl DukaTypeChecker for TypeAnalyzer<'_> {
     ) -> (Self::OutputData, Vec<DukaSpannedError>) {
         let (cfg, mut analysis) = data;
         let mut errors = inject_type_prelude(&mut analysis);
-        inject_builtins(&mut analysis, self.0, &cfg);
-        inject_type_builtins(&mut analysis, &TYPE_BUILTINS_META, &cfg);
-        let (data, errors2) = TypeChecker.check(chunk, (cfg, analysis), provider);
+        inject_builtins(&mut analysis, self.builtins, &cfg);
+        inject_type_builtins(&mut analysis, &cfg, self.checker.type_context());
+        let (data, errors2) = self.checker.check(chunk, (cfg, analysis), provider);
         errors.extend(errors2);
         (data, errors)
     }
@@ -1323,6 +1356,10 @@ impl DukaAdapter for Adapter {
             &mut MeaninglessTransformer::new(chunk.source_info.clone()),
             chunk,
         );
+        a.extend(transform(
+            &mut ParamDestructureDesugar::new(chunk.source_info.clone()),
+            chunk,
+        ));
         a.extend(transform(
             &mut ParamDefaultDesugar::new(chunk.source_info.clone()),
             chunk,
@@ -1557,13 +1594,11 @@ pub fn seed_enums(
                             let fields = ps
                                 .iter()
                                 .filter_map(|p| match p {
-                                    crate::parser::ast::Param::Named(n, ty, _) => {
-                                        Some(crate::parser::ast::TypeField::new(
-                                            n.0.clone().into_boxed_str(),
-                                            n.1,
-                                            ty.clone().unwrap_or(TypeDesc::Pure(Type::Any)),
-                                        ))
-                                    }
+                                    Param::Named(n, ty, _) => Some(TypeField::new(
+                                        n.0.clone().into_boxed_str(),
+                                        n.1,
+                                        ty.clone().unwrap_or(TypeDesc::Pure(Type::Any)),
+                                    )),
                                     _ => None,
                                 })
                                 .collect::<Vec<_>>();
@@ -1571,7 +1606,7 @@ pub fn seed_enums(
                         } else {
                             ps.iter()
                                 .map(|p| match p {
-                                    crate::parser::ast::Param::Named(_, ty, _) => {
+                                    Param::Named(_, ty, _) => {
                                         ty.clone().unwrap_or(TypeDesc::Pure(Type::Any))
                                     }
                                     _ => TypeDesc::Pure(Type::Any),

@@ -18,7 +18,10 @@ use std::sync::Arc;
 use crate::{
     analyzer::prelude::inject_all,
     analyzer::typechecker::ModuleValue,
-    analyzer::{AnalyzerData, ScopeAnalysis, ScopeAnalyzer, TypeChecker, TypeEval, Visit, Visitor},
+    analyzer::{
+        AnalyzerData, ScopeAnalysis, ScopeAnalyzer, TypeBuiltinsContext, TypeChecker, TypeEval,
+        Visit, Visitor,
+    },
     lexer::LexerWithMacro,
     parser::{
         Parser,
@@ -126,10 +129,19 @@ pub fn build_module_types(
     parser_cfg: DukaParserConfig,
     provider: &dyn DukaSourceProvider,
     builtins: &[BuiltinInfo],
+    type_ctx: &TypeBuiltinsContext,
 ) -> ModuleBuild {
     let mut cache = ModuleBuildCache::default();
     build_module_types_cached(
-        entry, entry_data, config, lexer_cfg, parser_cfg, provider, &mut cache, builtins,
+        entry,
+        entry_data,
+        config,
+        lexer_cfg,
+        parser_cfg,
+        provider,
+        &mut cache,
+        builtins,
+        type_ctx,
     )
 }
 
@@ -202,6 +214,7 @@ pub fn build_module_types_cached(
     provider: &dyn DukaSourceProvider,
     cache: &mut ModuleBuildCache,
     builtins: &[BuiltinInfo],
+    type_ctx: &TypeBuiltinsContext,
 ) -> ModuleBuild {
     let entry_key: Box<str> = entry.source_info.name.to_string().into_boxed_str();
     let entry_refs = collect_refs(entry);
@@ -274,6 +287,7 @@ pub fn build_module_types_cached(
             &mut errors,
             &mut refs,
             builtins,
+            type_ctx,
         );
     }
 
@@ -316,6 +330,7 @@ fn collect_module(
     errors: &mut Vec<DukaSpannedError>,
     refs: &mut HashMap<Box<str>, Vec<(String, Span)>>,
     builtins: &[BuiltinInfo],
+    type_ctx: &TypeBuiltinsContext,
 ) {
     let Some(DukaSource {
         name: key,
@@ -407,6 +422,7 @@ fn collect_module(
             errors,
             refs,
             builtins,
+            type_ctx,
         );
     }
     let exported = collect_exports(&chunk, &data.1);
@@ -417,12 +433,13 @@ fn collect_module(
         modules: modules.clone(),
         ..analysis
     };
-    errors.extend(inject_all(&mut full, builtins, &config));
+    errors.extend(inject_all(&mut full, builtins, &config, type_ctx));
     let (typed, eval_errs) =
         TypeEval.analyze_with_provider(&chunk, (config.clone(), full), Some(provider));
     errors.extend(eval_errs);
     let (data, type_errs, value) =
-        TypeChecker.analyze_module(&chunk, typed, Some(provider), Some(&key));
+        TypeChecker::with_type_context(type_ctx.clone())
+            .analyze_module(&chunk, typed, Some(provider), Some(&key));
     errors.extend(type_errs);
     let m = ModuleType {
         key: key.clone(),
@@ -919,16 +936,16 @@ fn collect_exports_stmt(
 ///
 /// ```
 /// use duka_frontend::analyzer::modules::sanitize_foreign;
-/// use duka_shared::dtype::{Type, TypeKind};
+/// use duka_shared::dtype::{DukaType, Type, TypeKind};
 ///
-/// let obj = Type::Object {
+/// let obj = DukaType::new(TypeKind::Object {
 ///     id: 0,
 ///     name: "A".into(),
 ///     base: None,
 ///     args: [].into(),
 ///     module: Some("m.duka".into()),
 ///     mt: None,
-/// };
+/// });
 ///
 /// // a class that says where it lives crosses as itself
 /// assert_eq!(sanitize_foreign(obj.clone()), obj);
@@ -938,14 +955,14 @@ fn collect_exports_stmt(
 /// );
 ///
 /// // and one that does not has nothing left to be asked about
-/// let lost = Type::Object {
+/// let lost = DukaType::new(TypeKind::Object {
 ///     id: 0,
 ///     name: "A".into(),
 ///     base: None,
 ///     args: [].into(),
 ///     module: None,
 ///     mt: None,
-/// };
+/// });
 /// assert_eq!(sanitize_foreign(lost), Type::Any);
 ///
 /// // scalars and open containers are left alone
@@ -984,7 +1001,7 @@ mod tests {
     use duka_shared::types::DukaParser;
     use std::collections::HashMap;
 
-    use crate::analyzer::{TypeChecker, TypeEval};
+    use crate::analyzer::{TypeBuiltinsContext, TypeChecker, TypeEval};
     use duka_shared::config::{DukaAnalyzerConfig, DukaLexerConfig, DukaParserConfig};
 
     struct TestProvider {
@@ -1021,6 +1038,7 @@ mod tests {
             DukaParserConfig::default(),
             provider,
             &[],
+            &TypeBuiltinsContext::with_builtins(),
         )
         .modules
     }
@@ -1042,13 +1060,15 @@ mod tests {
             DukaParserConfig::default(),
             provider,
             &[],
+            &TypeBuiltinsContext::with_builtins(),
         );
         let mut data = build.data;
         data.1.modules = build.modules;
         let mut errors: Vec<_> = errs1.chain(build.errors).collect();
         let (data, errs) = TypeEval.analyze_with_provider(&chunk, data, Some(provider));
         errors.extend(errs);
-        let (_data, errs) = TypeChecker.analyze_with_modules(&chunk, data, Some(provider));
+        let checker = TypeChecker::default();
+        let (_data, errs) = checker.analyze_with_modules(&chunk, data, Some(provider));
         errors.extend(errs);
         errors.iter().map(|e| e.to_string()).collect()
     }
@@ -1113,11 +1133,13 @@ mod tests {
             DukaParserConfig::default(),
             provider,
             &[],
+            &TypeBuiltinsContext::with_builtins(),
         );
         let mut data = build.data;
         data.1.modules = build.modules;
         let (data, _errs) = TypeEval.analyze_with_provider(&chunk, data, Some(provider));
-        let (data, _errs) = TypeChecker.analyze_with_modules(&chunk, data, Some(provider));
+        let checker = TypeChecker::default();
+        let (data, _errs) = checker.analyze_with_modules(&chunk, data, Some(provider));
         data.1
     }
 

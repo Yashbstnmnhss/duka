@@ -603,9 +603,11 @@ impl BuiltinTypeDef {
 
             pub fn registry() -> ::duka_shared::builtin::Builtins<crate::analyzer::tyval::TypeValue> {
                 let mut b = ::duka_shared::builtin::Builtins::new();
-                #(#fn_registers)*
-                #(#const_registers)*
+                // Submodules first: a short name they share with a root builtin
+                // (`Has`, `Remove`, ...) must not shadow the bare root name.
                 #(#mod_registers)*
+                #(#const_registers)*
+                #(#fn_registers)*
                 b
             }
 

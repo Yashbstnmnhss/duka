@@ -359,7 +359,7 @@ pub fn where_to_fn_where(
 fn destructuring_to_type(d: &crate::parser::ast::Destructuring) -> TypeDestructuring {
     use crate::parser::ast::{DestructingTableTerm, Destructuring};
     match d {
-        Destructuring::Name(n) => TypeDestructuring::Name((n.0.clone().into_boxed_str(), n.1)),
+        Destructuring::Name(n, _) => TypeDestructuring::Name((n.0.clone().into_boxed_str(), n.1)),
         Destructuring::Table(terms) => TypeDestructuring::Table(
             terms
                 .iter()
@@ -380,13 +380,18 @@ fn destructuring_to_type(d: &crate::parser::ast::Destructuring) -> TypeDestructu
 fn term_to_type(t: &crate::parser::ast::DestructingTerm) -> TypeDestructTerm {
     use crate::parser::ast::DestructingTerm;
     match t {
-        DestructingTerm::Bind(n) => TypeDestructTerm::Bind((n.0.clone().into_boxed_str(), n.1)),
-        DestructingTerm::Ignored(_) => TypeDestructTerm::Ignored,
+        DestructingTerm::Bind(n, _, _) => {
+            TypeDestructTerm::Bind((n.0.clone().into_boxed_str(), n.1))
+        }
+        DestructingTerm::Ignored(..) => TypeDestructTerm::Ignored,
         DestructingTerm::Rest(n, _) => TypeDestructTerm::Rest(
             n.as_ref()
                 .map(|name| (name.0.clone().into_boxed_str(), name.1)),
         ),
         DestructingTerm::Term(d) => TypeDestructTerm::Term(destructuring_to_type(d)),
+        DestructingTerm::Group(d, _, _) => {
+            TypeDestructTerm::Term(destructuring_to_type(d))
+        }
     }
 }
 

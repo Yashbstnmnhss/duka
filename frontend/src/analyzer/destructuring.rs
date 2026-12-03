@@ -30,7 +30,7 @@ fn bind_into(pattern: &Destructuring, value: &Type, out: &mut Vec<Bind>) {
     match pattern {
         // a bare name takes the whole value, which is what makes it different
         // from a pattern of one element
-        Destructuring::Name(name) => out.push(Bind::Named(name.clone(), Some(value.clone()))),
+        Destructuring::Name(name, _) => out.push(Bind::Named(name.clone(), Some(value.clone()))),
         Destructuring::Table(terms) => {
             for DestructingTableTerm(field, term) in terms {
                 bind_term(term, value.field(field.0.as_str()).as_ref(), out);
@@ -91,10 +91,10 @@ fn at_rest(value: &Type, consumed: usize) -> Option<Type> {
 
 fn bind_term(term: &DestructingTerm, found: Option<&Type>, out: &mut Vec<Bind>) {
     match term {
-        DestructingTerm::Bind(name) => {
+        DestructingTerm::Bind(name, _, _) => {
             out.push(Bind::Named(name.clone(), found.cloned()));
         }
-        DestructingTerm::Ignored(_) => out.push(Bind::Ignored),
+        DestructingTerm::Ignored(..) => out.push(Bind::Ignored),
         DestructingTerm::Rest(name, _) => match name {
             // `...rest` takes what is left under a name; a bare `...` binds nothing
             Some(name) => out.push(Bind::Named(name.clone(), found.cloned())),
@@ -102,6 +102,10 @@ fn bind_term(term: &DestructingTerm, found: Option<&Type>, out: &mut Vec<Bind>) 
         },
         DestructingTerm::Term(nested) => {
             // a nested pattern reads further into what this place already is
+            let found = found.cloned().unwrap_or(Type::Any);
+            bind_into(nested, &found, out);
+        }
+        DestructingTerm::Group(nested, _, _) => {
             let found = found.cloned().unwrap_or(Type::Any);
             bind_into(nested, &found, out);
         }
@@ -126,7 +130,7 @@ pub fn binds(name: &str) -> bool {
 
 fn collect_names(pattern: &Destructuring, out: &mut Vec<Name>) {
     match pattern {
-        Destructuring::Name(name) => out.push(name.clone()),
+        Destructuring::Name(name, _) => out.push(name.clone()),
         Destructuring::Table(terms) => terms.iter().for_each(|t| collect_term(&t.1, out)),
         Destructuring::Array(terms) => terms.iter().for_each(|t| collect_term(t, out)),
         Destructuring::Variant(_, _, terms) => terms.iter().for_each(|t| collect_term(t, out)),
@@ -135,11 +139,12 @@ fn collect_names(pattern: &Destructuring, out: &mut Vec<Name>) {
 
 fn collect_term(term: &DestructingTerm, out: &mut Vec<Name>) {
     match term {
-        DestructingTerm::Bind(name) => out.push(name.clone()),
+        DestructingTerm::Bind(name, _, _) => out.push(name.clone()),
         // neither `_` nor `...` introduces a name
-        DestructingTerm::Ignored(_) => {}
+        DestructingTerm::Ignored(..) => {}
         DestructingTerm::Rest(None, _) => {}
         DestructingTerm::Rest(Some(name), _) => out.push(name.clone()),
         DestructingTerm::Term(nested) => collect_names(nested, out),
+        DestructingTerm::Group(nested, _, _) => collect_names(nested, out),
     }
 }

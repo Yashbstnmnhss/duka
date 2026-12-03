@@ -9,6 +9,9 @@ macro_rules! const_str {
     (sugar $n: ident = $c: literal) => {
         pub const $n: &'static str = concat!("$_s_", $c);
     };
+    (prefix $n: ident = $c: literal) => {
+        pub const $n: &'static str = concat!("$__duka_", $c);
+    };
     (type sugar $n: ident = $c: literal) => {
         pub const $n: &'static str = concat!("$_ts_", $c);
     };
@@ -81,13 +84,14 @@ pub mod cpar {
 
     // Preserved identifiers
     const_str!(
-        [PRESERVED; 6]
+        [PRESERVED; 7]
         REQUIRE = "require",
         TYPEOF = "typeof",
         AS = "as",
         ASCONST = "as_const",
         BANG = "bang",
-        ASSERT = "assert"
+        ASSERT = "assert",
+        IS = "is"
         // SELF = "self",
         // SUPER = "super"
     );
@@ -212,6 +216,11 @@ pub mod csugar {
     const_str!(sugar EXPORT_TABLE = "导导导");
     const_str!(sugar GENERATED_DO = "生成的ど");
 
+    const_str!(prefix IS_CHECK = "is");
+    const_str!(prefix NIL_OR = "nil_or");
+    const_str!(prefix PARAM = "param");
+    const_str!(prefix DESTRUCT = "destruct");
+
     const_str!(
         [HIDDENS; 9]
         DESTRUCT_TABLE,
@@ -249,10 +258,11 @@ pub mod ccallish {
 
     // Callee to be ignored in IR generation
     const_str!(
-        [FAKES; 3]
+        [FAKES; 4]
         super::cpar::AS,
         super::cpar::ASCONST,
-        super::cpar::BANG
+        super::cpar::BANG,
+        super::cpar::IS
     );
 }
 

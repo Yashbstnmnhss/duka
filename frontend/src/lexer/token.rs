@@ -18,6 +18,9 @@ pub enum TokenKind {
     Bang,
     #[name("?")]
     Question,
+    #[name("??")]
+    #[tag(binop)]
+    NilOr,
 
     //SUGAR
     #[tag(keyword)]

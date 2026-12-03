@@ -5,9 +5,9 @@ use duka_syntax::{KIND_STMT, KIND_TOKEN_BASE, Kind, SyntaxTree, TextRange};
 use ast::{
     AttrTypedName, Attrs, BangCollected, Block, DukaChunk, EnumDef, EnumVariant, Expr, Field,
     FuncBody, FunctionSig, If, IfClause, Linq, LinqClause, Match, MatchClause, Name, Node,
-    NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm, PatternDesc,
+    NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, PatternArrayTerm,
     PatternFieldTerm, PatternTerm, QualKind, QualName, ReturnAnnotation, Stmt, TypeDesc,
-    TypeFnParam, get_binop_info, get_logicop_info, get_patop_info, has_attr,
+    TypeFnParam, TypePatternDesc, get_binop_info, get_logicop_info, get_patop_info, has_attr,
 };
 use duka_shared::{
     config::DukaParserConfig,
@@ -19,7 +19,7 @@ use duka_shared::{
         SourceName, Spanned, SysCall, Term, TokenStream, UnOp,
     },
     utils::{MultiPeekable, MultiPeekableExtension, OrError, TryDo},
-    value::{AttrConstValue, AttrValue, ConstValue},
+    value::{AttrConstValue, AttrValue, ConstValue, DukaInt},
 };
 
 use crate::{
@@ -1128,27 +1128,27 @@ impl Parser<Token> {
         Ok(body)
     }
 
-    fn pattern_type(&mut self) -> Result<PatternDesc, DukaSpannedError> {
+    fn pattern_type(&mut self) -> Result<TypePatternDesc, DukaSpannedError> {
         let mut left = self.pattern_type_and()?;
         while self.then(TokenKind::Or)? {
             let right = self.pattern_type_and()?;
             let span = left.span() + right.span();
-            left = PatternDesc::Or(Box::new(left), Box::new(right), span);
+            left = TypePatternDesc::Or(Box::new(left), Box::new(right), span);
         }
         Ok(left)
     }
 
-    fn pattern_type_and(&mut self) -> Result<PatternDesc, DukaSpannedError> {
+    fn pattern_type_and(&mut self) -> Result<TypePatternDesc, DukaSpannedError> {
         let mut left = self.pattern_type_atom()?;
         while self.then(TokenKind::And)? {
             let right = self.pattern_type_atom()?;
             let span = left.span() + right.span();
-            left = PatternDesc::And(Box::new(left), Box::new(right), span);
+            left = TypePatternDesc::And(Box::new(left), Box::new(right), span);
         }
         Ok(left)
     }
 
-    fn pattern_type_atom(&mut self) -> Result<PatternDesc, DukaSpannedError> {
+    fn pattern_type_atom(&mut self) -> Result<TypePatternDesc, DukaSpannedError> {
         let start = self.current_span;
         // `forall <pred>` / `exists <pred>` quantify over the base's elements.
         let quant = match &self.peek_token(0)?.0 {
@@ -1159,7 +1159,7 @@ impl Parser<Token> {
         if let Some(q) = quant {
             self.next_token()?;
             let inner = self.pattern_type_atom()?;
-            return Ok(PatternDesc::Quant(
+            return Ok(TypePatternDesc::Quant(
                 q,
                 Box::new(inner),
                 start + self.current_span,
@@ -1167,7 +1167,10 @@ impl Parser<Token> {
         }
         if self.then(TokenKind::Not)? {
             let inner = self.pattern_type_atom()?;
-            return Ok(PatternDesc::Not(Box::new(inner), start + self.current_span));
+            return Ok(TypePatternDesc::Not(
+                Box::new(inner),
+                start + self.current_span,
+            ));
         }
         // A parenthesized predicate groups `and`/`or` the way the reader expects.
         if self.then(TokenKind::LParen)? {
@@ -1199,7 +1202,7 @@ impl Parser<Token> {
                 _ => CmpOp::Ne,
             };
             let arg = must!(self.expr_limit(2, false))?;
-            return Ok(PatternDesc::LenCompare(
+            return Ok(TypePatternDesc::LenCompare(
                 op,
                 Box::new(arg),
                 start + self.current_span,
@@ -1218,7 +1221,7 @@ impl Parser<Token> {
         if let Some(op) = cmp {
             self.next_token()?;
             let arg = must!(self.expr_limit(2, false))?;
-            return Ok(PatternDesc::Compare(
+            return Ok(TypePatternDesc::Compare(
                 op,
                 Box::new(arg),
                 start + self.current_span,
@@ -1252,7 +1255,7 @@ impl Parser<Token> {
                 }
             }
             self.must_token(TokenKind::RParen)?;
-            return Ok(PatternDesc::Call(
+            return Ok(TypePatternDesc::Call(
                 name.into_boxed_str(),
                 args.into_boxed_slice(),
                 start + self.current_span,
@@ -1264,7 +1267,7 @@ impl Parser<Token> {
         if self.then(TokenKind::RangeInclusive)? {
             let right = must!(self.expr_limit(11, false))?;
             let span = span + right.1;
-            return Ok(PatternDesc::Range(
+            return Ok(TypePatternDesc::Range(
                 Box::new(left),
                 Box::new(right),
                 true,
@@ -1274,14 +1277,18 @@ impl Parser<Token> {
         if self.then(TokenKind::Concat)? {
             let right = must!(self.expr_limit(11, false))?;
             let span = span + right.1;
-            return Ok(PatternDesc::Range(
+            return Ok(TypePatternDesc::Range(
                 Box::new(left),
                 Box::new(right),
                 false,
                 span,
             ));
         }
-        Ok(PatternDesc::Call(cpar::PAT_EQ.into(), [left].into(), span))
+        Ok(TypePatternDesc::Call(
+            cpar::PAT_EQ.into(),
+            [left].into(),
+            span,
+        ))
     }
 
     fn ty_def(&mut self, attrs: Option<Attrs>) -> Result<NodeKind, DukaSpannedError> {
@@ -1878,8 +1885,44 @@ impl Parser<Token> {
     }
 
     #[inline]
+    /// `?? expr`: the fallback a pattern term takes when its slot is nil.
+    fn destruct_default(&mut self) -> Result<Option<Box<Expr>>, DukaSpannedError> {
+        if self.then(TokenKind::NilOr)? {
+            Ok(Some(Box::new(must!(self.expr())?)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// A nested pattern followed by `: T` and/or `?? d` is a `Group`; without
+    /// either it stays a plain `Term`.
+    fn group_suffix(&mut self, term: DestructingTerm) -> Result<DestructingTerm, DukaSpannedError> {
+        let DestructingTerm::Term(inner) = term else {
+            return Ok(term);
+        };
+        let ty = self.type_annotation()?;
+        let dv = self.destruct_default()?;
+        if ty.is_some() || dv.is_some() {
+            Ok(DestructingTerm::Group(Box::new(inner), ty, dv))
+        } else {
+            Ok(DestructingTerm::Term(inner))
+        }
+    }
+
+    /// `{ a = {x}: T }`: the annotation written before `=` belongs to the
+    /// nested term the field flows into.
+    fn with_annotation(term: DestructingTerm, ty: Option<TypeDesc>) -> DestructingTerm {
+        let Some(ty) = ty else { return term };
+        match term {
+            DestructingTerm::Term(inner) => DestructingTerm::Group(Box::new(inner), Some(ty), None),
+            DestructingTerm::Group(inner, None, dv) => DestructingTerm::Group(inner, Some(ty), dv),
+            DestructingTerm::Bind(name, None, dv) => DestructingTerm::Bind(name, Some(ty), dv),
+            other => other,
+        }
+    }
+
     fn destruct_term(&mut self) -> Result<DestructingTerm, DukaSpannedError> {
-        Ok(oneof! {
+        let term = oneof! {
             if self.then(TokenKind::LBrace)? {
                 let mut items = vec![];
                 many! {loop:
@@ -1888,19 +1931,23 @@ impl Parser<Token> {
                     }
 
                     let name = must!(self.simple_name())?;
-                    items.push(if self.then(TokenKind::Assign)? {
+                    let td = self.type_annotation()?;
+
+                    let term = if self.then(TokenKind::Assign)? {
                         let term = self.destruct_term()?;
-                        DestructingTableTerm(name, term)
+                        Self::with_annotation(term, td)
                     }
                     else if name.0 == cpar::DISCARD {
                         // `{ a, _ }` reads the field `a` and drops the next one
-                        let span = name.1;
-                        DestructingTableTerm(name, DestructingTerm::Ignored(span))
+                        let span = name.1 + self.current_span;
+                        let _ = self.destruct_default()?;
+                        DestructingTerm::Ignored(span, td)
                     }
                     else {
-                        DestructingTableTerm(name.clone(), DestructingTerm::Bind(name))
-                    });
-
+                        let dv = self.destruct_default()?;
+                        DestructingTerm::Bind(name.clone(), td, dv)
+                    };
+                    items.push(DestructingTableTerm(name, term));
 
                     if self.then(TokenKind::RBrace)? {
                         break
@@ -1961,13 +2008,20 @@ impl Parser<Token> {
                     return Ok(DestructingTerm::Rest(name, span));
                 }
                 self.then(TokenKind::Local)?;
+
                 let name = must!(self.simple_name())?;
+                let td = self.type_annotation()?;
+
                 if name.0 == cpar::DISCARD {
-                    return Ok(DestructingTerm::Ignored(name.1));
+                    let _ = self.destruct_default()?;
+                    return Ok(DestructingTerm::Ignored(name.1 + self.current_span, td));
                 }
-                DestructingTerm::Bind(name)
+
+                let dv = self.destruct_default()?;
+                DestructingTerm::Bind(name, td, dv)
             }
-        })
+        };
+        self.group_suffix(term)
     }
 
     /// # `{` or `[` is NOT comsumed
@@ -1978,10 +2032,56 @@ impl Parser<Token> {
         let else_block =
             opt![self then Else: { Some(Box::new(self.block([TokenKind::End])?)) } else: None];
 
-        if let (DestructingTerm::Term(destruct), Some(else_block)) = (&term, else_block) {
-            let span = expr.1;
+        let span = expr.1;
+        // `x: T ?? d = expr` is a plain binding whose value falls back to d.
+        if let DestructingTerm::Bind((n, s), td, dv) = term {
+            let value = match dv {
+                Some(dv) => Node(NodeKind::Binary(Box::new(expr), dv, BinOp::NilOr), span),
+                None => expr,
+            };
+            return Ok(NodeKind::Define(
+                [(((n, s), [].into(), td), s)].into(),
+                [value].into(),
+                global,
+                false,
+            ));
+        }
+
+        let (destruct, top_ty, top_dv) = match term {
+            DestructingTerm::Term(d) => (d, None, None),
+            DestructingTerm::Group(d, ty, dv) => (*d, ty, dv),
+            DestructingTerm::Ignored(..) | DestructingTerm::Rest(..) => {
+                return Err(self.err(DukaParserError::UnexpectedToken {
+                    got: "_".into(),
+                    expected: "a name, or a pattern of { } and [ ]".into(),
+                }));
+            }
+            DestructingTerm::Bind(..) => unreachable!("handled above"),
+        };
+
+        if let Some(else_block) = else_block {
+            // A condition pattern tests; a fallback would silently invent the
+            // value the test is about, so it is refused here.
+            if top_dv.is_some() || Self::destruct_has_default(&destruct) {
+                return Err(self.err(DukaParserError::UnexpectedToken {
+                    got: "??".into(),
+                    expected: "a condition pattern without a default".into(),
+                }));
+            }
             let temp = csugar::MATCHEE.to_owned();
-            let cond = self.destruct_cond(destruct, span);
+            let mut cond = self.destruct_cond(&destruct, span);
+            if let Some(ty) = top_ty {
+                let target = Node(
+                    NodeKind::Access(Box::new(Path::Base((temp.clone(), span)))),
+                    span,
+                );
+                cond = span
+                    * NodeKind::Binary(
+                        Box::new(cond),
+                        Box::new(Self::_is_call(ty, target, span)),
+                        BinOp::And,
+                    );
+            }
             let temp_expr = Node(
                 NodeKind::Access(Box::new(Path::Base((temp.clone(), span)))),
                 span,
@@ -1990,7 +2090,7 @@ impl Parser<Token> {
                 IfClause(
                     Box::new(Block(
                         [Node(
-                            NodeKind::Destructing(destruct.clone(), Box::new(temp_expr), global),
+                            NodeKind::Destructing(destruct, Box::new(temp_expr), global),
                             span,
                         )]
                         .into(),
@@ -2021,23 +2121,56 @@ impl Parser<Token> {
             ));
         }
 
-        Ok(match term {
-            DestructingTerm::Bind((n, s)) => NodeKind::Define(
-                [(((n, s), [].into(), None), s)].into(),
-                [expr].into(),
-                global,
+        // A whole-pattern annotation/default wraps the value in a temp first.
+        if top_ty.is_some() || top_dv.is_some() {
+            let temp = csugar::DESTRUCT_TABLE.to_owned();
+            let value = match top_dv {
+                Some(dv) => Node(NodeKind::Binary(Box::new(expr), dv, BinOp::NilOr), span),
+                None => expr,
+            };
+            let temp_expr = Node(
+                NodeKind::Access(Box::new(Path::Base((temp.clone(), span)))),
+                span,
+            );
+            return Ok(NodeKind::Do(
+                Box::new(Block(
+                    [
+                        Node(
+                            NodeKind::Define(
+                                [(((temp, span), [].into(), top_ty), span)].into(),
+                                [value].into(),
+                                false,
+                                false,
+                            ),
+                            span,
+                        ),
+                        Node(
+                            NodeKind::Destructing(destruct, Box::new(temp_expr), global),
+                            span,
+                        ),
+                    ]
+                    .into(),
+                )),
                 false,
+                None,
+            ));
+        }
+
+        Ok(NodeKind::Destructing(destruct, Box::new(expr), global))
+    }
+
+    /// `is.<T>(x)` as the parser writes a runtime type test; the desugarer
+    /// lowers it to the checks the runtime can actually perform.
+    fn _is_call(ty: TypeDesc, target: Expr, span: Span) -> Expr {
+        let path =
+            Path::Base((cpar::IS.to_owned(), span)) + PathSuffix::TypeArgs([ty].into(), span);
+        Node(
+            NodeKind::Call(
+                Box::new(Node(NodeKind::Access(Box::new(path)), span)),
+                [target].into(),
             ),
-            DestructingTerm::Term(d) => NodeKind::Destructing(d, Box::new(expr), global),
-            // neither form reaches here: `_` and `...` are not `local` on their
-            // own, they are places inside a pattern
-            DestructingTerm::Ignored(_) | DestructingTerm::Rest(..) => {
-                return Err(self.err(DukaParserError::UnexpectedToken {
-                    got: "_".into(),
-                    expected: "a name, or a pattern of { } and [ ]".into(),
-                }));
-            }
-        })
+            span,
+        )
     }
 
     fn attr_var(
@@ -2094,54 +2227,154 @@ impl Parser<Token> {
     }
 
     fn destruct_cond(&self, destruct: &Destructuring, span: Span) -> Expr {
+        let base = Path::Base((csugar::MATCHEE.to_owned(), span));
+        self.cond_walk(destruct, base, span)
+    }
+
+    fn cond_and(&self, a: Expr, b: Expr, span: Span) -> Expr {
+        span * NodeKind::Binary(Box::new(a), Box::new(b), BinOp::And)
+    }
+
+    fn cond_true(&self, span: Span) -> Expr {
+        span * NodeKind::Literal(ConstValue::Bool(true))
+    }
+
+    fn cond_non_nil(&self, base: &Path, span: Span) -> Expr {
+        // A kind test, not `~= nil`: `==` can run a metatable's `__eq` when the
+        // value is a table, while the kind test is exact and still narrows.
+        let test = Self::_is_call(
+            TypeDesc::Pure(Type::Nil),
+            span * NodeKind::Access(Box::new(base.clone())),
+            span,
+        );
+        span * NodeKind::Unary(Box::new(test), UnOp::Not)
+    }
+
+    fn cond_walk(&self, destruct: &Destructuring, base: Path, span: Span) -> Expr {
         match destruct {
-            Destructuring::Variant(path, ..) => {
-                let mut parts: Vec<String> = vec![];
-                fn parts_of(p: &Path, out: &mut Vec<String>) {
-                    match p {
-                        Path::Base((n, _)) => out.push(n.clone()),
-                        Path::Chain(b, PathSuffix::Dot((n, _))) => {
-                            parts_of(b, out);
-                            out.push(n.clone());
-                        }
-                        _ => {}
-                    }
+            Destructuring::Name((_, s), ty) => match ty {
+                Some(ty) => {
+                    Self::_is_call(ty.clone(), Node(NodeKind::Access(Box::new(base)), *s), *s)
                 }
-                parts_of(path, &mut parts);
-                let module = match &self.source_info.name {
-                    SourceName::File(_, p) => p.to_string_lossy().replace('\\', "/"),
-                    SourceName::Virtual(n) => n.to_string(),
-                    SourceName::Unnamed => String::new(),
-                };
-                let tail = parts.join("::");
-                let tag = if module.is_empty() {
-                    tail
-                } else {
-                    format!("{module}::{tail}")
-                };
-                let base = Path::Base((csugar::MATCHEE.to_owned(), span));
-                let tag_expr = span
-                    * NodeKind::Access(Box::new(
-                        base + PathSuffix::Dot((csugar::ENUM_TAG.to_owned(), span)),
-                    ));
-                span * NodeKind::Binary(
-                    Box::new(tag_expr),
-                    Box::new(span * NodeKind::Literal(ConstValue::String(tag.into_bytes().into()))),
-                    BinOp::Equal,
-                )
+                None => self.cond_true(*s),
+            },
+            Destructuring::Variant(path, _, terms) => {
+                let mut cond = self.variant_cond(path, &base, span);
+                let value = base + PathSuffix::Dot((csugar::ENUM_VALUE.to_owned(), span));
+                for (i, term) in terms.iter().enumerate() {
+                    let target = value.clone()
+                        + PathSuffix::Index(Box::new(
+                            span * NodeKind::Literal(ConstValue::Int(i as DukaInt)),
+                        ));
+                    let next = self.cond_term(term, target, span);
+                    cond = self.cond_and(cond, next, span);
+                }
+                cond
             }
-            _ => {
-                span * NodeKind::Binary(
-                    Box::new(
-                        span * NodeKind::Access(Box::new(Path::Base((
-                            csugar::MATCHEE.to_owned(),
+            Destructuring::Array(terms) => {
+                let mut cond = self.cond_non_nil(&base, span);
+                for (i, term) in terms.iter().enumerate() {
+                    let target = base.clone()
+                        + PathSuffix::Index(Box::new(
+                            span * NodeKind::Literal(ConstValue::Int(i as DukaInt)),
+                        ));
+                    let next = self.cond_term(term, target, span);
+                    cond = self.cond_and(cond, next, span);
+                }
+                cond
+            }
+            Destructuring::Table(terms) => {
+                let mut cond = self.cond_non_nil(&base, span);
+                for DestructingTableTerm(name, term) in terms {
+                    let target = base.clone() + PathSuffix::Dot(name.clone());
+                    let next = self.cond_term(term, target, span);
+                    cond = self.cond_and(cond, next, span);
+                }
+                cond
+            }
+        }
+    }
+
+    fn cond_term(&self, term: &DestructingTerm, base: Path, span: Span) -> Expr {
+        match term {
+            DestructingTerm::Bind(_, ty, _) | DestructingTerm::Ignored(_, ty) => match ty {
+                Some(ty) => Self::_is_call(
+                    ty.clone(),
+                    Node(NodeKind::Access(Box::new(base)), span),
+                    span,
+                ),
+                None => self.cond_true(span),
+            },
+            DestructingTerm::Rest(..) => self.cond_true(span),
+            DestructingTerm::Term(d) => self.cond_walk(d, base, span),
+            DestructingTerm::Group(d, ty, _) => {
+                let inner = self.cond_walk(d, base.clone(), span);
+                match ty {
+                    Some(ty) => {
+                        let test = Self::_is_call(
+                            ty.clone(),
+                            Node(NodeKind::Access(Box::new(base)), span),
                             span,
-                        )))),
-                    ),
-                    Box::new(span * NodeKind::Literal(ConstValue::Nil)),
-                    BinOp::NotEqual,
-                )
+                        );
+                        self.cond_and(test, inner, span)
+                    }
+                    None => inner,
+                }
             }
+        }
+    }
+
+    fn variant_cond(&self, path: &Path, base: &Path, span: Span) -> Expr {
+        let mut parts: Vec<String> = vec![];
+        fn parts_of(p: &Path, out: &mut Vec<String>) {
+            match p {
+                Path::Base((n, _)) => out.push(n.clone()),
+                Path::Chain(b, PathSuffix::Dot((n, _))) => {
+                    parts_of(b, out);
+                    out.push(n.clone());
+                }
+                _ => {}
+            }
+        }
+        parts_of(path, &mut parts);
+        let module = match &self.source_info.name {
+            SourceName::File(_, p) => p.to_string_lossy().replace('\\', "/"),
+            SourceName::Virtual(n) => n.to_string(),
+            SourceName::Unnamed => String::new(),
+        };
+        let tail = parts.join("::");
+        let tag = if module.is_empty() {
+            tail
+        } else {
+            format!("{module}::{tail}")
+        };
+        let tag_expr = span
+            * NodeKind::Access(Box::new(
+                base.clone() + PathSuffix::Dot((csugar::ENUM_TAG.to_owned(), span)),
+            ));
+        span * NodeKind::Binary(
+            Box::new(tag_expr),
+            Box::new(span * NodeKind::Literal(ConstValue::String(tag.into_bytes().into()))),
+            BinOp::Equal,
+        )
+    }
+
+    /// A condition pattern may not carry a default anywhere.
+    fn destruct_has_default(destruct: &Destructuring) -> bool {
+        match destruct {
+            Destructuring::Name(..) => false,
+            Destructuring::Table(terms) => terms.iter().any(|t| Self::term_has_default(&t.1)),
+            Destructuring::Array(terms) | Destructuring::Variant(_, _, terms) => {
+                terms.iter().any(Self::term_has_default)
+            }
+        }
+    }
+
+    fn term_has_default(term: &DestructingTerm) -> bool {
+        match term {
+            DestructingTerm::Bind(_, _, dv) | DestructingTerm::Group(_, _, dv) => dv.is_some(),
+            DestructingTerm::Term(d) => Self::destruct_has_default(d),
+            _ => false,
         }
     }
 
@@ -2152,8 +2385,16 @@ impl Parser<Token> {
         if !self.then(TokenKind::Local)? {
             return Ok(None);
         }
-        let destruct = match self.destruct_term()? {
-            DestructingTerm::Term(d) => d,
+        let term = self.destruct_term()?;
+        if Self::term_has_default(&term) {
+            return Err(self.err(DukaParserError::UnexpectedToken {
+                got: "??".into(),
+                expected: "a condition pattern without a default".into(),
+            }));
+        }
+        let (destruct, top_ty) = match term {
+            DestructingTerm::Term(d) => (d, None),
+            DestructingTerm::Group(d, ty, _) => (*d, ty),
             _ => {
                 return Err(self.err(DukaParserError::UnexpectedToken {
                     got: "local".into(),
@@ -2164,7 +2405,14 @@ impl Parser<Token> {
         self.must_token(TokenKind::Assign)?;
         let value = must!(self.expr())?;
         let span = value.1;
-        let cond = self.destruct_cond(&destruct, span);
+        let mut cond = self.destruct_cond(&destruct, span);
+        if let Some(ty) = top_ty {
+            let target = Node(
+                NodeKind::Access(Box::new(Path::Base((csugar::MATCHEE.to_owned(), span)))),
+                span,
+            );
+            cond = self.cond_and(cond, Self::_is_call(ty, target, span), span);
+        }
         Ok(Some((cond, destruct, value)))
     }
 
@@ -2670,6 +2918,14 @@ impl Parser<Token> {
         self.expect_ident()
     }
 
+    fn type_annotation(&mut self) -> TryDo<TypeDesc, DukaSpannedError> {
+        if self.config.type_annotations && self.then(TokenKind::Colon)? {
+            Ok(Some(self.parse_type_annotation()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     #[inline]
     /// Not only attribute, but also type
     fn var_attr_name(&mut self) -> Result<AttrTypedName, DukaSpannedError> {
@@ -2677,11 +2933,7 @@ impl Parser<Token> {
         // one written in front is the one a declaration usually takes.
         let prefix = self.attrs(true)?;
         let (name, span) = must!(self.simple_name(), clex::ID)?;
-        let ty = if self.config.type_annotations && self.then(TokenKind::Colon)? {
-            Some(self.parse_type_annotation()?)
-        } else {
-            None
-        };
+        let ty = self.type_annotation()?;
         let suffix = self.suffix_attrs()?;
         let merged: Attrs = prefix.into_iter().chain(suffix).collect();
         Ok((((name, span), merged, ty), span))
@@ -3353,20 +3605,13 @@ impl Parser<Token> {
     }
 
     fn where_clause(&mut self) -> Result<WhereClause, DukaSpannedError> {
-        // `type V = T` and `type {A, B} = T`
-        //
-        // A bare name keeps its own shape: it takes the whole of `T`. Reading it
-        // as a one-element pattern would bind it to the first part of `T` instead,
-        // which is a different statement.
         if self.then(TokenKind::Type)? {
             let start = self.current_span;
             let names = match self.destruct_term()? {
-                DestructingTerm::Bind(name) => Destructuring::Name(name),
+                DestructingTerm::Bind(name, td, _) => Destructuring::Name(name, td),
                 DestructingTerm::Term(d) => d,
-                // a clause that binds nothing would silently bind nothing at all,
-                // so it is refused rather than read as an empty pattern
-                term @ (DestructingTerm::Ignored(_) | DestructingTerm::Rest(..)) => {
-                    let _ = term;
+                DestructingTerm::Group(d, _, _) => *d,
+                DestructingTerm::Ignored(..) | DestructingTerm::Rest(..) => {
                     return Err(self.err(DukaParserError::UnexpectedToken {
                         got: "_".into(),
                         expected: "a type name, or a pattern of [ ] and { }".into(),
@@ -4676,6 +4921,30 @@ impl Parser<Token> {
         after_defaults: bool,
     ) -> Result<Vec<Param>, DukaSpannedError> {
         let parse_param = |me: &mut Self| {
+            if has_var && matches!(me.peek_token(0)?.0, TokenKind::LBrace | TokenKind::LBracket) {
+                let term = me.destruct_term()?;
+                let ty = me.type_annotation()?;
+                let default =
+                    opt![me then Assign: { Some(Box::new(must!(me.expr())?)) } else: None];
+                return match term {
+                    DestructingTerm::Term(d) => Ok(Param::Destructure(d, ty, default)),
+                    DestructingTerm::Group(d, group_ty, group_default) => Ok(Param::Destructure(
+                        *d,
+                        group_ty.or(ty),
+                        default.or(group_default),
+                    )),
+                    DestructingTerm::Bind((name, span), td, dv) => {
+                        Ok(Param::Named((name, span), td.or(ty), default.or(dv)))
+                    }
+                    DestructingTerm::Ignored(..) | DestructingTerm::Rest(..) => {
+                        Err(me.err(DukaParserError::UnexpectedToken {
+                            got: "_".into(),
+                            expected: "a destructuring pattern of { } or [ ]".into(),
+                        }))
+                    }
+                };
+            }
+
             let name = me.must_ident()?;
             let ty = if me.config.type_annotations && me.then(TokenKind::Colon)? {
                 Some(me.parse_type_annotation()?)

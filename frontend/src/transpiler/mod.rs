@@ -100,7 +100,24 @@ impl DebugTranspiler {
             params,
             |st, p| {
                 match p {
-                    Param::Named(n, _, _) => st.emit(&n.0),
+                    Param::Destructure(d, ty, dv) => {
+                        st.emit(&d.to_string());
+                        if let Some(ty) = ty {
+                            st.emit(&format!(": {ty}"));
+                        }
+                        if dv.is_some() {
+                            st.emit(" = <expr>");
+                        }
+                    }
+                    Param::Named(n, ty, dv) => {
+                        st.emit(&n.0);
+                        if let Some(ty) = ty {
+                            st.emit(&format!(": {ty}"));
+                        }
+                        if dv.is_some() {
+                            st.emit(&format!("= <expr>"));
+                        }
+                    }
                     // a rest parameter's annotation is a type; types are not emitted
                     Param::Var(..) => st.emit("..."),
                     Param::Pack(n, _) => st.emit(&format!("...{}", n.0)),

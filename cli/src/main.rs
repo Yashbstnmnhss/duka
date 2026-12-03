@@ -412,7 +412,7 @@ fn analyze_with_prelude(
     }
     let (cfg2, mut sa) = d0;
     duka_lib::duka_frontend::analyzer::prelude::inject_type_prelude(&mut sa);
-    let pipeline = BasicAnalyzer.chain(TypeChecker);
+    let pipeline = BasicAnalyzer.chain(TypeChecker::default());
     let (d1, errs) = pipeline.analyze(chunk, (cfg2, sa));
     if errs.filter(|e| e.level == DukaErrorLevel::Error).count() > 0 {
         return None;
@@ -661,7 +661,7 @@ fn do_cmd(cmd: Commands) -> Result<()> {
 
                 let errs: Vec<_> = Adapter.adapt(&mut chunk).1.collect();
 
-                let analyzer = ScopeAnalyzer.chain(BasicAnalyzer).chain(TypeChecker);
+                let analyzer = ScopeAnalyzer.chain(BasicAnalyzer).chain(TypeChecker::default());
                 let (mut checked_data, diagnostics) = analyzer.analyze(
                     &chunk,
                     DukaAnalyzerConfig {

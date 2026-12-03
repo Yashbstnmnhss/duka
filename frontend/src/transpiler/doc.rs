@@ -217,6 +217,17 @@ fn params_of(body: &FuncBody) -> String {
     body.0
         .iter()
         .map(|p| match p {
+            Param::Destructure(des, ty, dv) => {
+                format!(
+                    "{des}{}{}",
+                    if let Some(ty) = ty {
+                        format!(": {ty}")
+                    } else {
+                        "".to_owned()
+                    },
+                    if dv.is_some() { " = <expr>" } else { "" }
+                )
+            }
             Param::Named((name, _), ty, default) => {
                 let mut s = match ty {
                     Some(ty) => format!("{name}: {ty}"),

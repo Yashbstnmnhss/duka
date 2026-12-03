@@ -19,6 +19,7 @@ duka_builtin_def! {
     fn {
         meta:
             impl_as,
+            impl_is,
             impl_as_const,
             impl_bang,
             impl_select,
@@ -128,6 +129,20 @@ duka_user_data! {
             Ok(cr)
         }
     }
+}
+
+#[duka_builtin(
+    name = "is",
+    doc = "Check the type of a value.",
+    example = r#"is.<Type>(abc)"#,
+    type_params(...__IsT),
+    params(who: any),
+    returns(bool),
+    flags(@inline(fake), @keywordish())
+)]
+fn impl_is(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
+    let _ = who; // compile-time
+    Ok(RuntimeValue::Bool(true))
 }
 
 #[duka_builtin(

@@ -24,6 +24,9 @@ impl<L: Display + PartialEq> Display for DukaType<L> {
         for mark in &self.modifiers.marks {
             rendered = match mark {
                 TypeMark::Brand(label) => format!("{rendered} {label}"),
+                // `any & P` is just `P`: the base adds no restriction, so the
+                // conjunction is noise in a hover or an error.
+                TypeMark::Pattern(pred) if rendered == ctype::ANY => format!("{rendered} {pred}"),
                 TypeMark::Pattern(pred) => format!("{rendered} & {pred}"),
             };
         }
@@ -2869,6 +2872,11 @@ fn render_type_kind<L: Display + PartialEq>(kind: &TypeKind<L>) -> String {
         ),
         TypeKind::Param(name) => rec_name(name).to_string(),
         TypeKind::Var(index) => format!("?{index}"),
+        // A string literal type is written with quotes in the language, and a
+        // hover should show what the reader would have to write.
+        TypeKind::Literal(ConstValue::String(s)) => {
+            format!("\"{}\"", String::from_utf8_lossy(s))
+        }
         TypeKind::Literal(value) => value.to_string(),
         TypeKind::Tuple(items, rest) => {
             let mut parts = items.iter().map(ToString::to_string).collect::<Vec<_>>();

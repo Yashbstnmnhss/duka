@@ -4507,6 +4507,10 @@ fn param_label(p: &duka_lib::duka_frontend::parser::ast::Param) -> String {
             Some(ty) => format!("{}: {ty}", n.0),
             None => n.0.to_string(),
         },
+        Param::Destructure(d, ty, _) => match ty {
+            Some(ty) => format!("{d}: {ty}"),
+            None => d.to_string(),
+        },
         Param::Var(..) | Param::Pack(..) => "...".to_owned(),
     }
 }
@@ -5440,7 +5444,7 @@ local g = curry(add, 1, 2)\n";
 
     #[test]
     fn a_unit_alias_hovers_as_a_unit_not_a_table() {
-        let text = "type U = Unit(\"m/s\")\n";
+        let text = "type U = Units.New(\"m/s\")\n";
         let analysis = analyze(text);
         let s = symbol_of(text, &analysis, "U =");
         assert_eq!(s.ty_display.as_deref(), Some("<m/s>"));
@@ -6881,8 +6885,8 @@ end
             symbol_of(text, &analysis, "Result = bang")
                 .ty_display
                 .as_deref(),
-            Some("userdata Bang"),
-            "bang turns the table into a Bang userdata"
+            Some("userdata Bang + metatable {\n    __bind: function() -> int\n}"),
+            "bang turns the table into a Bang userdata carrying it as its metatable"
         );
     }
 
@@ -6944,7 +6948,7 @@ end
         let text = r#"
 type BBBB = { a: true }
 type ABC = function() -> BBBB : @effects(external = io)
-type EofABC = GetEffects(ABC)
+type EofABC = Effects.Get(ABC)
 type TEST = (ABC == function() -> BBBB : @effects(external = io))
 function BBBB()
     to_number(123)

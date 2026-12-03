@@ -440,8 +440,125 @@ impl VarArgChecker<'_> {
 }
 
 transformer! {
-    CalcFoldTransformer(),
+    CalcFoldTransformer(seq: usize = 0),
     fn visit_node(&mut self, expr: &mut Expr) {
+        // `is.<T>(x)` is a runtime test, not a cast. Lower it to the checks the
+        // runtime can actually perform before the checker ever sees it.
+        let is_call: Option<(Option<TypeDesc>, usize)> = match &expr.0 {
+            NodeKind::Call(callee, args) => match &callee.0 {
+                NodeKind::Access(path) => match &**path {
+                    Path::Chain(base, PathSuffix::TypeArgs(targs, _)) => match &**base {
+                        Path::Base((name, _)) if name == cpar::IS => {
+                            Some((targs.first().cloned(), args.len()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((Some(ty), 1)) = is_call {
+            let span = expr.1;
+            let NodeKind::Call(_, args) = &mut expr.0 else {
+                unreachable!()
+            };
+            let target = mem::replace(&mut args[0], Node(NodeKind::Empty, span));
+            let Some(base) = ty.base_type() else {
+                self.error(
+                    DukaSemanticError::TypeFnError(
+                        cpar::IS.into(),
+                        format!("`{ty}` cannot be tested at runtime").into(),
+                    ),
+                    span,
+                    [],
+                );
+                expr.0 = NodeKind::Literal(ConstValue::Bool(false));
+                return;
+            };
+            // A simple access is the place a later narrowing wants to name, so
+            // it is kept as written. Anything else is read once into a temp.
+            let stable = matches!(target.0, NodeKind::Access(_) | NodeKind::Literal(_));
+            let test = Node(type_to_checker(base.clone(), target.clone()), span);
+            if stable {
+                expr.0 = test.0;
+            } else {
+                self.seq += 1;
+                let temp = (format!("{}{}", csugar::IS_CHECK, self.seq), span);
+                let def = Node(
+                    NodeKind::Define(
+                        [((temp.clone(), [].into(), None), span)].into(),
+                        [target].into(),
+                        false,
+                        false,
+                    ),
+                    span,
+                );
+                let read = Node(
+                    NodeKind::Access(Box::new(Path::Base(temp))),
+                    span,
+                );
+                let test = Node(type_to_checker(base, read), span);
+                let done = break_!([test].into(), span);
+                expr.0 = NodeKind::Do(
+                    Box::new(Block([def, done].into())),
+                    false,
+                    None,
+                );
+            }
+            return;
+        }
+
+        // `a ?? b` is read once from `a`; `b` only when that was nil.
+        if matches!(&expr.0, NodeKind::Binary(_, _, BinOp::NilOr)) {
+            let span = expr.1;
+            let NodeKind::Binary(l, r, _) = &mut expr.0 else {
+                unreachable!()
+            };
+            let l = adapting!(<- l);
+            let r = adapting!(<- r);
+            self.seq += 1;
+            let temp = (format!("{}{}", csugar::NIL_OR, self.seq), span);
+            let path = Path::Base(temp.clone());
+            let read = Node(NodeKind::Access(Box::new(path.clone())), span);
+            // Testing the runtime kind, rather than `== nil`, keeps the test
+            // exact when the left side is a table: `==` may run a metatable's
+            // `__eq`, but `typeof` looks at the value itself.
+            let cond = Node(
+                type_to_checker(
+                    Type::Nil,
+                    Node(NodeKind::Access(Box::new(path)), span),
+                ),
+                span,
+            );
+            // Each branch breaks its own value, so the condition's facts are in
+            // force while that value is read: the else arm knows the temp is not
+            // nil, which is what removes the nil from the result type.
+            let when_nil = break_!([*r].into(), span);
+            let when_some = break_!([read].into(), span);
+            let branch = If(
+                IfClause(Box::new(Block([when_nil].into())), Box::new(cond)),
+                [].into(),
+                Some(Box::new(Block([when_some].into()))),
+            );
+            let def = Node(
+                NodeKind::Define(
+                    [((temp.clone(), [].into(), None), span)].into(),
+                    [*l].into(),
+                    false,
+                    false,
+                ),
+                span,
+            );
+            expr.0 = NodeKind::Do(
+                Box::new(Block([def, Node(NodeKind::If(branch), span)].into())),
+                false,
+                None,
+            );
+            return;
+        }
+
         match &mut expr.0 {
             NodeKind::Binary(l, r, op @ BinOp::Pipeline(_) | op @ BinOp::PipelineL) => {
                 if let BinOp::Pipeline(pl) = op {
@@ -935,7 +1052,61 @@ transformer! {
 }
 
 transformer! {
-    DesugarTransformer(objects: Vec<ObjectDef> = vec![], enums: Vec<EnumDef> = vec![]),
+    ParamDestructureDesugar(seq: usize = 0),
+    fn visit_node(&mut self, stmt: &mut Stmt) {
+        let span = stmt.1;
+        match &mut stmt.0 {
+            NodeKind::Function(func, _) => self.rewrite(func, span),
+            NodeKind::FunctionDecl(_, _, func, _) => self.rewrite(func, span),
+            NodeKind::Object(object) => {
+                for (_, _, func) in object.methods.iter_mut().chain(object.static_methods.iter_mut())
+                {
+                    self.rewrite(func, span);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ParamDestructureDesugar {
+    /// A destructured parameter keeps its slot: a synthetic name is bound to the
+    /// whole value, and the pattern reads it at the head of the body, before any
+    /// statement the user wrote.
+    fn rewrite(&mut self, func: &mut FuncBody, span: Span) {
+        let mut leading = vec![];
+        for param in func.0.iter_mut() {
+            if !matches!(param, Param::Destructure(..)) {
+                continue;
+            }
+            let placeholder = Param::Named((String::new(), span), None, None);
+            let Param::Destructure(pattern, ty, default) = mem::replace(param, placeholder) else {
+                unreachable!()
+            };
+            self.seq += 1;
+            let name: Name = (format!("{}{}", csugar::PARAM, self.seq), span);
+            let value = Node(NodeKind::Access(Box::new(Path::Base(name.clone()))), span);
+            leading.push(Node(
+                NodeKind::Destructing(pattern, Box::new(value), false),
+                span,
+            ));
+            // The pattern itself is the parameter's shape: a missing annotation
+            // reads as `any`, exactly as a directly written destructured
+            // parameter did before it was lowered. Spelling that out keeps the
+            // synthetic name from being reported as an implicit-any parameter.
+            let ty = ty.or(Some(TypeDesc::Pure(Type::Any)));
+            *param = Param::Named(name, ty, default);
+        }
+        if leading.is_empty() {
+            return;
+        }
+        let body = mem::take(&mut func.4.0).into_vec();
+        func.4.0 = leading.into_iter().chain(body).collect::<Vec<_>>().into();
+    }
+}
+
+transformer! {
+    DesugarTransformer(objects: Vec<ObjectDef> = vec![], enums: Vec<EnumDef> = vec![], seq: usize = 0),
     fn visit_block(&mut self, block: &mut Block) {
         let stmts = std::mem::take(&mut block.0);
         let mut res = vec![];
@@ -1118,111 +1289,9 @@ impl DesugarTransformer {
         global: bool,
         span: Span,
     ) -> Vec<Stmt> {
-        let who_name: Name = (csugar::DESTRUCT_TABLE.to_owned(), expr.1);
+        let value_span = expr.1;
+        let who_name: Name = (csugar::DESTRUCT_TABLE.to_owned(), value_span);
         let who_base = Path::Base(who_name.clone());
-
-        fn walk(
-            base: Path,
-            destruct: Destructuring,
-            names: &mut Vec<Name>,
-            rets: &mut Vec<Expr>,
-            span: Span,
-        ) {
-            match destruct {
-                // a bare name takes the whole value, so nothing is read out of it
-                Destructuring::Name((n, s)) => {
-                    if n != cpar::DISCARD {
-                        rets.push(s * NodeKind::Access(boxed!(base)));
-                        names.push((n, s));
-                    }
-                }
-                Destructuring::Variant(_, _, terms) => {
-                    let value_base = base + PathSuffix::Dot((csugar::ENUM_VALUE.to_owned(), span));
-                    for (index, term) in terms.into_iter().enumerate() {
-                        match term {
-                            DestructingTerm::Ignored(_) | DestructingTerm::Rest(..) => {}
-                            DestructingTerm::Bind((n, s)) => {
-                                rets.push(
-                                    s * NodeKind::Access(boxed!(
-                                        value_base.clone()
-                                            + PathSuffix::Index(boxed!(
-                                                s * NodeKind::Literal(ConstValue::Int(
-                                                    index as DukaInt
-                                                ))
-                                            ))
-                                    )),
-                                );
-                                names.push((n, s));
-                            }
-                            DestructingTerm::Term(d) => {
-                                walk(value_base.clone(), d, names, rets, span)
-                            }
-                        }
-                    }
-                }
-                Destructuring::Array(terms) => {
-                    for (index, term) in terms.into_iter().enumerate() {
-                        match term {
-                            // `_` reads a place and drops it: no name, and nothing
-                            // read out of the value
-                            DestructingTerm::Ignored(_) => {}
-                            // `...` takes the whole of what is left, so it is read
-                            // off the value rather than off one place in it
-                            DestructingTerm::Rest(name, s) => {
-                                if let Some((n, _)) = name {
-                                    rets.push(s * NodeKind::Access(boxed!(base.clone())));
-                                    names.push((n, s));
-                                }
-                            }
-                            DestructingTerm::Bind((n, s)) => {
-                                rets.push(
-                                    s * NodeKind::Access(boxed!(
-                                        base.clone()
-                                            + PathSuffix::Index(boxed!(
-                                                s * NodeKind::Literal(ConstValue::Int(
-                                                    index as DukaInt
-                                                ))
-                                            ))
-                                    )),
-                                );
-                                names.push((n, s));
-                            }
-                            DestructingTerm::Term(destruct) => {
-                                walk(base.clone(), destruct, names, rets, span)
-                            }
-                        }
-                    }
-                }
-                Destructuring::Table(terms) => {
-                    for DestructingTableTerm(name, term) in terms {
-                        match term {
-                            DestructingTerm::Ignored(_) => {}
-                            DestructingTerm::Rest(rest, s) => {
-                                if let Some((n, _)) = rest {
-                                    rets.push(
-                                        s * NodeKind::Access(boxed!(
-                                            base.clone() + PathSuffix::Dot(name)
-                                        )),
-                                    );
-                                    names.push((n, s));
-                                }
-                            }
-                            DestructingTerm::Bind((n, s)) => {
-                                rets.push(
-                                    s * NodeKind::Access(boxed!(
-                                        base.clone() + PathSuffix::Dot(name)
-                                    )),
-                                );
-                                names.push((n, s));
-                            }
-                            DestructingTerm::Term(destruct) => {
-                                walk(base.clone(), destruct, names, rets, span)
-                            }
-                        }
-                    }
-                }
-            }
-        }
 
         if let Destructuring::Variant(path, ..) = &destruct {
             let want = self.path_last_name(path);
@@ -1303,30 +1372,6 @@ impl DesugarTransformer {
             );
             prelude.push(call);
         }
-        let mut names = vec![];
-        let param_types = match &destruct {
-            Destructuring::Variant(path, ..) => self.variant_param_types(path),
-            _ => vec![],
-        };
-        let mut rets = vec![];
-        walk(who_base, destruct.clone(), &mut names, &mut rets, expr.1);
-        if !param_types.is_empty() {
-            for (idx, ret) in rets.iter_mut().enumerate() {
-                if let Some(Some(ty)) = param_types.get(idx) {
-                    let span = ret.1;
-                    let path = Path::Base(name!("as", span))
-                        + PathSuffix::TypeArgs([ty.clone()].into(), span);
-                    *ret = Node(
-                        NodeKind::Call(
-                            Box::new(Node(NodeKind::Access(Box::new(path)), span)),
-                            [ret.clone()].into(),
-                        ),
-                        span,
-                    );
-                }
-            }
-        }
-
         let mut stmts: Vec<Stmt> = vec![Node(
             NodeKind::Define(
                 [((who_name, [].into(), None), span)].into(),
@@ -1337,23 +1382,138 @@ impl DesugarTransformer {
             span,
         )];
         stmts.extend(prelude);
-        for (idx, (n, s)) in names.into_iter().enumerate() {
-            let ty = param_types.get(idx).cloned().flatten();
-            let value = rets
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| Node(NodeKind::Literal(ConstValue::Nil), s));
-            stmts.push(Node(
-                NodeKind::Define(
-                    [(((n, s), [].into(), ty), s)].into(),
-                    [value].into(),
-                    global,
-                    false,
-                ),
-                s,
-            ));
-        }
+        self.walk_destruct(who_base, destruct, &mut stmts, global, value_span);
         stmts
+    }
+
+    fn walk_destruct(
+        &mut self,
+        base: Path,
+        destruct: Destructuring,
+        stmts: &mut Vec<Stmt>,
+        global: bool,
+        span: Span,
+    ) {
+        match destruct {
+            Destructuring::Name((n, s), ty) => {
+                self.destruct_bind(base, (n, s), ty, None, stmts, global)
+            }
+            Destructuring::Variant(path, _, terms) => {
+                let param_types = self.variant_param_types(&path);
+                let value = base + PathSuffix::Dot((csugar::ENUM_VALUE.to_owned(), span));
+                for (i, term) in terms.into_iter().enumerate() {
+                    let at = value.clone()
+                        + PathSuffix::Index(Box::new(
+                            span * NodeKind::Literal(ConstValue::Int(i as DukaInt)),
+                        ));
+                    let fallback = param_types.get(i).cloned().flatten();
+                    self.walk_destruct_term(at, term, stmts, global, span, fallback);
+                }
+            }
+            Destructuring::Array(terms) => {
+                for (i, term) in terms.into_iter().enumerate() {
+                    let at = if matches!(term, DestructingTerm::Rest(..)) {
+                        base.clone()
+                    } else {
+                        base.clone()
+                            + PathSuffix::Index(Box::new(
+                                span * NodeKind::Literal(ConstValue::Int(i as DukaInt)),
+                            ))
+                    };
+                    self.walk_destruct_term(at, term, stmts, global, span, None);
+                }
+            }
+            Destructuring::Table(terms) => {
+                for DestructingTableTerm(name, term) in terms {
+                    let at = base.clone() + PathSuffix::Dot(name);
+                    self.walk_destruct_term(at, term, stmts, global, span, None);
+                }
+            }
+        }
+    }
+
+    fn walk_destruct_term(
+        &mut self,
+        base: Path,
+        term: DestructingTerm,
+        stmts: &mut Vec<Stmt>,
+        global: bool,
+        span: Span,
+        fallback: Option<TypeDesc>,
+    ) {
+        match term {
+            DestructingTerm::Bind((n, s), ty, dv) => {
+                self.destruct_bind(base, (n, s), ty.or(fallback), dv, stmts, global)
+            }
+            DestructingTerm::Ignored(..) => {}
+            DestructingTerm::Rest(name, s) => {
+                if let Some((n, _)) = name {
+                    self.destruct_bind(base, (n, s), fallback, None, stmts, global);
+                }
+            }
+            DestructingTerm::Term(inner) => self.walk_destruct(base, inner, stmts, global, span),
+            DestructingTerm::Group(inner, ty, dv) => {
+                if ty.is_some() || dv.is_some() || fallback.is_some() {
+                    self.seq += 1;
+                    let temp: Name = (format!("{}{}", csugar::DESTRUCT, self.seq), span);
+                    let value = self.destruct_value(base, dv, span);
+                    stmts.push(self.destruct_define(
+                        temp.clone(),
+                        ty.or(fallback),
+                        value,
+                        false,
+                        span,
+                    ));
+                    self.walk_destruct(Path::Base(temp), *inner, stmts, global, span);
+                } else {
+                    self.walk_destruct(base, *inner, stmts, global, span);
+                }
+            }
+        }
+    }
+
+    fn destruct_bind(
+        &mut self,
+        base: Path,
+        name: Name,
+        ty: Option<TypeDesc>,
+        dv: Option<Box<Expr>>,
+        stmts: &mut Vec<Stmt>,
+        global: bool,
+    ) {
+        let (n, s) = name;
+        if n == cpar::DISCARD {
+            return;
+        }
+        let value = self.destruct_value(base, dv, s);
+        stmts.push(self.destruct_define((n, s), ty, value, global, s));
+    }
+
+    fn destruct_value(&self, base: Path, dv: Option<Box<Expr>>, span: Span) -> Expr {
+        let access = Node(NodeKind::Access(Box::new(base)), span);
+        match dv {
+            Some(dv) => Node(NodeKind::Binary(Box::new(access), dv, BinOp::NilOr), span),
+            None => access,
+        }
+    }
+
+    fn destruct_define(
+        &self,
+        name: Name,
+        ty: Option<TypeDesc>,
+        value: Expr,
+        global: bool,
+        span: Span,
+    ) -> Stmt {
+        Node(
+            NodeKind::Define(
+                [(((name.0, name.1), [].into(), ty), name.1)].into(),
+                [value].into(),
+                global,
+                false,
+            ),
+            span,
+        )
     }
 
     fn desugar_bang_do(&mut self, node: BangDoNode, _span: Span) -> NodeKind {

@@ -97,6 +97,7 @@ local after: UF = asds
 local minus: float & where(>= -1 and < 65534 and ~= 1 and ~= 2) = asds - 2
 while asds > 2 do
     local body: UF = asds
+    asds = 1
 end
 "#,
     )
@@ -527,8 +528,8 @@ fn two_labels_do_not_mix() {
     assert!(
         simple_run(
             r#"
-type Len = WithBrand(int, "len")
-type Time = WithBrand(int, "time")
+type Len = Brands.With(int, "len")
+type Time = Brands.With(int, "time")
 function mix(a: Len, b: Time): Len
     return a
 end
@@ -544,7 +545,7 @@ mix(as.<Len>(1), as.<Len>(2))
 fn a_label_is_its_base() {
     simple_run(
         r#"
-type Len = WithBrand(int, "len")
+type Len = Brands.With(int, "len")
 function takes(n: int): int
     return 1
 end
@@ -560,7 +561,7 @@ fn a_nominal_label_refuses_to_multiply() {
     assert!(
         simple_run(
             r#"
-type Len = WithBrand(int, "len")
+type Len = Brands.With(int, "len")
 return as.<Len>(2) * as.<Len>(3)
 "#
         )
@@ -589,7 +590,7 @@ fn a_literal_does_not_become_a_nominal_brand() {
     assert!(
         simple_run(
             r#"
-type Id = WithBrand(int, "id")
+type Id = Brands.With(int, "id")
 local a: Id = 5
 return 1
 "#

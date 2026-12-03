@@ -13,7 +13,7 @@ use duka_backend::value::RuntimeValue;
 use duka_backend::vm::VM;
 use duka_backend::vm::coroutine::{InputCell, VmGlobalsHandle};
 use duka_frontend::analyzer::modules::DukaSourceProvider;
-use duka_frontend::analyzer::{AnalyzerData, BasicAnalyzer, ScopeAnalyzer};
+use duka_frontend::analyzer::{AnalyzerData, BasicAnalyzer, ScopeAnalyzer, TypeBuiltinsContext};
 use duka_frontend::expander::{BangExpanderError, BangExpanderRegistry};
 use duka_frontend::lexer::Lexer;
 use duka_frontend::lexer::macros::LexerMacroRegistry;
@@ -42,7 +42,11 @@ pub fn scope_symbols(src: &str) -> Result<SymbolTable, DukaError> {
     let scope_pass = ScopeAnalyzer.chain(BasicAnalyzer);
     let (data, _reports) = scope_pass.analyze(&chunk, Default::default());
     let (_cfg, mut analysis) = data;
-    crate::prelude::inject(&mut analysis, &Default::default());
+    crate::prelude::inject(
+        &mut analysis,
+        &Default::default(),
+        &TypeBuiltinsContext::with_builtins(),
+    );
     Ok(analysis.symbols)
 }
 

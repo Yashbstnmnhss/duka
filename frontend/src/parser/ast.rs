@@ -322,7 +322,7 @@ impl FuncBody {
     pub fn named_params(&self) -> impl Iterator<Item = (&Name, Option<&TypeDesc>)> {
         self.0.iter().filter_map(|p| match p {
             Param::Named(name, ty, _) => Some((name, ty.as_ref())),
-            Param::Var(..) | Param::Pack(..) => None,
+            _ => None,
         })
     }
     /// The name a rest parameter collects its types into, `...: Ts`
@@ -341,7 +341,7 @@ pub struct ReturnAnnotation {
     /// `...Rs` / `(T, ...Rs)`: the name the open tail collects into
     pub var_arg_bind: Option<Name>,
     pub span: Span,
-    pub ensure: Option<(Box<Expr>, Span)>,
+    pub ensure: Option<Spanned<Box<Expr>>>,
 }
 
 #[derive(
@@ -418,7 +418,7 @@ pub struct MatchClause(
 #[derive(Debug, PartialEq, Clone, Visitor, VisitorMut, SpanMut, Serialize, Deserialize)]
 pub enum Destructuring {
     #[nonvisiting]
-    Name(Name),
+    Name(Name, Option<TypeDesc>), // no default value supported here
     Table(Box<[DestructingTableTerm]>),
     Array(Box<[DestructingTerm]>),
     Variant(
@@ -431,7 +431,13 @@ pub enum Destructuring {
 impl Display for Destructuring {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Destructuring::Name((n, _)) => write!(f, "{n}"),
+            Destructuring::Name((n, _), td) => {
+                write!(f, "{n}")?;
+                if let Some(td) = td {
+                    write!(f, ": {td}")?;
+                }
+                Ok(())
+            }
             Destructuring::Variant(path, _, terms) => write!(
                 f,
                 "{}({})",
@@ -477,23 +483,57 @@ impl Display for DestructingTableTerm {
 
 #[derive(Debug, PartialEq, Clone, Visitor, VisitorMut, SpanMut, Serialize, Deserialize)]
 pub enum DestructingTerm {
-    Bind(#[nonvisiting] Name),
+    Bind(
+        #[nonvisiting] Name,
+        #[nonvisiting] Option<TypeDesc>,
+        Option<Box<Expr>>,
+    ),
     /// `_` -- read and thrown away. Its own variant rather than a name, because a
     /// name is in scope after the statement and `_` is not.
-    Ignored(#[nonvisiting] Span),
+    #[nonvisiting]
+    Ignored(Span, Option<TypeDesc>),
     /// `...` -- everything the pattern did not reach, bound to the name beside it
     /// where there is one. `...` alone collects nothing.
     Rest(#[nonvisiting] Option<Name>, #[nonvisiting] Span),
     Term(Destructuring),
+    /// A nested pattern that carries its own annotation and/or default:
+    /// `{x, y}: T ?? d`. Kept apart from `Term` so the common case stays a
+    /// plain pattern with no suffix.
+    Group(Box<Destructuring>, #[nonvisiting] Option<TypeDesc>, Option<Box<Expr>>),
 }
 impl Display for DestructingTerm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DestructingTerm::Bind((n, _)) => write!(f, "{n}"),
-            DestructingTerm::Ignored(_) => write!(f, "_"),
+            DestructingTerm::Bind((n, _), ty, dv) => {
+                write!(f, "{n}")?;
+                if let Some(ty) = ty {
+                    write!(f, ": {ty}")?;
+                }
+                if dv.is_some() {
+                    write!(f, " = ...")?;
+                }
+                Ok(())
+            }
+            DestructingTerm::Ignored(_, ty) => {
+                write!(f, "_")?;
+                if let Some(ty) = ty {
+                    write!(f, ": {ty}")?;
+                }
+                Ok(())
+            }
             DestructingTerm::Rest(Some((who, _)), _) => write!(f, "...{who}"),
             DestructingTerm::Rest(None, _) => write!(f, "..."),
             DestructingTerm::Term(de) => write!(f, "{de}"),
+            DestructingTerm::Group(de, ty, dv) => {
+                write!(f, "{de}")?;
+                if let Some(ty) = ty {
+                    write!(f, ": {ty}")?;
+                }
+                if dv.is_some() {
+                    write!(f, " ?? ...")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -501,7 +541,7 @@ impl Display for DestructingTerm {
 /// The predicate inside a type-context `where(...)`. Kept as syntax so it can
 /// stand alone as a pattern value before `&` attaches it to a base type.
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
-pub enum PatternDesc {
+pub enum TypePatternDesc {
     /// `> 5`, `<= 5`, `~= 3`
     Compare(CmpOp, Box<Expr>, Span),
     /// `len > 5`, `len <= 3`: string length comparison
@@ -509,44 +549,44 @@ pub enum PatternDesc {
     /// `regex("..")`, `len_ge(3)`, `range(1, 5)`
     Call(Box<str>, Box<[Expr]>, Span),
     /// `a and b`
-    And(Box<PatternDesc>, Box<PatternDesc>, Span),
+    And(Box<TypePatternDesc>, Box<TypePatternDesc>, Span),
     /// `a or b`
-    Or(Box<PatternDesc>, Box<PatternDesc>, Span),
+    Or(Box<TypePatternDesc>, Box<TypePatternDesc>, Span),
     /// `not a`
-    Not(Box<PatternDesc>, Span),
+    Not(Box<TypePatternDesc>, Span),
     /// `1..3` / `1..=3`
     Range(Box<Expr>, Box<Expr>, bool, Span),
     /// `forall <pred>` / `exists <pred>`: quantify the predicate over the
     /// elements of the base container.
-    Quant(Quant, Box<PatternDesc>, Span),
+    Quant(Quant, Box<TypePatternDesc>, Span),
 }
 
-impl SpanMut for PatternDesc {
+impl SpanMut for TypePatternDesc {
     fn span_mut(&mut self, f: &mut dyn FnMut(&mut Span)) {
         match self {
-            PatternDesc::Compare(_, e, s) | PatternDesc::LenCompare(_, e, s) => {
+            TypePatternDesc::Compare(_, e, s) | TypePatternDesc::LenCompare(_, e, s) => {
                 e.span_mut(f);
                 f(s);
             }
-            PatternDesc::Call(_, args, s) => {
+            TypePatternDesc::Call(_, args, s) => {
                 args.span_mut(f);
                 f(s);
             }
-            PatternDesc::And(a, b, s) | PatternDesc::Or(a, b, s) => {
+            TypePatternDesc::And(a, b, s) | TypePatternDesc::Or(a, b, s) => {
                 a.span_mut(f);
                 b.span_mut(f);
                 f(s);
             }
-            PatternDesc::Not(a, s) => {
+            TypePatternDesc::Not(a, s) => {
                 a.span_mut(f);
                 f(s);
             }
-            PatternDesc::Range(a, b, _, s) => {
+            TypePatternDesc::Range(a, b, _, s) => {
                 a.span_mut(f);
                 b.span_mut(f);
                 f(s);
             }
-            PatternDesc::Quant(_, inner, s) => {
+            TypePatternDesc::Quant(_, inner, s) => {
                 inner.span_mut(f);
                 f(s);
             }
@@ -554,17 +594,17 @@ impl SpanMut for PatternDesc {
     }
 }
 
-impl PatternDesc {
+impl TypePatternDesc {
     pub fn span(&self) -> Span {
         match self {
-            PatternDesc::Compare(_, _, s)
-            | PatternDesc::LenCompare(_, _, s)
-            | PatternDesc::Call(_, _, s)
-            | PatternDesc::And(_, _, s)
-            | PatternDesc::Or(_, _, s)
-            | PatternDesc::Not(_, s)
-            | PatternDesc::Range(_, _, _, s)
-            | PatternDesc::Quant(_, _, s) => *s,
+            TypePatternDesc::Compare(_, _, s)
+            | TypePatternDesc::LenCompare(_, _, s)
+            | TypePatternDesc::Call(_, _, s)
+            | TypePatternDesc::And(_, _, s)
+            | TypePatternDesc::Or(_, _, s)
+            | TypePatternDesc::Not(_, s)
+            | TypePatternDesc::Range(_, _, _, s)
+            | TypePatternDesc::Quant(_, _, s) => *s,
         }
     }
 }
@@ -898,6 +938,9 @@ pub enum Param {
     Pack(Name, Span),
     /// `a`, `a: int`, `a = expr`, `a: int = expr`
     Named(Name, Option<TypeDesc>, Option<Box<Expr>>),
+    /// Destructure in parameters with optional type annotation and whole-value
+    /// default (`function f({x} ?? d)`).
+    Destructure(Destructuring, Option<TypeDesc>, Option<Box<Expr>>),
 }
 
 impl Param {
@@ -1130,7 +1173,7 @@ binops! {
     as get_binop_info
     type TokenKind -> BinOp = BinOpInfo:
 
-    Or;
+    Or, NilOr;
 
     And;
 
@@ -1389,7 +1432,7 @@ pub enum TypeDesc {
     /// A standalone pattern value, written `where(<predicate>)`. It is a
     /// type-context userdata: on its own it constrains nothing until `&`
     /// attaches it to a base type.
-    Pattern(Box<PatternDesc>, Span),
+    Pattern(Box<TypePatternDesc>, Span),
 
     #[tag(kind)]
     AnyTypeKind(Span),

@@ -210,7 +210,10 @@ impl<Source: Read> Lexer<Source> {
                         }
                         b'&' => Complete(TokenKind::BitAnd),
                         b'!' => Complete(TokenKind::Bang),
-                        b'?' => Complete(TokenKind::Question), // for bang! and type!
+                        b'?' => {
+                            self.state.mode = LexerMode::Symbol(TokenKind::Question);
+                            continue;
+                        } // for bang! and type!
                         b'0'..=b'9' => {
                             self.state.mode = LexerMode::Number;
                             continue;
@@ -405,6 +408,7 @@ impl<Source: Read> Lexer<Source> {
                         break Ok(DukaResumable::Complete(tk));
                     };
                     let res = Complete(match (&tk, ch) {
+                        (TokenKind::Question, b'?') => TokenKind::NilOr,
                         (TokenKind::Minus, b'>') => TokenKind::Arrow,
                         (TokenKind::Minus, b'-') => {
                             // `---` documents what comes after it and `--` is a

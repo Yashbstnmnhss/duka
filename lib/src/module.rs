@@ -15,7 +15,8 @@ use duka_frontend::analyzer::AdaptedData;
 use duka_frontend::analyzer::modules::{DukaSource, ModuleBuildCache};
 use duka_frontend::analyzer::{
     Adapter, AnalyzerData, BasicAnalyzer, DukaTypeChecker, ScopeAnalyzer, TypeChecker,
-    build_module_types, build_module_types_cached, modules::DukaSourceProvider,
+    TypeBuiltinsContext, build_module_types, build_module_types_cached,
+    modules::DukaSourceProvider,
 };
 use duka_frontend::expander::BangExpanderRegistry;
 use duka_frontend::ir::IRGenerator;
@@ -137,6 +138,26 @@ pub fn adapt_analyze_check(
     build_cache: Option<&mut ModuleBuildCache>,
     adapted: Option<duka_frontend::analyzer::AdaptedData>,
 ) -> (AnalyzerData, Vec<DukaDiagnose>) {
+    adapt_analyze_check_with_type_context(
+        chunk,
+        config,
+        provider,
+        build_cache,
+        adapted,
+        &TypeBuiltinsContext::with_builtins(),
+    )
+}
+
+/// The same pipeline, with the caller's type builtin context: values and
+/// declarations both come from it, so a host can add its own type functions.
+pub fn adapt_analyze_check_with_type_context(
+    chunk: &mut DukaChunk,
+    config: &DukaParsingConfig,
+    provider: &dyn DukaSourceProvider,
+    build_cache: Option<&mut ModuleBuildCache>,
+    adapted: Option<duka_frontend::analyzer::AdaptedData>,
+    type_ctx: &TypeBuiltinsContext,
+) -> (AnalyzerData, Vec<DukaDiagnose>) {
     let (adapted, adapt_errors) = match adapted {
         Some(adapted) => (adapted, vec![]),
         None => {
@@ -158,6 +179,7 @@ pub fn adapt_analyze_check(
             provider,
             cache,
             &builtins,
+            type_ctx,
         ),
         None => build_module_types(
             chunk,
@@ -167,6 +189,7 @@ pub fn adapt_analyze_check(
             config.parser.clone(),
             provider,
             &builtins,
+            type_ctx,
         ),
     };
     let (mut data, errs3) = (build.data, build.errors);
@@ -177,8 +200,9 @@ pub fn adapt_analyze_check(
         .chain(err2)
         .chain(errs3)
         .collect();
-    errors.extend(crate::prelude::inject(&mut data.1, &data.0));
-    let (data, errs) = TypeChecker.check(chunk, data, Some(provider));
+    errors.extend(crate::prelude::inject(&mut data.1, &data.0, type_ctx));
+    let (data, errs) = TypeChecker::with_type_context(type_ctx.clone())
+        .check(chunk, data, Some(provider));
     errors.extend(errs);
     // one list for the reader: the stages run in order, but what they find is
     // about places in the file, so it is read in the file's order
@@ -210,6 +234,7 @@ pub struct Check<'a> {
     provider: &'a dyn DukaSourceProvider,
     build_cache: Option<&'a mut ModuleBuildCache>,
     adapted: Option<duka_frontend::analyzer::AdaptedData>,
+    type_context: TypeBuiltinsContext,
 }
 
 impl<'a> Check<'a> {
@@ -219,6 +244,7 @@ impl<'a> Check<'a> {
             provider,
             build_cache: None,
             adapted: None,
+            type_context: TypeBuiltinsContext::with_builtins(),
         }
     }
 
@@ -240,13 +266,21 @@ impl<'a> Check<'a> {
         self
     }
 
+    /// Replaces the type builtin context, so a host can register its own type
+    /// functions alongside (or instead of) the shipped ones.
+    pub fn type_context(mut self, ctx: TypeBuiltinsContext) -> Self {
+        self.type_context = ctx;
+        self
+    }
+
     pub fn run(self, chunk: &mut DukaChunk) -> (AnalyzerData, Vec<DukaDiagnose>) {
-        adapt_analyze_check(
+        adapt_analyze_check_with_type_context(
             chunk,
             &self.config,
             self.provider,
             self.build_cache,
             self.adapted,
+            &self.type_context,
         )
     }
 }
@@ -955,6 +989,49 @@ name = "pkg2"
             None,
         );
         (data.1, errors)
+    }
+
+    #[test]
+    fn a_host_type_builtin_reaches_the_whole_check() {
+        use duka_frontend::analyzer::builtin::TypeFunctionBuiltin;
+        use duka_frontend::analyzer::tyval::TypeLeaf;
+        use duka_shared::dtype::DukaType;
+
+        fn host_type(
+            _args: Box<[duka_frontend::analyzer::TypeValue]>,
+        ) -> duka_frontend::analyzer::builtin::arg::TypeResult {
+            Ok((DukaType::Ext(TypeLeaf::Final(Type::Int)), vec![]))
+        }
+
+        let mut ctx = TypeBuiltinsContext::with_builtins();
+        ctx.register_func(
+            "HostType",
+            "a host type function",
+            &[],
+            TypeFunctionBuiltin::Plain(host_type),
+        );
+
+        let mut chunk = parse_source(
+            "local x: HostType() = 1",
+            SourceName::Virtual("test".into()),
+            &DukaParsingConfig::default(),
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let provider = FileModuleSourceProvider::for_entry(None);
+        let (data, errors) = adapt_analyze_check_with_type_context(
+            &mut chunk,
+            &DukaParsingConfig::default(),
+            &provider,
+            None,
+            None,
+            &ctx,
+        );
+
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(data.1.type_values.contains_key("HostType"));
+        assert!(symbol_of(&data.1, "HostType").is_some());
     }
 
     fn symbol_of<'a>(

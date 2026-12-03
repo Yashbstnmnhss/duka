@@ -12,7 +12,7 @@ use crate::lexer::LexerWithMacro;
 use crate::{
     analyzer::{
         BuiltinRules, ScopeAnalysis, ScopeAnalyzer,
-        builtin::TYPE_BUILTINS_META,
+        builtin::TypeBuiltinsContext,
         eval::{EvalCtx, EvalCtxInit},
         tyval::{TypeValue, TypeValueExt},
     },
@@ -219,9 +219,10 @@ pub fn inject_all(
     analysis: &mut ScopeAnalysis,
     registrations: &[BuiltinInfo],
     cfg: &DukaAnalyzerConfig,
+    ctx: &TypeBuiltinsContext,
 ) -> Vec<DukaSpannedError> {
     let errors = inject_type_prelude(analysis);
-    inject_type_builtins(analysis, &TYPE_BUILTINS_META, cfg);
+    inject_type_builtins(analysis, cfg, ctx);
     inject_builtins(analysis, registrations, cfg);
     errors
 }
@@ -299,28 +300,40 @@ fn userdata_methods(
 }
 
 /// The type context builtins. They are callable in a type position but they are
-/// not types, so they get their own kind instead of resolving as one.
+/// not types, so they get their own kind instead of resolving as one. Values and
+/// declarations both come from the caller's context, never from a global.
 pub fn inject_type_builtins(
     analysis: &mut ScopeAnalysis,
-    meta: &MetaInfo,
     cfg: &DukaAnalyzerConfig,
+    ctx: &TypeBuiltinsContext,
 ) {
-    let MetaItemInfo::Module { inner } = &meta.info else {
-        return;
-    };
-    inject_type_members(analysis, inner, cfg);
+    // A host's own entries go first, so registering the same name again
+    // shadows a shipped one the way `VM::set_global` overwrites a global.
+    for decl in ctx
+        .decls()
+        .iter()
+        .filter(|d| !matches!(&d.info, MetaItemInfo::Module { .. }))
+    {
+        inject_type_members(analysis, std::slice::from_ref(decl), cfg, ctx);
+    }
+    for decl in ctx.decls().iter() {
+        if let MetaItemInfo::Module { inner } = &decl.info {
+            inject_type_members(analysis, inner, cfg, ctx);
+        }
+    }
 }
 
 fn inject_type_members(
     analysis: &mut ScopeAnalysis,
     members: &[MetaInfo],
     cfg: &DukaAnalyzerConfig,
+    ctx: &TypeBuiltinsContext,
 ) {
     for member in members.iter().filter(|m| enabled(m, cfg)) {
         if analysis.symbols.lookup_anywhere(member.name).is_some() {
             continue;
         }
-        let Some(value) = type_builtin_value(member, cfg) else {
+        let Some(value) = type_builtin_value(member, cfg, ctx) else {
             continue;
         };
         analysis.type_values.insert(member.name.into(), value);
@@ -330,25 +343,32 @@ fn inject_type_members(
     }
 }
 
-/// What one entry of the builtin module stands for: its value, or a table of
-/// its members when it is a module of its own.
-fn type_builtin_value(meta: &MetaInfo, cfg: &DukaAnalyzerConfig) -> Option<TypeValue> {
+/// What one entry of the builtin module stands for. A module is registered as
+/// a record in the context (`Patterns`, `Brands`, ...); its members are read
+/// through `.`. Feature gating still applies when the record is handed to a
+/// particular analysis: a member whose flag the config does not enable is
+/// left out of the copy that goes into the type namespace.
+fn type_builtin_value(
+    meta: &MetaInfo,
+    cfg: &DukaAnalyzerConfig,
+    ctx: &TypeBuiltinsContext,
+) -> Option<TypeValue> {
     match &meta.info {
-        MetaItemInfo::Type { .. } | MetaItemInfo::Constant { .. } => {
-            crate::analyzer::builtin::builtin_value(meta.name)
-        }
+        MetaItemInfo::Type { .. } | MetaItemInfo::Constant { .. } => ctx.value(meta.name),
         MetaItemInfo::Module { inner } => {
-            let fields = inner
+            let record = ctx.value(meta.name)?;
+            let TypeKind::Record(fields, mt) = &record.kind else {
+                return Some(record);
+            };
+            let kept: Vec<(ConstValue, Box<TypeValue>)> = inner
                 .iter()
                 .filter(|m| enabled(m, cfg))
-                .map(|m| {
-                    Some((
-                        ConstValue::String(m.name.as_bytes().to_vec().into_boxed_slice()),
-                        Box::new(type_builtin_value(m, cfg)?),
-                    ))
+                .filter_map(|m| {
+                    let key = ConstValue::String(m.name.as_bytes().to_vec().into_boxed_slice());
+                    fields.iter().find(|(k, _)| *k == key).cloned()
                 })
-                .collect::<Option<Vec<_>>>()?;
-            Some(DukaType::TypeTable(fields, None))
+                .collect();
+            Some(DukaType::TypeTable(kept, mt.clone()))
         }
         _ => None,
     }

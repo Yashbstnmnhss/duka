@@ -33,7 +33,7 @@ use crate::analyzer::tyval::{
     tagged, tv,
 };
 use crate::parser::ast::QualKind;
-use crate::parser::ast::{Field, PatternArrayTerm, PatternDesc, PatternOp};
+use crate::parser::ast::{Field, PatternArrayTerm, PatternOp, TypePatternDesc};
 use crate::{
     analyzer::{AnalyzerData, EnumType, InlineTypeFn, ObjectType, TypeFn, Visit, Visitor},
     parser::ast::{
@@ -316,6 +316,13 @@ fn overlaps(a: &Type, b: &Type) -> bool {
     a.accepts(b) || b.accepts(a)
 }
 
+/// What the left operand's binary protocol decided: an answer, or permission to
+/// continue with the (possibly already evaluated) right operand.
+enum UserBinary {
+    Done(TypeValue),
+    Continue(Option<TypeValue>),
+}
+
 // Eval type-context AST
 impl<'a> EvalCtx<'a> {
     pub(crate) fn new(init: EvalCtxInit<'a>) -> Self {
@@ -432,6 +439,26 @@ impl<'a> EvalCtx<'a> {
             level: Default::default(),
             span: report_span,
             related,
+            source_info: self.source.clone(),
+        });
+    }
+
+    /// A failure the call itself caused: the body could not be evaluated with
+    /// the arguments it was handed, so the place to point at is the call, not
+    /// the expression that only becomes unevaluable for these arguments.
+    fn err_at_call(&mut self, fn_name: &str, msg: impl Into<Box<str>>) {
+        let span = self
+            .call_span_stack
+            .first()
+            .copied()
+            .or(self.report_span)
+            .unwrap_or_default();
+        let name = Self::display_fn_name(fn_name);
+        self.errors.push(DukaSpannedError {
+            kind: DukaSemanticError::TypeFnError(name.into(), msg.into()).into(),
+            level: Default::default(),
+            span,
+            related: [].into(),
             source_info: self.source.clone(),
         });
     }
@@ -1053,22 +1080,22 @@ impl<'a> EvalCtx<'a> {
     /// Builds a pattern predicate from its syntax. The integer/float choice
     /// follows the literal's own base, the same way a numeric bound in a
     /// type annotation does.
-    fn build_pred(&mut self, p: &PatternDesc) -> Pred {
+    fn build_pred(&mut self, p: &TypePatternDesc) -> Pred {
         let span = p.span();
         let mut eval_arg = |e: &Expr| -> Type {
             let v: TypeValue = self.eval_expr_to_type("annotation", e, e.1).into();
             v.to_type()
         };
         match p {
-            PatternDesc::Compare(op, arg, _) => {
+            TypePatternDesc::Compare(op, arg, _) => {
                 let t = eval_arg(arg);
                 num_pred(*op, &t)
             }
-            PatternDesc::LenCompare(op, arg, _) => {
+            TypePatternDesc::LenCompare(op, arg, _) => {
                 let t = eval_arg(arg);
                 Pred::Text(TextPred::Len(NumPred::cmp(*op, int_of(Some(&t)))))
             }
-            PatternDesc::Call(name, args, _) => {
+            TypePatternDesc::Call(name, args, _) => {
                 let mut parts = Vec::with_capacity(args.len());
                 for e in args.iter() {
                     parts.push(eval_arg(e));
@@ -1122,11 +1149,13 @@ impl<'a> EvalCtx<'a> {
                     }
                 }
             }
-            PatternDesc::And(a, b, _) => Pred::and(self.build_pred(a), self.build_pred(b)),
-            PatternDesc::Or(a, b, _) => Pred::or(self.build_pred(a), self.build_pred(b)),
-            PatternDesc::Not(inner, _) => Pred::not(self.build_pred(inner)),
-            PatternDesc::Quant(q, inner, _) => Pred::Quant(*q, Box::new(self.build_pred(inner))),
-            PatternDesc::Range(lo, hi, inclusive, _) => {
+            TypePatternDesc::And(a, b, _) => Pred::and(self.build_pred(a), self.build_pred(b)),
+            TypePatternDesc::Or(a, b, _) => Pred::or(self.build_pred(a), self.build_pred(b)),
+            TypePatternDesc::Not(inner, _) => Pred::not(self.build_pred(inner)),
+            TypePatternDesc::Quant(q, inner, _) => {
+                Pred::Quant(*q, Box::new(self.build_pred(inner)))
+            }
+            TypePatternDesc::Range(lo, hi, inclusive, _) => {
                 let a = eval_arg(lo);
                 let b = eval_arg(hi);
                 range_pred(Some(&a), Some(&b), *inclusive)
@@ -1880,6 +1909,12 @@ impl<'a> EvalCtx<'a> {
         if let Some(marker) = self.rec_stack.get(&fp).cloned() {
             return tv!(Type::Param(marker));
         }
+        // Fuel bounds one evaluation, not the lifetime of the context: an
+        // annotation re-read at several positions must not run out because
+        // earlier, unrelated calls spent the budget.
+        if self.depth == 0 {
+            self.fuel = MAX_FUEL;
+        }
         let marker: Box<str> = rec_marker(name);
         self.rec_stack.insert(fp, marker.clone());
         let result = self.apply_inner(name, params, body, captured, args, span);
@@ -1959,6 +1994,7 @@ impl<'a> EvalCtx<'a> {
             cache.push((name.into(), args.clone(), tv!(Type::Any)));
             i
         };
+
         if self.depth >= MAX_DEPTH {
             self.err(
                 name,
@@ -3301,52 +3337,71 @@ impl<'a> EvalCtx<'a> {
         }
     }
 
-    fn user_binary_expr(
+    /// The left half of the binary protocol, with the left operand already
+    /// evaluated. A protocol that needs the right operand evaluates it once and
+    /// hands it back so the literal path can reuse it instead of reading the
+    /// expression a second time -- a recursive call must not run twice.
+    fn user_binary_left(
         &mut self,
         fn_name: &str,
-        left: &Expr,
+        lhs: &TypeValue,
         right: &Expr,
         op: BinOp,
         span: Span,
-    ) -> Option<TypeValue> {
-        let lhs: TypeValue = self.eval_expr_to_type(fn_name, left, left.1).into();
-
+    ) -> UserBinary {
+        let eval_right = |me: &mut Self| -> TypeValue {
+            me.eval_expr_to_type(fn_name, right, right.1).into()
+        };
         if let TypeKind::Ext(TypeLeaf::UserData(d)) = &(lhs.untag()).kind {
-            let rhs: TypeValue = self.eval_expr_to_type(fn_name, right, right.1).into();
-            d.payload.binary(op, &rhs)
-        } else if let Some((method, not)) = MetaMethod::from_binop(&op)
+            let rhs = eval_right(self);
+            return match d.payload.binary(op, &rhs) {
+                Some(v) => UserBinary::Done(v),
+                None => UserBinary::Continue(Some(rhs)),
+            };
+        }
+        if let Some((method, not)) = MetaMethod::from_binop(&op)
             && let TypeKind::Record(_, Some(_)) = &(lhs.untag().kind)
-            && let Some(method) = self.get_type_metamethod(&lhs, method.name())
+            && let Some(method) = self.get_type_metamethod(lhs, method.name())
         {
-            let rhs: TypeValue = self.eval_expr_to_type(fn_name, right, right.1).into();
-            let mut val = self.apply_closure_with(&method, [lhs, rhs].into(), span, None);
+            let rhs = eval_right(self);
+            let mut val = self.apply_closure_with(&method, [lhs.clone(), rhs].into(), span, None);
 
             if not && let TypeKind::Literal(ConstValue::Bool(b)) = &mut val.kind {
                 *b = !*b;
             }
 
-            Some(val)
-        } else if op.is_comm() {
-            let rhs: TypeValue = self.eval_expr_to_type(fn_name, right, right.1).into();
-            if let TypeKind::Ext(TypeLeaf::UserData(d)) = &(rhs.untag()).kind {
-                d.payload.binary(op, &lhs)
-            } else if let Some((method, not)) = MetaMethod::from_binop(&op)
-                && let TypeKind::Record(_, Some(_)) = &(rhs.untag().kind)
-                && let Some(method) = self.get_type_metamethod(&rhs, method.name())
-            {
-                let mut val = self.apply_closure_with(&method, [rhs, lhs].into(), span, None);
-
-                if not && let TypeKind::Literal(ConstValue::Bool(b)) = &mut val.kind {
-                    *b = !*b;
-                }
-
-                Some(val)
-            } else {
-                None
-            }
-        } else {
-            None
+            return UserBinary::Done(val);
         }
+        UserBinary::Continue(None)
+    }
+
+    /// The commutative half: a right operand that is userdata or a record with
+    /// the metamethod answers for an operation whose left side did not.
+    fn user_binary_right(
+        &mut self,
+        left: &TypeValue,
+        right: &TypeValue,
+        op: BinOp,
+        span: Span,
+    ) -> Option<TypeValue> {
+        if !op.is_comm() {
+            return None;
+        }
+        if let TypeKind::Ext(TypeLeaf::UserData(d)) = &(right.untag()).kind {
+            return d.payload.binary(op, left);
+        }
+        if let Some((method, not)) = MetaMethod::from_binop(&op)
+            && let TypeKind::Record(_, Some(_)) = &(right.untag().kind)
+            && let Some(method) = self.get_type_metamethod(right, method.name())
+        {
+            let mut val =
+                self.apply_closure_with(&method, [right.clone(), left.clone()].into(), span, None);
+            if not && let TypeKind::Literal(ConstValue::Bool(b)) = &mut val.kind {
+                *b = !*b;
+            }
+            return Some(val);
+        }
+        None
     }
 
     fn closure_of_value(&self, value: &TypeValue) -> Option<Box<TypeClosure>> {
@@ -3658,14 +3713,20 @@ impl<'a> EvalCtx<'a> {
             // that succeeded reads the same whether it produced `true` or
             // `false` itself.
             NodeKind::Binary(a, b, op @ (BinOp::And | BinOp::Or)) => {
-                if let Some(v) = self.user_binary_expr(fn_name, &a, &b, op.clone(), caller_span) {
+                let raw_left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
+                // A standalone pattern is userdata and composes through its
+                // binary protocol; only then is the right side needed before
+                // truthiness decides. Everything else short circuits, so the
+                // side that is not needed is never evaluated.
+                if let UserBinary::Done(v) =
+                    self.user_binary_left(fn_name, &raw_left, &b, op.clone(), caller_span)
+                {
                     return ExprReturn::Value(v);
                 }
-                let left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
 
                 // then we only handle boolean literal types
 
-                let left = Self::truth(&left);
+                let left = Self::truth(&raw_left);
                 let short = match op {
                     BinOp::And => !left,
                     _ => left,
@@ -3681,12 +3742,27 @@ impl<'a> EvalCtx<'a> {
             }
             // `xor` reads both sides by definition, so it cannot short circuit.
             NodeKind::Binary(a, b, BinOp::Xor) => {
-                if let Some(v) = self.user_binary_expr(fn_name, &a, &b, BinOp::Xor, caller_span) {
+                // `xor` reads both sides by definition, so a userdata operand
+                // may compose before truthiness is compared.
+                let left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
+                let preset = match self.user_binary_left(
+                    fn_name,
+                    &left,
+                    &b,
+                    BinOp::Xor,
+                    caller_span,
+                ) {
+                    UserBinary::Done(v) => return ExprReturn::Value(v),
+                    UserBinary::Continue(rhs) => rhs,
+                };
+                let right: TypeValue = match preset {
+                    Some(v) => v,
+                    None => self.eval_expr_to_type(fn_name, &b, b.1).into(),
+                };
+                if let Some(v) = self.user_binary_right(&left, &right, BinOp::Xor, caller_span) {
                     return ExprReturn::Value(v);
                 }
-                let left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
                 let left = Self::truth(&left);
-                let right: TypeValue = self.eval_expr_to_type(fn_name, &b, b.1).into();
                 let right = Self::truth(&right);
                 tv!(Type::Literal(ConstValue::Bool(left != right)))
             }
@@ -3704,8 +3780,21 @@ impl<'a> EvalCtx<'a> {
             NodeKind::Binary(a, b, op) => {
                 let left =
                     TypeValue::from(self.eval_expr_to_type(fn_name, &a, caller_span)).without_tag();
-                let right =
-                    TypeValue::from(self.eval_expr_to_type(fn_name, &b, caller_span)).without_tag();
+                let preset = match self.user_binary_left(
+                    fn_name,
+                    &left,
+                    &b,
+                    op.clone(),
+                    caller_span,
+                ) {
+                    UserBinary::Done(v) => return ExprReturn::Value(v),
+                    UserBinary::Continue(rhs) => rhs,
+                };
+                let right = match preset {
+                    Some(v) => v,
+                    None => TypeValue::from(self.eval_expr_to_type(fn_name, &b, caller_span))
+                        .without_tag(),
+                };
 
                 if matches!(op, BinOp::BitAnd) {
                     for (base, pred) in [(&left, &right), (&right, &left)] {
@@ -3717,7 +3806,7 @@ impl<'a> EvalCtx<'a> {
                     }
                 }
 
-                if let Some(val) = self.user_binary_expr(fn_name, a, b, op.clone(), caller_span) {
+                if let Some(val) = self.user_binary_right(&left, &right, op.clone(), caller_span) {
                     return ExprReturn::Value(val);
                 }
 
@@ -3728,6 +3817,12 @@ impl<'a> EvalCtx<'a> {
                 let left_ok = left_lit.is_some();
                 let right_ok = right_lit.is_some();
                 if !left_ok || !right_ok {
+                    if !left_ok && !right_ok {
+                        // Both sides are still parameters, so the call did not
+                        // give this body the concrete operands it needs.
+                        self.err_at_call(fn_name, "neither operand is a concrete type");
+                        return ExprReturn::Value(tv!(Type::Any));
+                    }
                     let (span, related, msg, note) = match (left_ok, right_ok) {
                         (false, true) => (
                             a.1,

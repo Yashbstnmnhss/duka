@@ -153,7 +153,13 @@ duka_builtin_type_def! {
   `TYPE_MODULE_META`
 
 The analyzer's builtins live in `frontend/src/analyzer/builtin/*.rs`, the
-pattern constructors in its `patterns` sub module.
+pattern constructors in its `patterns` sub module. Unlike the runtime values,
+the type builtins are collected into a per-analysis `TypeBuiltinsContext` by
+`builtin::register_all(&mut ctx)` — there is no process-wide mutable registry.
+A host can start from `TypeBuiltinsContext::with_builtins()` and add its own
+type functions with `register_func`, then pass the context through
+`Check::type_context` (or `TypeAnalyzer::with_type_context`); both the value
+and its symbol declaration come from that one registration.
 
 ## Registration
 
