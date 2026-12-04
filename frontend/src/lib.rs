@@ -164,7 +164,7 @@ mod tests {
         )
         .unwrap();
         transform(
-            &mut crate::analyzer::visitors::ParamDefaultDesugar::new(chunk.source_info.clone()),
+            &mut ParamDefaultDesugar::new(chunk.source_info.clone()),
             &mut chunk,
         );
         let first = &chunk.block.0[0];
@@ -290,7 +290,7 @@ break
             "local function f(...)\n    return 0\nend\n",
             "local t = { 1, 2 }\nlocal p = t...\n",
         ] {
-            let lexer = crate::prelude::LexerWithMacro::new(
+            let lexer = LexerWithMacro::new(
                 Cursor::new(src.as_bytes()),
                 SourceName::Unnamed,
                 Default::default(),

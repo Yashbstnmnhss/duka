@@ -48,10 +48,16 @@ mod tests {
     use std::io::Cursor;
 
     use crate::{
-        codegen::binary::{DukaBinary, DukaDumpError, Dump, Load},
+        builtin::require,
+        codegen::{
+            binary::{DukaBinary, DukaDumpError, Dump, Load},
+            logic::LogicProto,
+        },
         errors::DukaRuntimeError,
         instructions::Instruction,
-        value::{DukaProto, MID_STR_LEN, RuntimeDukaTable, RuntimeValue, SHORT_STR_LEN},
+        value::{
+            DukaClosure, DukaProto, MID_STR_LEN, RuntimeDukaTable, RuntimeValue, SHORT_STR_LEN,
+        },
     };
     use duka_gc::Heap;
     use duka_shared::{
@@ -544,7 +550,7 @@ mod tests {
             &mut heap,
             globals,
             module_cache,
-            crate::builtin::require::default_vm_globals(),
+            require::default_vm_globals(),
         );
 
         assert!(scheduler.main().inner.status.is_go_able());
@@ -611,7 +617,7 @@ mod tests {
             logic: None,
         };
 
-        let closure = crate::value::DukaClosure::from_proto(heap.alloc(proto));
+        let closure = DukaClosure::from_proto(heap.alloc(proto));
         let gc_closure = heap.alloc(closure);
 
         let frame = CallFrame::main(gc_closure);
@@ -654,7 +660,7 @@ mod tests {
             logic: None,
         };
 
-        let closure = crate::value::DukaClosure::from_proto(heap.alloc(proto));
+        let closure = DukaClosure::from_proto(heap.alloc(proto));
         let mut state = CoState::with_closure(heap.alloc(closure));
 
         assert!(state.set_stack(0, RuntimeValue::Int(42)).is_ok());
@@ -933,7 +939,7 @@ mod tests {
         use duka_shared::types::QueryCount;
 
         // query: ?- fail.  → never succeeds
-        let proto = crate::codegen::logic::LogicProto {
+        let proto = LogicProto {
             strings: vec![].into(),
             procedures: vec![],
             queries: vec![CompiledQuery {

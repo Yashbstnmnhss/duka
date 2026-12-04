@@ -8,6 +8,8 @@ use duka_lib::kao::{
     KAO_FILE, KaoManifest, LockEntry, LockFile, validate_dep_name,
 };
 
+use crate::git::{checkout_to, clone_bare, list_tags, resolve_rev, validate_url};
+
 pub fn cache_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
@@ -320,7 +322,7 @@ fn install_one(
             rev,
             version,
         } => {
-            crate::git::validate_url(url)?;
+            validate_url(url)?;
             if version.is_some() && (tag.is_some() || branch.is_some()) {
                 return Err(format!(
                     "dependency '{name}': `version` cannot be combined with `tag` or `branch`"
@@ -335,7 +337,7 @@ fn install_one(
                     ));
                 }
             } else {
-                crate::git::clone_bare(url, &cache)?;
+                clone_bare(url, &cache)?;
             }
             // the recorded rev wins: a frozen install must reproduce exactly
             let (ref_name, resolved_tag) = if let Some(r) = rev.as_deref() {
@@ -352,7 +354,7 @@ fn install_one(
             } else if let Some(v) = version.as_deref() {
                 let req = duka_lib::semver::VersionReq::parse(v)
                     .map_err(|e| format!("dependency '{name}': {e}"))?;
-                let tags = crate::git::list_tags(&cache)?;
+                let tags = list_tags(&cache)?;
                 let (best, _) = duka_lib::semver::best_tag(tags.iter().map(String::as_str), &req)
                     .ok_or_else(|| {
                     format!("dependency '{name}': no tag matches version '{v}'")
@@ -367,8 +369,8 @@ fn install_one(
                     tag.clone(),
                 )
             };
-            let pinned = crate::git::resolve_rev(&cache, &ref_name)?;
-            crate::git::checkout_to(&cache, &pinned, &worktree)?;
+            let pinned = resolve_rev(&cache, &ref_name)?;
+            checkout_to(&cache, &pinned, &worktree)?;
             clean_dest(dest)?;
             let copy = copy_pkg_files(&worktree, dest);
             let _ = std::fs::remove_dir_all(&worktree);

@@ -27,10 +27,10 @@ use crate::analyzer::modules::{
     sanitize_foreign,
 };
 use crate::analyzer::tcx::TypeLevelGate;
-use crate::analyzer::typechecker::{substitute_back_edges, substitute_params};
+use crate::analyzer::typechecker::{resolve_self_in_sig, substitute_back_edges, substitute_params};
 use crate::analyzer::tyval::{
-    TypeClosure, TypeLeaf, TypeValue, TypeValueExt, as_pred, kind_accepts, lift, pred_value,
-    tagged, tv,
+    TypeClosure, TypeLeaf, TypeValue, TypeValueExt, anon_closure_name, as_pred, kind_accepts, lift,
+    pred_value, tagged, tv,
 };
 use crate::parser::ast::QualKind;
 use crate::parser::ast::{Field, PatternArrayTerm, PatternOp, TypePatternDesc};
@@ -1061,12 +1061,10 @@ impl<'a> EvalCtx<'a> {
                     .chain(methods.iter().map(|v| {
                         (
                             v.name.clone(),
-                            tv!(Type::Function(Some(
-                                crate::analyzer::typechecker::resolve_self_in_sig(
-                                    &v.sig,
-                                    &DukaType::new(ty.clone())
-                                )
-                            ))),
+                            tv!(Type::Function(Some(resolve_self_in_sig(
+                                &v.sig,
+                                &DukaType::new(ty.clone())
+                            )))),
                         )
                     }))
                     .find_map(|i| (i.0.as_bytes() == &**key).then_some(i.1));
@@ -1323,7 +1321,7 @@ impl<'a> EvalCtx<'a> {
                         let _ = self.eval_type(t);
                     }
                 }
-                let name = crate::analyzer::tyval::anon_closure_name(&params, &body, &self.frames);
+                let name = anon_closure_name(&params, &body, &self.frames);
                 closure!(Box::new(TypeClosure::duka(
                     &name,
                     params.clone(),
@@ -2746,11 +2744,9 @@ impl<'a> EvalCtx<'a> {
                                         .chain(methods.iter().map(|i| {
                                             (
                                                 i.name.clone(),
-                                                tv!(Type::Function(Some(
-                                                    crate::analyzer::typechecker::resolve_self_in_sig(
-                                                        &i.sig, &ty
-                                                    )
-                                                ))),
+                                                tv!(Type::Function(Some(resolve_self_in_sig(
+                                                    &i.sig, &ty
+                                                )))),
                                             )
                                         }))
                                         .collect();
@@ -3291,9 +3287,7 @@ impl<'a> EvalCtx<'a> {
                     .chain(methods.iter().map(|i| {
                         (
                             ConstValue::String(i.name.as_bytes().to_vec().into_boxed_slice()),
-                            Box::new(Type::Function(Some(
-                                crate::analyzer::typechecker::resolve_self_in_sig(&i.sig, &ty),
-                            ))),
+                            Box::new(Type::Function(Some(resolve_self_in_sig(&i.sig, &ty)))),
                         )
                     }))
                     .collect();
@@ -3349,9 +3343,8 @@ impl<'a> EvalCtx<'a> {
         op: BinOp,
         span: Span,
     ) -> UserBinary {
-        let eval_right = |me: &mut Self| -> TypeValue {
-            me.eval_expr_to_type(fn_name, right, right.1).into()
-        };
+        let eval_right =
+            |me: &mut Self| -> TypeValue { me.eval_expr_to_type(fn_name, right, right.1).into() };
         if let TypeKind::Ext(TypeLeaf::UserData(d)) = &(lhs.untag()).kind {
             let rhs = eval_right(self);
             return match d.payload.binary(op, &rhs) {
@@ -3745,16 +3738,11 @@ impl<'a> EvalCtx<'a> {
                 // `xor` reads both sides by definition, so a userdata operand
                 // may compose before truthiness is compared.
                 let left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
-                let preset = match self.user_binary_left(
-                    fn_name,
-                    &left,
-                    &b,
-                    BinOp::Xor,
-                    caller_span,
-                ) {
-                    UserBinary::Done(v) => return ExprReturn::Value(v),
-                    UserBinary::Continue(rhs) => rhs,
-                };
+                let preset =
+                    match self.user_binary_left(fn_name, &left, &b, BinOp::Xor, caller_span) {
+                        UserBinary::Done(v) => return ExprReturn::Value(v),
+                        UserBinary::Continue(rhs) => rhs,
+                    };
                 let right: TypeValue = match preset {
                     Some(v) => v,
                     None => self.eval_expr_to_type(fn_name, &b, b.1).into(),
@@ -3780,16 +3768,11 @@ impl<'a> EvalCtx<'a> {
             NodeKind::Binary(a, b, op) => {
                 let left =
                     TypeValue::from(self.eval_expr_to_type(fn_name, &a, caller_span)).without_tag();
-                let preset = match self.user_binary_left(
-                    fn_name,
-                    &left,
-                    &b,
-                    op.clone(),
-                    caller_span,
-                ) {
-                    UserBinary::Done(v) => return ExprReturn::Value(v),
-                    UserBinary::Continue(rhs) => rhs,
-                };
+                let preset =
+                    match self.user_binary_left(fn_name, &left, &b, op.clone(), caller_span) {
+                        UserBinary::Done(v) => return ExprReturn::Value(v),
+                        UserBinary::Continue(rhs) => rhs,
+                    };
                 let right = match preset {
                     Some(v) => v,
                     None => TypeValue::from(self.eval_expr_to_type(fn_name, &b, caller_span))

@@ -25,7 +25,8 @@ use duka_shared::ir::DukaIR;
 use duka_shared::types::{DukaAnalyzer, DukaLexer, DukaParser, SourceName};
 use duka_shared::utils::SymbolTable;
 
-use crate::module::FileModuleSourceProvider;
+use crate::module::{FileModuleSourceProvider, analyze_chunk, gen_ir, gen_proto, parse_source};
+use crate::prelude::inject;
 
 /// The symbol table as the editor sees it.
 ///
@@ -42,7 +43,7 @@ pub fn scope_symbols(src: &str) -> Result<SymbolTable, DukaError> {
     let scope_pass = ScopeAnalyzer.chain(BasicAnalyzer);
     let (data, _reports) = scope_pass.analyze(&chunk, Default::default());
     let (_cfg, mut analysis) = data;
-    crate::prelude::inject(
+    inject(
         &mut analysis,
         &Default::default(),
         &TypeBuiltinsContext::with_builtins(),
@@ -109,7 +110,7 @@ impl<'a, 'b, 'c> Setup<'a, 'b, 'c> {
         let default_macros = Default::default();
         let default_bangs = Default::default();
 
-        let mut chunk = crate::module::parse_source(
+        let mut chunk = parse_source(
             src,
             name,
             &self.parsing_config,
@@ -117,8 +118,7 @@ impl<'a, 'b, 'c> Setup<'a, 'b, 'c> {
             self.bangs.unwrap_or(&default_bangs),
         )?;
         let provider = FileModuleSourceProvider::for_entry(chunk.source_info.name.path());
-        let data =
-            crate::module::analyze_chunk(&mut chunk, &self.parsing_config, &provider, None, None)?;
+        let data = analyze_chunk(&mut chunk, &self.parsing_config, &provider, None, None)?;
 
         Ok((chunk, data))
     }
@@ -126,15 +126,12 @@ impl<'a, 'b, 'c> Setup<'a, 'b, 'c> {
     pub fn ir(&self, src: &str, name: SourceName) -> Result<(DukaIR, AnalyzerData), DukaError> {
         let (chunk, data) = self.chunk(src, name)?;
         let globals = data.1.symbols.global_names();
-        Ok((
-            crate::module::gen_ir(chunk, &self.ir_config, globals)?,
-            data,
-        ))
+        Ok((gen_ir(chunk, &self.ir_config, globals)?, data))
     }
 
     pub fn run(&self, src: &str, name: SourceName) -> Result<Box<[RuntimeValue]>, DukaError> {
         let (ir, data) = self.ir(src, name)?;
-        let proto = crate::module::gen_proto(ir, Some(data))?;
+        let proto = gen_proto(ir, Some(data))?;
         VM::run_from(&proto, None, Some(self.vm_state.clone())).map_err(DukaError::RuntimeTrace)
     }
 
@@ -233,7 +230,7 @@ pub fn simple_run_last_with(
 
 pub fn simple_run_with_input(src: &str, input: &[u8]) -> Result<Box<[RuntimeValue]>, DukaError> {
     let ir = simple_to_ir(src)?;
-    let proto = crate::module::gen_proto(ir, None)?;
+    let proto = gen_proto(ir, None)?;
     let mut vm = VM::new(duka_gc::Heap::new());
     let cell: InputCell = Arc::new(Mutex::new(input.to_vec()));
     vm.set_input(Some(cell));

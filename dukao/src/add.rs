@@ -1,7 +1,7 @@
 use colored::Colorize;
 use std::path::{Path, PathBuf};
 
-use crate::install;
+use crate::{git::validate_url, install};
 use duka_lib::kao::{DEFAULT_MODULES_DIR, KAO_FILE, KaoManifest, validate_dep_name};
 
 pub fn run_add_cmd(
@@ -46,7 +46,7 @@ pub fn run_add_cmd(
                 None => extract_name_from_url(&url),
             };
             let url = url.replace('\\', "/");
-            if let Err(e) = crate::git::validate_url(&url) {
+            if let Err(e) = validate_url(&url) {
                 eprintln!("{}: {e}", "error".red().bold());
                 return 2;
             }

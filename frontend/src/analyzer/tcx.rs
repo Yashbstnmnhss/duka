@@ -13,8 +13,9 @@ use duka_shared::{
 use crate::{
     analyzer::{Visit, Visitor},
     parser::ast::{
-        AttrTypedName, Block, Expr, Field, If, Match, Node, NodeKind, Path, PathSuffix, Pattern,
-        PatternTerm, Stmt, TypeDesc, TypeField,
+        AttrTypedName, Block, DestructingTableTerm, DestructingTerm, Destructuring, Expr, Field,
+        If, Match, Node, NodeKind, Path, PathSuffix, Pattern, PatternTerm, Stmt, TypeDesc,
+        TypeField,
     },
 };
 
@@ -280,7 +281,7 @@ fn type_path(path: &Path) -> Result<TypePath, DukaTypeParseError> {
 }
 
 pub fn make_fn_decl(body: &crate::parser::ast::FuncBody) -> Option<Box<FnDecl>> {
-    use crate::parser::ast::{TypeParam, TypeParamMode};
+    use crate::parser::ast::TypeParam;
     let params = body
         .1
         .iter()
@@ -351,7 +352,11 @@ pub fn where_to_fn_where(
                 destructuring_to_type(names),
                 type_desc_to_type_expr(ty)?,
             )),
-            WhereClause::Concept(expr, _) => Ok(FnWhere::Concept(expr_to_type_expr(expr)?)),
+            WhereClause::Require(expr, _) => Ok(FnWhere::Require(expr_to_type_expr(expr)?)),
+            WhereClause::Match(names, expr, _) => Ok(FnWhere::Match(
+                destructuring_to_type(names),
+                expr_to_type_expr(expr)?,
+            )),
         })
         .collect()
 }
@@ -377,7 +382,42 @@ fn destructuring_to_type(d: &crate::parser::ast::Destructuring) -> TypeDestructu
     }
 }
 
-fn term_to_type(t: &crate::parser::ast::DestructingTerm) -> TypeDestructTerm {
+pub fn type_destructuring_to_ast(d: &TypeDestructuring) -> Destructuring {
+    match d {
+        TypeDestructuring::Name((name, span)) => {
+            Destructuring::Name((name.to_string(), *span), None)
+        }
+        TypeDestructuring::Table(terms) => Destructuring::Table(
+            terms
+                .iter()
+                .map(|((name, span), term)| {
+                    DestructingTableTerm((name.to_string(), *span), type_term_to_ast(term))
+                })
+                .collect(),
+        ),
+        TypeDestructuring::Array(terms) => {
+            Destructuring::Array(terms.iter().map(type_term_to_ast).collect())
+        }
+    }
+}
+
+fn type_term_to_ast(t: &TypeDestructTerm) -> DestructingTerm {
+    match t {
+        TypeDestructTerm::Bind((name, span)) => {
+            DestructingTerm::Bind((name.to_string(), *span), None, None)
+        }
+        TypeDestructTerm::Ignored => {
+            DestructingTerm::Ignored(duka_shared::errors::Span::EMPTY, None)
+        }
+        TypeDestructTerm::Rest(name) => DestructingTerm::Rest(
+            name.as_ref().map(|(name, span)| (name.to_string(), *span)),
+            duka_shared::errors::Span::EMPTY,
+        ),
+        TypeDestructTerm::Term(d) => DestructingTerm::Term(type_destructuring_to_ast(d)),
+    }
+}
+
+fn term_to_type(t: &DestructingTerm) -> TypeDestructTerm {
     use crate::parser::ast::DestructingTerm;
     match t {
         DestructingTerm::Bind(n, _, _) => {
@@ -389,9 +429,7 @@ fn term_to_type(t: &crate::parser::ast::DestructingTerm) -> TypeDestructTerm {
                 .map(|name| (name.0.clone().into_boxed_str(), name.1)),
         ),
         DestructingTerm::Term(d) => TypeDestructTerm::Term(destructuring_to_type(d)),
-        DestructingTerm::Group(d, _, _) => {
-            TypeDestructTerm::Term(destructuring_to_type(d))
-        }
+        DestructingTerm::Group(d, _, _) => TypeDestructTerm::Term(destructuring_to_type(d)),
     }
 }
 

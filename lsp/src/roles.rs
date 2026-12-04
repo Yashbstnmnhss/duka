@@ -47,7 +47,7 @@ pub fn collect(chunk: &DukaChunk) -> HashMap<Span, Role> {
 impl RoleCollector {
     fn mark_concepts(&mut self, body: &duka_lib::duka_frontend::parser::ast::FuncBody) {
         for clause in body.3.iter() {
-            if let WhereClause::Concept(expr, _) = clause
+            if let WhereClause::Require(expr, _) = clause
                 && let Some(span) = concept_name_span(expr)
             {
                 self.roles.insert(span, Role::Concept);

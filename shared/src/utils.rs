@@ -10,7 +10,7 @@ use unicode_ident::{is_xid_continue, is_xid_start};
 
 use crate::{
     attributes::Attributes,
-    dtype::{EnumId, ObjectId, Immutability, Type},
+    dtype::{EnumId, Immutability, ObjectId, Type},
     errors::Span,
     value::ConstValue,
 };
@@ -778,7 +778,7 @@ impl SymbolTable {
         key: impl Into<Box<str>>,
         span: Span,
         global: bool,
-        id: crate::dtype::ObjectId,
+        id: ObjectId,
     ) -> usize {
         self.declare_with(
             key,

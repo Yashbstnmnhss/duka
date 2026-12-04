@@ -79,7 +79,7 @@ use duka_shared::{
     config::DukaAnalyzerConfig,
     constants::{catt, ccallish, cpar, ctype},
     docs::{BuiltinInfo, ConstraintMeta, WhereMeta},
-    dtype::{FunctionType, Type, TypeVar, TypeVarBehavior, TypeVarMode},
+    dtype::{FunctionType, Type, TypeVar, TypeVarMode},
     errors::{DukaErrorKind, DukaSemanticError, DukaSpannedError, Span},
     types::{DukaAdapter, DukaAnalyzer, SourceInfo},
     utils::{ScopeType, SymbolTable},
@@ -152,7 +152,10 @@ impl DukaTypeChecker for TypeChecker {
 
 use crate::{
     analyzer::{
+        objects::{func_body_span, is_metamethod_name, object_span},
         prelude::{inject_builtins, inject_type_builtins, inject_type_prelude},
+        tcx::make_fn_decl,
+        typechecker::ModuleValue,
         visitors::{
             CalcFoldTransformer, DesugarTransformer, ExportDesugarer, LabelChecker, LoopChecker,
             MeaninglessTransformer, ParamDefaultDesugar, ParamDestructureDesugar, VarArgChecker,
@@ -160,9 +163,9 @@ use crate::{
     },
     parser::ast::{
         Attrs, Block, DukaChunk, EnumDef, EnumVariant, Expr, FuncBody, If, IfClause, Match,
-        MatchClause, Node, NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix, Stmt,
-        TypeDesc, TypeField, TypeFnParam, TypeParam, TypeParamBehavior, TypeParamMode, WhereClause,
-        doc_text, has_attr,
+        MatchClause, Node, NodeKind, ObjectDef, ObjectProperty, Param, Path, PathSuffix,
+        PatternArrayTerm, PatternFieldTerm, Stmt, TypeDesc, TypeField, TypeFnParam, TypeParam,
+        TypeParamMode, WhereClause, doc_text, has_attr,
     },
 };
 
@@ -426,13 +429,13 @@ pub struct ScopeAnalysis {
     /// The map above is the dependencies this file read; this is the file
     /// itself, which is what a documentation pass needs and the reason it is
     /// recorded here rather than only on the module it belongs to.
-    pub module_value: crate::analyzer::typechecker::ModuleValue,
+    pub module_value: ModuleValue,
     /// The class declarations this file wrote, as written: the symbol table
     /// keeps the shape a class has, and a document wants the attributes and
     /// the members beside it.
-    pub object_defs: Vec<crate::parser::ast::ObjectDef>,
+    pub object_defs: Vec<ObjectDef>,
     /// The enum declarations this file wrote, as written.
-    pub enum_defs: Vec<crate::parser::ast::EnumDef>,
+    pub enum_defs: Vec<EnumDef>,
     pub pattern_variants: Vec<PatternVariant>,
     /// The declarations a rewrite saw, as written.
     ///
@@ -760,7 +763,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
                         // no scope at all until the desugarer has read the pattern
                         // apart, which is why a reader saw no `a` in `local {a, b}`
                         // at all rather than an `a` of the wrong type.
-                        for name in crate::analyzer::destructuring::names(names) {
+                        for name in destructuring::names(names) {
                             self.check_name(&name.0, name.1, global);
                             self.0
                                 .symbols
@@ -865,8 +868,8 @@ impl DukaAnalyzer for ScopeAnalyzer {
                                 name: name.0.clone().into_boxed_str(),
                                 sig: method_sig(body),
                                 span: name.1,
-                                body_span: crate::analyzer::objects::func_body_span(body),
-                                is_static: !crate::analyzer::objects::is_metamethod_name(&name.0),
+                                body_span: func_body_span(body),
+                                is_static: !is_metamethod_name(&name.0),
                             });
                         }
                         for (name, _, body) in od.methods.iter() {
@@ -875,7 +878,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
                                 name: name.0.clone().into_boxed_str(),
                                 sig: method_sig(body),
                                 span: name.1,
-                                body_span: crate::analyzer::objects::func_body_span(body),
+                                body_span: func_body_span(body),
                                 is_static: false,
                             });
                         }
@@ -966,7 +969,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
                             // each standing for the same source, so a hover on
                             // any of them answers the same way.
                             let source = value.to_string().into_boxed_str();
-                            for name in crate::analyzer::destructuring::names(names) {
+                            for name in destructuring::names(names) {
                                 self.0.symbols.declare_type_binding(
                                     name.0.as_str(),
                                     name.1,
@@ -985,9 +988,8 @@ impl DukaAnalyzer for ScopeAnalyzer {
                                 );
                             }
                             Param::Destructure(pattern, ty, _) => {
-                                let declared =
-                                    ty.as_ref().map_or(Type::Any, |ty| ty.as_type());
-                                for name in crate::analyzer::destructuring::names(pattern) {
+                                let declared = ty.as_ref().map_or(Type::Any, |ty| ty.as_type());
+                                for name in destructuring::names(pattern) {
                                     self.0.symbols.declare_parameter(
                                         name.0.as_str(),
                                         name.1,
@@ -1196,7 +1198,7 @@ fn method_sig(body: &FuncBody) -> FunctionType {
                 },
             )
             .collect(),
-        decl: crate::analyzer::tcx::make_fn_decl(body),
+        decl: make_fn_decl(body),
         ..Default::default()
     }
 }
@@ -1424,8 +1426,8 @@ pub fn seed_objects(
                     name: name.0.clone().into_boxed_str(),
                     sig: method_sig(body),
                     span: name.1,
-                    body_span: crate::analyzer::objects::func_body_span(body),
-                    is_static: is_static && !crate::analyzer::objects::is_metamethod_name(&name.0),
+                    body_span: func_body_span(body),
+                    is_static: is_static && !is_metamethod_name(&name.0),
                 });
             }
         }
@@ -1440,7 +1442,7 @@ pub fn seed_objects(
             type_params: declared_type_params_of(&od.type_params),
             members: members.into(),
             methods: methods.into(),
-            decl_span: crate::analyzer::objects::object_span(od),
+            decl_span: object_span(od),
         });
     }
     Ok(())
@@ -1528,10 +1530,11 @@ pub fn collect_pattern_variants(chunk: &crate::parser::ast::DukaChunk) -> Vec<Pa
             PatternTerm::Table(fields) => {
                 for f in fields.iter() {
                     match f {
-                        crate::parser::ast::PatternFieldTerm::Named(_, t)
-                        | crate::parser::ast::PatternFieldTerm::Expr(_, t) => collect_term(t, out),
-                        crate::parser::ast::PatternFieldTerm::Array(a) => {
-                            if let crate::parser::ast::PatternArrayTerm::Term(t) = a {
+                        PatternFieldTerm::Named(_, t) | PatternFieldTerm::Expr(_, t) => {
+                            collect_term(t, out)
+                        }
+                        PatternFieldTerm::Array(a) => {
+                            if let PatternArrayTerm::Term(t) = a {
                                 collect_term(t, out);
                             }
                         }
@@ -1540,7 +1543,7 @@ pub fn collect_pattern_variants(chunk: &crate::parser::ast::DukaChunk) -> Vec<Pa
             }
             PatternTerm::Array(items) => {
                 for i in items.iter() {
-                    if let crate::parser::ast::PatternArrayTerm::Term(t) = i {
+                    if let PatternArrayTerm::Term(t) = i {
                         collect_term(t, out);
                     }
                 }
@@ -1573,7 +1576,7 @@ pub fn seed_enums(
         analysis
             .symbols
             .set_attributes(owner, attributes::from_attrs(&ed.attrs, AttrUsage::Enum)?);
-        let is_flags = crate::parser::ast::has_attr(&ed.attrs, catt::FLAGS);
+        let is_flags = has_attr(&ed.attrs, catt::FLAGS);
         let variants = ed
             .variants
             .iter()
@@ -1652,7 +1655,7 @@ pub fn seed_enums(
                 .params
                 .iter()
                 .filter_map(|p| {
-                    let crate::parser::ast::Param::Named(n, ty, _) = p else {
+                    let Param::Named(n, ty, _) = p else {
                         return None;
                     };
                     Some(ObjectMember {
@@ -1679,7 +1682,7 @@ pub fn seed_enums(
             global: ed.global,
             type_params: declared_type_params_of(&ed.type_params),
             repr: ed.repr.clone(),
-            flags: crate::parser::ast::has_attr(&ed.attrs, catt::FLAGS),
+            flags: has_attr(&ed.attrs, catt::FLAGS),
             params: ed.params.clone(),
             object_id,
             variants,

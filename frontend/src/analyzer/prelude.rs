@@ -8,7 +8,9 @@ use duka_shared::constants::cfn::{COSTATUS, FILE_TYPE};
 use duka_shared::errors::{DukaSpannedError, Span};
 use duka_shared::types::{DukaAnalyzer, DukaLexer, DukaParser, SourceInfo, SourceName};
 
+use crate::analyzer::{InlineTypeFn, TypeFn, tyval};
 use crate::lexer::LexerWithMacro;
+use crate::parser::ast::{Node, NodeKind, Path, PathSuffix, TypeDesc};
 use crate::{
     analyzer::{
         BuiltinRules, ScopeAnalysis, ScopeAnalyzer,
@@ -30,9 +32,9 @@ use std::sync::LazyLock;
 
 pub const TYPE_PRELUDE: &str = include_str!("./builtin/builtin.duka");
 struct TypePrelude {
-    type_fns: Vec<crate::analyzer::TypeFn>,
-    aliases: Vec<(Box<str>, crate::parser::ast::TypeDesc)>,
-    inline_type_fns: Vec<crate::analyzer::InlineTypeFn>,
+    type_fns: Vec<TypeFn>,
+    aliases: Vec<(Box<str>, TypeDesc)>,
+    inline_type_fns: Vec<InlineTypeFn>,
     errors: Vec<DukaSpannedError>,
 }
 
@@ -389,10 +391,9 @@ fn declare_module(analysis: &mut ScopeAnalysis, meta: &MetaInfo, cfg: &DukaAnaly
     let table = Type::TypeTable(fields, None);
     // A module is readable from a type position too: `io.File` is a member of
     // the table `io`, and `userdata io.File` reads the same table.
-    analysis.type_values.insert(
-        meta.name.into(),
-        crate::analyzer::tyval::tv(table.clone()),
-    );
+    analysis
+        .type_values
+        .insert(meta.name.into(), tyval::tv(table.clone()));
     declare(
         analysis,
         meta.name,
@@ -463,35 +464,22 @@ fn resolve_named_type(analysis: &ScopeAnalysis, name: &str, args: &[Type]) -> Op
     if name.contains('.') {
         let mut parts = name.split('.');
         let first = parts.next()?;
-        let mut path = crate::parser::ast::Path::Base((first.to_owned(), span));
+        let mut path = Path::Base((first.to_owned(), span));
         for part in parts {
-            path = crate::parser::ast::Path::Chain(
-                Box::new(path),
-                crate::parser::ast::PathSuffix::Dot((part.to_owned(), span)),
-            );
+            path = Path::Chain(Box::new(path), PathSuffix::Dot((part.to_owned(), span)));
         }
-        let args: Vec<crate::parser::ast::Node> = args
+        let args: Vec<Node> = args
             .iter()
-            .map(|a| {
-                crate::parser::ast::Node(
-                    crate::parser::ast::NodeKind::TypeLit(crate::parser::ast::TypeDesc::from_type(
-                        a.clone(),
-                    )),
-                    span,
-                )
-            })
+            .map(|a| Node(NodeKind::TypeLit(TypeDesc::from_type(a.clone())), span))
             .collect();
-        let call = crate::parser::ast::Node(
-            crate::parser::ast::NodeKind::Call(
-                Box::new(crate::parser::ast::Node(
-                    crate::parser::ast::NodeKind::Access(Box::new(path)),
-                    span,
-                )),
+        let call = Node(
+            NodeKind::Call(
+                Box::new(Node(NodeKind::Access(Box::new(path)), span)),
                 args.into_boxed_slice(),
             ),
             span,
         );
-        return Some(ev.eval_type(&crate::parser::ast::TypeDesc::Expr(Box::new(call))).to_type());
+        return Some(ev.eval_type(&TypeDesc::Expr(Box::new(call))).to_type());
     }
     let symbol = analysis.symbols.lookup_anywhere(name);
     let applied = matches!(
@@ -499,30 +487,20 @@ fn resolve_named_type(analysis: &ScopeAnalysis, name: &str, args: &[Type]) -> Op
         Some(SymbolType::TypeFunction(_))
     );
     let desc = if applied {
-        let callee = crate::parser::ast::Node(
-            crate::parser::ast::NodeKind::Access(Box::new(crate::parser::ast::Path::Base((
-                name.into(),
-                span,
-            )))),
+        let callee = Node(
+            NodeKind::Access(Box::new(Path::Base((name.into(), span)))),
             span,
         );
         let args = args
             .iter()
-            .map(|a| {
-                crate::parser::ast::Node(
-                    crate::parser::ast::NodeKind::TypeLit(crate::parser::ast::TypeDesc::from_type(
-                        a.clone(),
-                    )),
-                    span,
-                )
-            })
+            .map(|a| Node(NodeKind::TypeLit(TypeDesc::from_type(a.clone())), span))
             .collect::<Vec<_>>();
-        crate::parser::ast::TypeDesc::Expr(Box::new(crate::parser::ast::Node(
-            crate::parser::ast::NodeKind::Call(Box::new(callee), args.into_boxed_slice()),
+        TypeDesc::Expr(Box::new(Node(
+            NodeKind::Call(Box::new(callee), args.into_boxed_slice()),
             span,
         )))
     } else {
-        crate::parser::ast::TypeDesc::Named(name.into(), span)
+        TypeDesc::Named(name.into(), span)
     };
     Some(ev.eval_type(&desc).to_type())
 }

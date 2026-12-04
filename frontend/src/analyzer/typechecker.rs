@@ -22,8 +22,14 @@ use duka_shared::{
 };
 
 use crate::analyzer::builtin::arg::units_of;
-use crate::analyzer::{BindingKind, BuiltinRules, GenericBinding, ModuleType, attributes};
+use crate::analyzer::destructuring::Bind;
+use crate::analyzer::prelude::inject_type_builtins;
+use crate::analyzer::tcx::{self, make_fn_decl};
+use crate::analyzer::{
+    BindingKind, BuiltinRules, GenericBinding, ModuleType, TypeBuiltinsContext, attributes, tyval,
+};
 
+use crate::parser::ast::TypeField;
 use crate::solver;
 use crate::{
     analyzer::{
@@ -42,28 +48,27 @@ use crate::{
 };
 use duka_shared::attributes::AttrReturns;
 use duka_shared::docs::{ConstraintMeta, DocType, WhereMeta};
-use duka_shared::dtype::{DukaType, Immutability, TypeMark, TypeVarBehavior, TypeVarMode};
+use duka_shared::dtype::{DukaType, FnWhere, Immutability, TypeMark, TypeVarBehavior, TypeVarMode};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeChecker {
-    type_ctx: crate::analyzer::builtin::TypeBuiltinsContext,
+    type_ctx: TypeBuiltinsContext,
 }
 
 impl Default for TypeChecker {
     fn default() -> Self {
         Self {
-            type_ctx: crate::analyzer::builtin::TypeBuiltinsContext::with_builtins(),
+            type_ctx: TypeBuiltinsContext::with_builtins(),
         }
     }
 }
 
 impl TypeChecker {
-    /// 由宿主提供类型 builtin 上下文（值和声明同源）。
-    pub fn with_type_context(type_ctx: crate::analyzer::builtin::TypeBuiltinsContext) -> Self {
+    pub fn with_type_context(type_ctx: TypeBuiltinsContext) -> Self {
         Self { type_ctx }
     }
 
-    pub fn type_context(&self) -> &crate::analyzer::builtin::TypeBuiltinsContext {
+    pub fn type_context(&self) -> &TypeBuiltinsContext {
         &self.type_ctx
     }
 }
@@ -98,7 +103,7 @@ impl TypeChecker {
         provider: Option<&'a dyn DukaSourceProvider>,
         key: Option<&str>,
     ) -> (AnalyzerData, Vec<DukaSpannedError>, ModuleValue) {
-        crate::analyzer::prelude::inject_type_builtins(&mut data.1, &data.0, &self.type_ctx);
+        inject_type_builtins(&mut data.1, &data.0, &self.type_ctx);
         let source = Arc::new(chunk.source_info.clone());
         let (inferred, inferred_closures, inferred_do_values, inferred_effects) =
             Self::infer_returns(chunk, &data, provider, key);
@@ -230,7 +235,7 @@ impl TypeChecker {
         mut data: AnalyzerData,
         provider: Option<&'a dyn DukaSourceProvider>,
     ) -> (AnalyzerData, impl Iterator<Item = DukaSpannedError>) {
-        crate::analyzer::prelude::inject_type_builtins(&mut data.1, &data.0, &self.type_ctx);
+        inject_type_builtins(&mut data.1, &data.0, &self.type_ctx);
         let source = Arc::new(chunk.source_info.clone());
         let (inferred, inferred_closures, inferred_do_values, inferred_effects) =
             Self::infer_returns(chunk, &data, provider, None);
@@ -1532,7 +1537,7 @@ impl<'a> TypeCheckerCtx<'a> {
                         .map(|ty| self.resolve_type_quiet(ty))
                         .unwrap_or(Type::Any);
                     for bind in destructuring::bind(pattern, &value) {
-                        if let crate::analyzer::destructuring::Bind::Named(name, bound) = bind {
+                        if let Bind::Named(name, bound) = bind {
                             self.declare(&name.0, name.1, bound.unwrap_or(value.clone()));
                         }
                     }
@@ -1850,9 +1855,30 @@ impl<'a> TypeCheckerCtx<'a> {
                         &params.iter().map(|n| n.as_ref()).collect::<Vec<&str>>(),
                     ));
                 }
-                WhereClause::Concept(cond, span) => {
+                WhereClause::Require(cond, span) => {
                     if !self.concept_truth(cond, *span, params) {
                         self.err(build_concept_err(&cond.0, None), *span);
+                    }
+                }
+                WhereClause::Match(names, cond, span) => {
+                    if type_expr_names_type_param(cond, params) {
+                        // The concept cannot be decided while its arguments are
+                        // still type parameters. Keep the names as placeholders
+                        // so the body can be read; the call re-evaluates this
+                        // clause with the solved arguments.
+                        for name in destructuring::names(names) {
+                            self.declare(&name.0, name.1, Type::Any);
+                        }
+                        continue;
+                    }
+                    if !self.concept_truth(cond, *span, params) {
+                        self.err(build_concept_err(&cond.0, None), *span);
+                    }
+                    let ty = self.resolve_type_quiet(&TypeDesc::Expr(cond.clone()));
+                    for bind in destructuring::bind(names, &ty) {
+                        if let destructuring::Bind::Named(name, found) = bind {
+                            self.declare(&name.0, name.1, found.unwrap_or_else(|| ty.clone()));
+                        }
                     }
                 }
                 WhereClause::Bind(names, value, _) => {
@@ -2056,7 +2082,7 @@ impl<'a> TypeCheckerCtx<'a> {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                let ret = crate::analyzer::tyval::closure_return(c)
+                let ret = tyval::closure_return(c)
                     .into_iter()
                     .map(|t| t.to_string())
                     .collect::<Vec<_>>()
@@ -2088,11 +2114,9 @@ impl TypeCheckerCtx<'_> {
                 WhereClause::Bind(names, _, _) => Some(names),
                 _ => None,
             })
-            .flat_map(|names| crate::analyzer::destructuring::bind(names, &Type::Any))
+            .flat_map(|names| destructuring::bind(names, &Type::Any))
             .filter_map(|b| match b {
-                crate::analyzer::destructuring::Bind::Named(name, _) => {
-                    Some(name.0.clone().into_boxed_str())
-                }
+                Bind::Named(name, _) => Some(name.0.clone().into_boxed_str()),
                 _ => None,
             })
             .collect();
@@ -2263,7 +2287,7 @@ impl TypeCheckerCtx<'_> {
             return_var_arg: return_var_arg.map(|t| Box::new(to_vars(&t, &names))),
             return_var_arg_bind,
             type_vars: type_vars.into(),
-            decl: crate::analyzer::tcx::make_fn_decl(body),
+            decl: make_fn_decl(body),
             effects,
         }))
     }
@@ -2458,11 +2482,7 @@ pub fn normalize_generic_names(tv: &TypeDesc, names: &[&str]) -> TypeDesc {
         TypeDesc::TypeTable(ts) => TypeDesc::TypeTable(
             ts.iter()
                 .map(|f| {
-                    crate::parser::ast::TypeField::new(
-                        f.key.clone(),
-                        f.span,
-                        normalize_generic_names(&f.ty, names),
-                    )
+                    TypeField::new(f.key.clone(), f.span, normalize_generic_names(&f.ty, names))
                 })
                 .collect(),
         ),
@@ -2951,10 +2971,8 @@ impl Visitor for SeedContextualParams<'_, '_> {
                     }
                 }
                 if !handled {
-                    for bind in crate::analyzer::destructuring::bind(&names, &value) {
-                        if let crate::analyzer::destructuring::Bind::Named((name, _), Some(ty)) =
-                            bind
-                        {
+                    for bind in destructuring::bind(&names, &value) {
+                        if let Bind::Named((name, _), Some(ty)) = bind {
                             ctx.seeds.seed_sigs.insert(name.as_str().into(), ty);
                         }
                     }
@@ -4669,22 +4687,24 @@ impl TypeCheckerCtx<'_> {
                         _ => [].into(),
                     };
                     let mod_name = module.map(|m| (*m).clone());
-                    return Some(if let Some(repr) = repr
-                        && !flags
-                    {
-                        self.resolve_type_quiet(&repr)
-                    } else if let Some(oid) = object_id {
-                        Type::new(TypeKind::Object {
-                            id: oid,
-                            name: en_name,
-                            base: None,
-                            args,
-                            module: mod_name.or_else(|| self.env.module.clone()),
-                            mt: None,
-                        })
-                    } else {
-                        value.clone()
-                    });
+                    return Some(
+                        if let Some(repr) = repr
+                            && !flags
+                        {
+                            self.resolve_type_quiet(&repr)
+                        } else if let Some(oid) = object_id {
+                            Type::new(TypeKind::Object {
+                                id: oid,
+                                name: en_name,
+                                base: None,
+                                args,
+                                module: mod_name.or_else(|| self.env.module.clone()),
+                                mt: None,
+                            })
+                        } else {
+                            value.clone()
+                        },
+                    );
                 }
                 Some(p) => p.clone(),
             }
@@ -5665,7 +5685,9 @@ impl TypeCheckerCtx<'_> {
             .iter()
             .filter_map(|c| match c {
                 WhereClause::Bound((n, _), _, _) => Some(n.as_str().into()),
-                WhereClause::Concept(expr, _) => type_param_of_expr(expr),
+                WhereClause::Require(expr, _) | WhereClause::Match(_, expr, _) => {
+                    type_param_of_expr(expr)
+                }
                 WhereClause::Bind(..) => None,
             })
             .collect();
@@ -5694,7 +5716,7 @@ impl TypeCheckerCtx<'_> {
                         proved_false = true;
                     }
                 }
-                WhereClause::Concept(expr, _)
+                WhereClause::Require(expr, _)
                     if type_param_of_expr(&expr).as_deref() == Some(name) =>
                 {
                     let (ty, _) = self.resolve_type_and_constraints(&TypeDesc::Expr(expr.clone()));
@@ -5752,7 +5774,7 @@ impl TypeCheckerCtx<'_> {
                         );
                     }
                 }
-                WhereClause::Concept(cond, _) => {
+                WhereClause::Require(cond, _) => {
                     self.scopes.types.push(std::collections::HashMap::new());
                     for (name, ty) in &solution.bindings {
                         self.scopes
@@ -5795,13 +5817,57 @@ impl TypeCheckerCtx<'_> {
                             _ => String::new(),
                         };
                         self.err(build_concept_err(&cond.0, Some(&args)), call_span);
-                        continue;
+                        break;
                     }
 
                     if let Some(name) = Self::concept_name(&cond) {
                         held.push(name.to_owned().into_boxed_str());
                     }
 
+                    for g in guarantees {
+                        self.apply(&g);
+                    }
+                }
+                WhereClause::Match(names, cond, _) => {
+                    self.scopes.types.push(std::collections::HashMap::new());
+                    for (name, ty) in &solution.bindings {
+                        self.scopes
+                            .types
+                            .last_mut()
+                            .expect("a scope was just pushed")
+                            .insert(name.clone(), ty.clone());
+                    }
+                    let saved_report_span = self.report_span;
+                    self.report_span = Some(call_span);
+                    let (ty, guarantees) =
+                        self.resolve_type_and_constraints(&TypeDesc::Expr(cond.clone()));
+                    self.report_span = saved_report_span;
+                    self.scopes.types.pop();
+                    if mentions_param(&ty) {
+                        continue;
+                    }
+                    if matches!(
+                        &(ty).kind,
+                        TypeKind::Literal(ConstValue::Bool(false))
+                            | TypeKind::Literal(ConstValue::Nil)
+                            | TypeKind::Nil
+                            | TypeKind::Never
+                    ) {
+                        self.err(build_concept_err(&cond.0, None), call_span);
+                        break;
+                    }
+                    for bind in destructuring::bind(names, &ty) {
+                        if let destructuring::Bind::Named(name, found) = bind {
+                            self.scopes
+                                .types
+                                .last_mut()
+                                .expect("a call scope is open")
+                                .insert(
+                                    name.0.clone().into_boxed_str(),
+                                    found.unwrap_or_else(|| ty.clone()),
+                                );
+                        }
+                    }
                     for g in guarantees {
                         self.apply(&g);
                     }
@@ -5954,7 +6020,7 @@ impl TypeCheckerCtx<'_> {
                         .expect("a scope is open")
                         .insert((*var).into(), ty);
                 }
-                WhereMeta::Concept { name, args: cargs } => {
+                WhereMeta::Require { name, args: cargs } => {
                     self.scopes.types.push(HashMap::new());
                     for (n, ty) in &solution.bindings {
                         self.scopes
@@ -5988,6 +6054,52 @@ impl TypeCheckerCtx<'_> {
                             ),
                             call_span,
                         );
+                    }
+                }
+                WhereMeta::Match {
+                    var,
+                    name,
+                    args: cargs,
+                } => {
+                    self.scopes.types.push(HashMap::new());
+                    for (n, ty) in &solution.bindings {
+                        self.scopes
+                            .types
+                            .last_mut()
+                            .expect("a scope was just pushed")
+                            .insert(n.clone(), ty.clone());
+                    }
+                    let values: Vec<TypeValue> = cargs
+                        .iter()
+                        .map(|a| {
+                            let ty: Type = a.clone().into();
+                            tv!(solution.substitute(&ty))
+                        })
+                        .collect();
+                    let ty = self.apply_concept(name, &values, call_span);
+                    self.scopes.types.pop();
+                    if mentions_param(&ty) {
+                        continue;
+                    }
+                    if matches!(
+                        &(ty).kind,
+                        TypeKind::Literal(ConstValue::Bool(false))
+                            | TypeKind::Literal(ConstValue::Nil)
+                            | TypeKind::Nil
+                            | TypeKind::Never
+                    ) {
+                        self.err(
+                            DukaSemanticError::WhereNamedConceptFailed(
+                                name.to_string().into_boxed_str(),
+                            ),
+                            call_span,
+                        );
+                    } else {
+                        self.scopes
+                            .types
+                            .last_mut()
+                            .expect("a scope is open")
+                            .insert((*var).into(), ty);
                     }
                 }
             }
@@ -6076,10 +6188,7 @@ impl TypeCheckerCtx<'_> {
                 let root = parts.next().unwrap_or(name);
                 let mut path = Path::Base((root.to_owned(), span));
                 for part in parts {
-                    path = Path::Chain(
-                        Box::new(path),
-                        PathSuffix::Dot((part.to_owned(), span)),
-                    );
+                    path = Path::Chain(Box::new(path), PathSuffix::Dot((part.to_owned(), span)));
                 }
                 let callee = Node(NodeKind::Access(Box::new(path)), span);
                 let args: Box<[Node]> = args
@@ -6272,13 +6381,17 @@ impl TypeCheckerCtx<'_> {
             if mentions_param(formal)
                 // `any` is the escape hatch and an empty literal says nothing
                 // about its elements yet; everything else -- `unknown` and
-                // `nil` included -- is what the parameter has to take
-                || matches!( &(actual).kind,
-                    TypeKind::Any
-                        | TypeKind::Array(None)
-                        | TypeKind::Table(None, None, None)
-                        | TypeKind::Record(..)
-                )
+                // `nil` included -- is what the parameter has to take. A
+                // nilable empty table is not that placeholder: nil is one of
+                // the values it may hold, so the parameter still has to take it.
+                || matches!(&actual.kind, TypeKind::Any)
+                || (!actual.is_nilable()
+                    && matches!(
+                        &(actual).kind,
+                        TypeKind::Array(None)
+                            | TypeKind::Table(None, None, None)
+                            | TypeKind::Record(..)
+                    ))
             {
                 continue;
             }
@@ -6525,12 +6638,8 @@ impl TypeCheckerCtx<'_> {
             .map(|p| {
                 TypeParam(
                     (p.name.0.to_string(), p.name.1),
-                    p.bound
-                        .as_ref()
-                        .map(|b| crate::analyzer::tcx::type_expr_to_type_desc(b)),
-                    p.default
-                        .as_ref()
-                        .map(|d| crate::analyzer::tcx::type_expr_to_type_desc(d)),
+                    p.bound.as_ref().map(|b| tcx::type_expr_to_type_desc(b)),
+                    p.default.as_ref().map(|d| tcx::type_expr_to_type_desc(d)),
                     TypeParamMode::from_type_var(p.mode),
                     TypeParamBehavior::from_type_var(p.behavior),
                 )
@@ -6540,16 +6649,21 @@ impl TypeCheckerCtx<'_> {
             .wheres
             .iter()
             .filter_map(|w| match w {
-                duka_shared::dtype::FnWhere::Bound(name, ty) => Some(WhereClause::Bound(
+                FnWhere::Bound(name, ty) => Some(WhereClause::Bound(
                     (name.to_string(), Span::EMPTY),
                     Box::new(crate::analyzer::tcx::type_expr_to_type_desc(ty)),
                     Span::EMPTY,
                 )),
-                duka_shared::dtype::FnWhere::Concept(e) => Some(WhereClause::Concept(
+                FnWhere::Require(e) => Some(WhereClause::Require(
                     Box::new(crate::analyzer::tcx::type_expr_to_expr(e)),
                     Span::EMPTY,
                 )),
-                duka_shared::dtype::FnWhere::Bind(..) => None,
+                FnWhere::Match(names, e) => Some(WhereClause::Match(
+                    tcx::type_destructuring_to_ast(names),
+                    Box::new(tcx::type_expr_to_expr(e)),
+                    Span::EMPTY,
+                )),
+                FnWhere::Bind(..) => None,
             })
             .collect();
         let ensure = decl
@@ -7301,6 +7415,13 @@ fn type_expr_names_type_param(expr: &Expr, params: &[Box<str>]) -> bool {
             if let NodeKind::TypeLit(td) = &expr.0 {
                 self.1 |= type_desc_names_any(td, self.0);
             }
+            // In a concept expression a bare path names a type: `Addable(T)`
+            // mentions the parameter `T`.
+            if let NodeKind::Access(path) = &expr.0
+                && let Path::Base((name, _)) = &**path
+            {
+                self.1 |= self.0.iter().any(|p| &**p == &**name);
+            }
         }
     }
     let mut w = Walk(params, false);
@@ -7456,7 +7577,7 @@ fn argument_count(n: usize) -> String {
 }
 
 pub(crate) fn substitute_params(ty: &Type, subst: &HashMap<Box<str>, Type>) -> Type {
-    match &(ty).kind {
+    let mut out = match &(ty).kind {
         TypeKind::Record(t, mt) => Type::TypeTable(
             t.iter()
                 .map(|(k, v)| (k.clone(), Box::new(substitute_params(v, subst))))
@@ -7556,7 +7677,19 @@ pub(crate) fn substitute_params(ty: &Type, subst: &HashMap<Box<str>, Type>) -> T
         })),
         TypeKind::Recursive(inner) => Type::Rec(Box::new(substitute_params(inner, subst))),
         other => DukaType::new(other.clone()),
+    };
+    // Modifiers belong to the type that carried them: `C?` substituted to `1`
+    // is `1?`, and marks or readonly on the parameter survive too.
+    if let Some(n) = ty.modifiers.nilability {
+        out.modifiers.nilability = Some(n);
     }
+    if let Some(i) = ty.modifiers.immutability {
+        out.modifiers.immutability = Some(i);
+    }
+    for mark in &ty.modifiers.marks {
+        out.modifiers.push_mark(mark.clone());
+    }
+    out
 }
 
 /// Reads a method signature with `Self` standing for the class that declared
@@ -7577,7 +7710,7 @@ pub(crate) fn resolve_self_in_sig(sig: &FunctionType, self_ty: &Type) -> Functio
 /// would deepen the type instead of answering with the same recursive type,
 /// which is what `LList(int)[1][1]` should be.
 pub(crate) fn substitute_back_edges(ty: &Type, subst: &HashMap<Box<str>, Type>) -> Type {
-    match &(ty).kind {
+    let mut out = match &(ty).kind {
         TypeKind::Record(t, mt) => Type::TypeTable(
             t.iter()
                 .map(|(k, v)| (k.clone(), Box::new(substitute_back_edges(v, subst))))
@@ -7652,7 +7785,17 @@ pub(crate) fn substitute_back_edges(ty: &Type, subst: &HashMap<Box<str>, Type>) 
             effects: ft.effects,
         })),
         other => DukaType::new(other.clone()),
+    };
+    if let Some(n) = ty.modifiers.nilability {
+        out.modifiers.nilability = Some(n);
     }
+    if let Some(i) = ty.modifiers.immutability {
+        out.modifiers.immutability = Some(i);
+    }
+    for mark in &ty.modifiers.marks {
+        out.modifiers.push_mark(mark.clone());
+    }
+    out
 }
 
 /// What an expression's truth stands on, one item at a time.
@@ -7823,11 +7966,13 @@ fn typeof_comparison(
 /// What a `typeof` test leaves of a value's type: the members of that kind when
 /// equality holds, and the rest when it fails.
 fn narrow_by_typeof(current: &Type, kind: &str, is_equal: bool) -> Type {
-    let members: Vec<Type> = match &(current).kind {
+    let nil = current.is_nilable();
+    let (core, _) = current.strip_nilability();
+    let members: Vec<Type> = match &(core).kind {
         TypeKind::Union(us) => us.to_vec(),
         other => vec![DukaType::new(other.clone())],
     };
-    let kept: Vec<Type> = members
+    let mut kept: Vec<Type> = members
         .into_iter()
         .filter_map(|member| match &(member).kind {
             // nothing is known about these, so a kind test does not settle them
@@ -7840,6 +7985,10 @@ fn narrow_by_typeof(current: &Type, kind: &str, is_equal: bool) -> Type {
             _ => (member_matches_typeof(&member, kind) == is_equal).then_some(member),
         })
         .collect();
+    // The nil member was folded into the modifier; it answers `typeof == "nil"`.
+    if nil && (member_matches_typeof(&Type::Nil, kind) == is_equal) {
+        kept.push(Type::Nil);
+    }
     Type::from_union_kept(kept)
 }
 
@@ -8217,8 +8366,21 @@ fn collapse_subsumed(types: Vec<Type>, accepts: impl Fn(&Type, &Type) -> bool) -
 /// whose every value can be named: `int` minus `1` is still `int`, but `bool`
 /// minus `true` is exactly `false`.
 fn without(declared: &Type, removed: &Type) -> Type {
+    // Removing nil is exactly stripping the nilability modifier (and any nil
+    // union member left over from an older spelling).
+    if matches!(removed.kind, TypeKind::Nil) {
+        return declared.strip_nilability().0;
+    }
+
+    // Removing any other value leaves the nilability alone: `bool? ~= true` is
+    // `false?`, not `false`.
+    let nil = declared.is_nilable();
+    let (core, _) = declared.strip_nilability();
     let mut kept = vec![];
-    without_into(declared, removed, &mut kept);
+    without_into(&core, removed, &mut kept);
+    if nil {
+        kept.push(Type::Nil);
+    }
     Type::from_union_kept(kept)
 }
 
@@ -8445,7 +8607,7 @@ fn narrow_by_cmp(t: &Type, op: CmpOp, value: &ConstValue) -> Type {
     }
     match &(t).kind {
         TypeKind::Union(us) => {
-            let kept: Vec<Type> = us
+            let mut kept: Vec<Type> = us
                 .iter()
                 .filter(|m| match &(m).kind {
                     TypeKind::Literal(lit) => literal_cmp_satisfies(lit, op, value).unwrap_or(true),
@@ -8453,6 +8615,9 @@ fn narrow_by_cmp(t: &Type, op: CmpOp, value: &ConstValue) -> Type {
                 })
                 .cloned()
                 .collect();
+            if t.is_nilable() {
+                kept.push(Type::Nil);
+            }
             Type::from_union_kept(kept)
         }
         TypeKind::Literal(lit) => {
@@ -8469,17 +8634,6 @@ fn narrow_by_cmp(t: &Type, op: CmpOp, value: &ConstValue) -> Type {
 /// Narrows a position by a claim about what it equals, keeping any member
 /// that could carry a metatable and answer for anything.
 fn narrow_pos(pos: &Type, value: &ConstValue, is_equal: bool) -> Type {
-    let keeps = |m: &Type| {
-        if !cannot_mask_equality(m) {
-            return true;
-        }
-        if is_equal {
-            element_can_equal(m, value)
-        } else {
-            !matches!( &(m).kind, TypeKind::Literal(v) if *v == *value)
-                && !(value == &ConstValue::Nil && matches!(&(m).kind, TypeKind::Nil))
-        }
-    };
     if let Some(b) = pos.brand() {
         return match narrow_pos(&b.base, value, is_equal) {
             t if t.kind == TypeKind::Never => Type::Never,
@@ -8492,13 +8646,46 @@ fn narrow_pos(pos: &Type, value: &ConstValue, is_equal: bool) -> Type {
             base => with_pattern(base, p.pred),
         };
     }
-    match &(pos).kind {
-        TypeKind::Union(us) => {
-            Type::from_union_kept(us.iter().filter(|m| keeps(m)).cloned().collect())
+
+    if value == &ConstValue::Nil {
+        // A table may answer `== nil` through a metatable, so the comparison
+        // proves nothing about it. Everywhere else `== nil` is exact: the type
+        // becomes nil when it allows nil, and is uninhabited when it does not.
+        if !cannot_mask_equality(pos) {
+            return pos.clone();
         }
-        _ if keeps(pos) => pos.clone(),
-        _ => Type::Never,
+        return if is_equal {
+            if pos.is_nilable() {
+                Type::Nil
+            } else {
+                Type::Never
+            }
+        } else {
+            pos.strip_nilability().0
+        };
     }
+
+    let nil = pos.is_nilable();
+    let (core, _) = pos.strip_nilability();
+    let keeps = |m: &Type| {
+        if !cannot_mask_equality(m) {
+            return true;
+        }
+        if is_equal {
+            element_can_equal(m, value)
+        } else {
+            !matches!( &(m).kind, TypeKind::Literal(v) if *v == *value)
+        }
+    };
+    let mut kept = match &(core).kind {
+        TypeKind::Union(us) => us.iter().filter(|m| keeps(m)).cloned().collect(),
+        _ if keeps(&core) => vec![core],
+        _ => vec![],
+    };
+    if nil {
+        kept.push(Type::Nil);
+    }
+    Type::from_union_kept(kept)
 }
 
 /// Puts a narrowed member back into its holder, or nothing where one type is
@@ -8509,15 +8696,23 @@ fn write_pos(t: &Type, key: &ConstValue, new: &Type) -> Option<Type> {
             let mut out = fields.clone();
             let slot = out.iter_mut().find(|(field, _)| field == k)?;
             *slot.1 = new.clone();
-            Some(Type::TypeTable(out, mt.clone()))
+            let mut ty = Type::TypeTable(out, mt.clone());
+            ty.modifiers = t.modifiers.clone();
+            Some(ty)
         }
         (TypeKind::Tuple(items, rest), ConstValue::Int(i)) => {
             let i = usize::try_from(*i).ok()?;
             let mut out = items.clone();
             *out.get_mut(i)? = new.clone();
-            Some(Type::TypeTuple(out, rest.clone()))
+            let mut ty = Type::TypeTuple(out, rest.clone());
+            ty.modifiers = t.modifiers.clone();
+            Some(ty)
         }
-        (TypeKind::Recursive(inner), _) => Some(Type::Rec(Box::new(write_pos(&inner, key, new)?))),
+        (TypeKind::Recursive(inner), _) => {
+            let mut ty = Type::Rec(Box::new(write_pos(&inner, key, new)?));
+            ty.modifiers = t.modifiers.clone();
+            Some(ty)
+        }
         _ => None,
     }
 }
@@ -8532,7 +8727,8 @@ fn narrow_by_path(
     is_equal: bool,
 ) -> Option<Type> {
     if let TypeKind::Union(us) = &(base).kind {
-        let kept: Vec<Type> = us
+        let nil = base.is_nilable();
+        let mut kept: Vec<Type> = us
             .iter()
             .filter_map(|m| match narrow_by_path(m, steps, value, is_equal) {
                 Some(narrowed) if narrowed.kind == TypeKind::Never => None,
@@ -8540,6 +8736,9 @@ fn narrow_by_path(
                 None => Some(m.clone()),
             })
             .collect();
+        if nil {
+            kept.push(Type::Nil);
+        }
         return Some(Type::from_union_kept(kept));
     }
     let (key, rest) = steps.split_first()?;
@@ -8573,7 +8772,8 @@ fn narrow_by_typeof_path(
     is_equal: bool,
 ) -> Option<Type> {
     if let TypeKind::Union(us) = &(base).kind {
-        let kept: Vec<Type> = us
+        let nil = base.is_nilable();
+        let mut kept: Vec<Type> = us
             .iter()
             .filter_map(|m| match narrow_by_typeof_path(m, steps, kind, is_equal) {
                 Some(narrowed) if narrowed.kind == TypeKind::Never => None,
@@ -8581,6 +8781,9 @@ fn narrow_by_typeof_path(
                 None => Some(m.clone()),
             })
             .collect();
+        if nil {
+            kept.push(Type::Nil);
+        }
         return Some(Type::from_union_kept(kept));
     }
     let (key, rest) = steps.split_first()?;
@@ -8620,7 +8823,7 @@ mod tests {
     use duka_shared::errors::DukaErrorLevel;
     use duka_shared::types::{DukaAnalyzer, DukaLexer, DukaParser, SourceName};
 
-    use crate::analyzer::DukaTypeChecker;
+    use crate::analyzer::{BasicAnalyzer, DukaTypeChecker, ScopeAnalysis};
 
     use crate::{
         analyzer::AnalyzerData, analyzer::BuiltinRules, analyzer::ScopeAnalyzer,
@@ -8993,7 +9196,7 @@ end
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let pipeline = crate::analyzer::ScopeAnalyzer
+        let pipeline = ScopeAnalyzer
             .chain(crate::analyzer::BasicAnalyzer)
             .chain(crate::analyzer::TypeEval)
             .chain(TypeChecker::default());
@@ -9023,7 +9226,7 @@ end
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let pipeline = crate::analyzer::ScopeAnalyzer
+        let pipeline = ScopeAnalyzer
             .chain(crate::analyzer::BasicAnalyzer)
             .chain(crate::analyzer::TypeEval)
             .chain(TypeChecker::default());
@@ -9059,7 +9262,8 @@ end
         .unwrap();
         let registrations: &[BuiltinInfo] = &[(MetaScope::Global, builtin.clone())];
         let (data, e1) = ScopeAnalyzer.analyze(&chunk, config);
-        let (_data, e2) = DukaTypeChecker::check(&TypeAnalyzer::new(registrations), &chunk, data, None);
+        let (_data, e2) =
+            DukaTypeChecker::check(&TypeAnalyzer::new(registrations), &chunk, data, None);
         e1.chain(e2).collect()
     }
 
@@ -9190,7 +9394,8 @@ end
         .unwrap();
         let registrations: &[BuiltinInfo] = &[(MetaScope::Global, builtin.clone())];
         let (data, e1) = ScopeAnalyzer.analyze(&chunk, Default::default());
-        let (data, e2) = DukaTypeChecker::check(&TypeAnalyzer::new(registrations), &chunk, data, None);
+        let (data, e2) =
+            DukaTypeChecker::check(&TypeAnalyzer::new(registrations), &chunk, data, None);
         let errors: Vec<_> = e1.chain(e2).collect();
         assert!(errors.is_empty(), "{errors:?}");
         let mut out = HashMap::new();
@@ -9269,8 +9474,8 @@ end
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let pipeline = crate::analyzer::ScopeAnalyzer
-            .chain(crate::analyzer::BasicAnalyzer)
+        let pipeline = ScopeAnalyzer
+            .chain(BasicAnalyzer)
             .chain(TypeChecker::default());
         let (_, errors) = pipeline.analyze(&chunk, Default::default());
         errors.collect()
@@ -9703,7 +9908,7 @@ return 0
     fn a_where_concept_is_discharged_at_the_call() {
         static ARGS: &[DocType] = &[DocType::Base(Type::Int)];
         let rules = BuiltinRules {
-            where_clauses: vec![WhereMeta::Concept {
+            where_clauses: vec![WhereMeta::Require {
                 name: "IsIterable",
                 args: ARGS,
             }]
@@ -9740,7 +9945,7 @@ return 0
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let pipeline = crate::analyzer::ScopeAnalyzer
+        let pipeline = ScopeAnalyzer
             .chain(crate::analyzer::BasicAnalyzer)
             .chain(crate::analyzer::TypeEval)
             .chain(TypeChecker::default());
@@ -9773,7 +9978,7 @@ return 0
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let pipeline = crate::analyzer::ScopeAnalyzer
+        let pipeline = ScopeAnalyzer
             .chain(crate::analyzer::BasicAnalyzer)
             .chain(crate::analyzer::TypeEval)
             .chain(TypeChecker::default());
@@ -11005,7 +11210,7 @@ return 0
                 _ => None,
             })
             .expect("g(2) against an annotation of 1 is a mismatch");
-        assert_eq!(mismatch, ("1".to_owned(), "2".to_owned()));
+        assert_eq!(mismatch, ("1".to_owned(), "2!".to_owned()));
     }
 
     #[test]
@@ -11372,7 +11577,7 @@ return 0
         );
     }
 
-    fn analyze(source: &str) -> (Vec<DukaSpannedError>, crate::analyzer::ScopeAnalysis) {
+    fn analyze(source: &str) -> (Vec<DukaSpannedError>, ScopeAnalysis) {
         let lexer = LexerWithMacro::new(
             Cursor::new(source),
             SourceName::Virtual("test".into()),
@@ -11587,13 +11792,10 @@ return 0
 
     #[test]
     fn substituting_a_nilable_variable_keeps_one_nil() {
-        let ty = Type::Union([Type::Param("T".into()), Type::Nil].into());
+        let ty = Type::Param("T".into()).nilable();
         let mut subst = HashMap::new();
-        subst.insert("T".into(), Type::Union([Type::Int, Type::Nil].into()));
-        assert_eq!(
-            substitute_params(&ty, &subst),
-            Type::Union([Type::Int, Type::Nil].into())
-        );
+        subst.insert("T".into(), Type::Int.nilable());
+        assert_eq!(substitute_params(&ty, &subst), Type::Int.nilable());
     }
 
     #[test]
@@ -11890,7 +12092,7 @@ return 0
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let pipeline = crate::analyzer::ScopeAnalyzer
+        let pipeline = ScopeAnalyzer
             .chain(crate::analyzer::BasicAnalyzer)
             .chain(crate::analyzer::TypeEval)
             .chain(TypeChecker::default());

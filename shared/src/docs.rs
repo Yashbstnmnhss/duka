@@ -418,7 +418,12 @@ pub enum WhereMeta {
     /// A concept is a type-level expression read for its truth, and a builtin
     /// names one and gives it its arguments rather than writing the
     /// expression out.
-    Concept {
+    Require {
+        name: &'static str,
+        args: &'static [DocType],
+    },
+    Match {
+        var: &'static str,
         name: &'static str,
         args: &'static [DocType],
     },
@@ -429,9 +434,17 @@ impl Display for WhereMeta {
         match self {
             WhereMeta::Bound { var, ty } => write!(f, "{var}: {ty}"),
             WhereMeta::Bind { var, ty } => write!(f, "type {var} = {ty}"),
-            WhereMeta::Concept { name, args } => write!(
+            WhereMeta::Require { name, args } => write!(
                 f,
-                "{name}({})",
+                "require {name}({})",
+                args.iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            WhereMeta::Match { var, name, args } => write!(
+                f,
+                "match {var} = {name}({})",
                 args.iter()
                     .map(|s| s.to_string())
                     .collect::<Vec<_>>()

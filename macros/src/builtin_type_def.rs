@@ -6,7 +6,7 @@ use syn::{
 };
 
 use crate::attr::{
-    AttrShape, MetaInfoFlags, TypeParamEntry, const_type, for_each_attr_key, lit_str,
+    self, AttrShape, MetaInfoFlags, TypeParamEntry, const_type, for_each_attr_key, lit_str,
     parse_builtin_type_args, strip_impl_prefix, unwrap_paren,
 };
 
@@ -140,7 +140,7 @@ impl Parse for TypeFnEntry {
                                 kind: Some(
                                     quote!(::duka_shared::dtype::Kind::OfType((#ty).into())),
                                 ),
-                                spelling: crate::attr::type_spelling(
+                                spelling: attr::type_spelling(
                                     &syn::parse2::<syn::Expr>(ty.clone())
                                         .unwrap_or_else(|_| syn::parse_quote!(Type::Any)),
                                 ),

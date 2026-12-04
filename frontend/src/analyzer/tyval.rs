@@ -11,7 +11,7 @@ use duka_shared::{
 };
 
 use crate::{
-    analyzer::builtin::TypeFunctionBuiltin,
+    analyzer::builtin::{TypeFunctionBuiltin, arg::units_of},
     parser::ast::{FuncBody, NodeKind, ReturnAnnotation, TypeDesc, TypeFnParam},
 };
 
@@ -107,7 +107,7 @@ fn units_from(value: &TypeValue) -> Option<Units> {
     {
         return d.payload.as_any().downcast_ref::<Units>().cloned();
     }
-    crate::analyzer::builtin::arg::units_of(value).ok()
+    units_of(value).ok()
 }
 
 pub(crate) fn unit_table_type(units: &Units) -> Type {
@@ -837,10 +837,12 @@ pub fn lift_value(value: &TypeValue) -> TypeContext {
 
 #[cfg(test)]
 mod tests {
+    use crate::analyzer::builtin::arg::TypeResult;
+
     use super::*;
     use duka_shared::value::ConstValue;
 
-    fn unit_mul(_: Box<[TypeValue]>) -> crate::analyzer::builtin::arg::TypeResult {
+    fn unit_mul(_: Box<[TypeValue]>) -> TypeResult {
         Err("test stub".to_owned())
     }
 
@@ -898,10 +900,7 @@ mod tests {
             vec![(
                 ConstValue::String(b"__mul".to_vec().into_boxed_slice()),
                 Box::new(DukaType::Ext(TypeLeaf::Closure(Box::new(
-                    TypeClosure::rust(
-                        "Units.Mul",
-                        crate::analyzer::builtin::TypeFunctionBuiltin::Plain(unit_mul),
-                    ),
+                    TypeClosure::rust("Units.Mul", TypeFunctionBuiltin::Plain(unit_mul)),
                 )))),
             )],
             None,
@@ -1151,7 +1150,7 @@ impl TypeClosure {
         }
     }
 
-    pub fn rust(name: &str, func: crate::analyzer::builtin::TypeFunctionBuiltin) -> Self {
+    pub fn rust(name: &str, func: TypeFunctionBuiltin) -> Self {
         TypeClosure::Rust {
             name: name.into(),
             func,

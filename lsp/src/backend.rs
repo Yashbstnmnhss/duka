@@ -29,6 +29,7 @@ use tower_lsp::lsp_types::request::{GotoTypeDefinitionParams, GotoTypeDefinition
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer};
 
+use crate::declared;
 use crate::hover::Card;
 use crate::{
     compile, convert, docs,
@@ -156,7 +157,7 @@ impl Backend {
             .map(|(_, rest)| rest)
             .unwrap_or_default()
             .trim_start_matches('/');
-        Ok(crate::declared::generated()
+        Ok(declared::generated()
             .iter()
             .find(|file| file.name == name)
             .map(|file| file.text.clone()))
@@ -480,7 +481,7 @@ impl Backend {
         {
             return Some(effects);
         }
-        crate::docs::value_builtin_effects(&member_or_name(analysis, span))
+        docs::value_builtin_effects(&member_or_name(analysis, span))
     }
 
     fn effect_hint_label(effects: Option<EffectSet>) -> Option<String> {
@@ -488,7 +489,7 @@ impl Backend {
         if effects.yes.is_empty() && effects.no.is_empty() {
             return None;
         }
-        let suffix = crate::docs::effects_suffix(Some(effects));
+        let suffix = docs::effects_suffix(Some(effects));
         (!suffix.trim().is_empty()).then_some(suffix)
     }
 
@@ -759,7 +760,7 @@ impl LanguageServer for Backend {
             if let Some(options) = &params.initialization_options {
                 let options = InitOptions::from_value(options);
                 if !options.module_paths.is_empty() {
-                    crate::compile::set_extra_module_paths(options.module_paths);
+                    compile::set_extra_module_paths(options.module_paths);
                 }
             }
             let mut roots: Vec<PathBuf> = params
@@ -1183,7 +1184,7 @@ impl Backend {
         }
 
         let declared_location = |uri: Url, line: u32| {
-            let end = crate::declared::text_for(&uri)
+            let end = declared::text_for(&uri)
                 .map(|text| {
                     let index = convert::LineIndex::new(text);
                     index.line_text(text, line as usize).encode_utf16().count() as u32
@@ -1201,8 +1202,8 @@ impl Backend {
                 .tokens
                 .iter()
                 .position(|(_, s)| *s == token.1)
-            && let Some(key) = crate::declared::virtual_key(&analysis.tokens.tokens, index)
-            && let Some((uri, line)) = crate::declared::locate(&key)
+            && let Some(key) = declared::virtual_key(&analysis.tokens.tokens, index)
+            && let Some((uri, line)) = declared::locate(&key)
         {
             return Ok(Some(GotoDefinitionResponse::Scalar(declared_location(
                 uri, line,
@@ -1216,7 +1217,7 @@ impl Backend {
                 member_path_before(line_index, text, token.1.start.line, token.1.start.column)
                     .map(|base| format!("{base}.{name}"))
                     .unwrap_or(name);
-            if let Some((uri, line)) = crate::declared::locate(&path) {
+            if let Some((uri, line)) = declared::locate(&path) {
                 return Ok(Some(GotoDefinitionResponse::Scalar(declared_location(
                     uri, line,
                 ))));
@@ -1392,7 +1393,7 @@ impl Backend {
             return Ok(Some(convert::to_markup_hover(text, token, &view.render())));
         }
 
-        if let Some(key) = crate::declared::virtual_key(&analysis.tokens.tokens, idx)
+        if let Some(key) = declared::virtual_key(&analysis.tokens.tokens, idx)
             && let Some(name) = key.strip_prefix("effect:")
         {
             let view = docs::effect_view(name);
@@ -2573,7 +2574,7 @@ fn valid_ident(name: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_alphanumeric() || c == '_')
-        && crate::docs::keyword_view(name).is_none()
+        && docs::keyword_view(name).is_none()
         && Type::from_keyword(name).is_none()
 }
 
@@ -3532,7 +3533,7 @@ fn diagnostics_of(
     // because they jumped to a builtin, and an error in it is either a bug in
     // this generator or a diagnostic about a declaration, which is not something
     // the reader can act on.
-    if uri.scheme() == crate::declared::SCHEME {
+    if uri.scheme() == declared::SCHEME {
         return groups;
     }
     // a module that is reachable twice is analyzed once but its errors can
@@ -5248,7 +5249,9 @@ fn path_type(analysis: &compile::DocAnalysis, path: &str) -> Option<std::sync::A
 
 #[cfg(test)]
 mod tests {
-    use crate::declared::SCHEME;
+    use declared::SCHEME;
+
+    use crate::roles::Role;
 
     use super::*;
 
@@ -6330,7 +6333,7 @@ local g = curry(add, 1, 2)\n";
         let concept_span = analysis
             .roles
             .iter()
-            .find(|(_, role)| **role == crate::roles::Role::Concept)
+            .find(|(_, role)| **role == Role::Concept)
             .map(|(span, _)| *span)
             .expect("a concept role");
         let token = analysis
@@ -7274,7 +7277,10 @@ end
         // `(int, T, ...)` is a type context -- it says what comes back -- and
         // neither the `int` nor the `T` is quietly widened to accept a `nil`
         // the signature never promised.
-        assert_eq!(ty, "function<T: [V], V>(T, array<T>, ...) -> (int, T, ...)");
+        assert_eq!(
+            ty,
+            "function<T: [V], V>(T, array<T!>!, ...) -> (int, T, ...)"
+        );
         assert!(
             !ty.contains("any"),
             "the rest parameter must not become a phantom slot: {ty}"
@@ -8946,7 +8952,7 @@ return 1
             ("string.upper", "string.duka"),
             ("print", "core.duka"),
         ] {
-            let (uri, _) = crate::declared::locate(path).unwrap_or_else(|| panic!("{path}"));
+            let (uri, _) = declared::locate(path).unwrap_or_else(|| panic!("{path}"));
             assert_eq!(uri.as_str(), format!("{SCHEME}:/{file}"));
         }
     }
@@ -9075,8 +9081,8 @@ return 1
         // A builtin is written in Rust, so there is no span for it in this file.
         // What it does have is a generated file of declarations, and landing on the
         // line that declares it reads better than not moving at all.
-        let (uri, line) = crate::declared::locate("os.exit").expect("os.exit is somewhere");
-        let file = crate::declared::generated()
+        let (uri, line) = declared::locate("os.exit").expect("os.exit is somewhere");
+        let file = declared::generated()
             .iter()
             .find(|f| f.name == "os.duka")
             .expect("os.duka");
@@ -9093,7 +9099,7 @@ return 1
                 .take(6)
                 .collect::<Vec<_>>()
         );
-        assert_eq!(uri.scheme(), crate::declared::SCHEME);
+        assert_eq!(uri.scheme(), declared::SCHEME);
     }
 
     #[test]

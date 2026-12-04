@@ -9,6 +9,8 @@ use duka_macros::duka_builtin;
 use serde_json::{Map, Value, to_value};
 
 use crate::errors::DukaRuntimeError;
+#[cfg(feature = "json")]
+use crate::value::RuntimeDukaTable;
 use crate::value::{DukaClosure, DukaProto, RuntimeValue, UpValue};
 use crate::vm::coroutine::{CoState, NativeApi, VmGlobals, VmGlobalsHandle};
 
@@ -286,14 +288,14 @@ pub fn json_to_runtime(
         }
         Value::String(s) => RuntimeValue::from_string(h, s.clone()),
         Value::Array(arr) => {
-            let mut table = crate::value::RuntimeDukaTable::new(arr.len());
+            let mut table = RuntimeDukaTable::new(arr.len());
             for (i, item) in arr.iter().enumerate() {
                 table.array_set(i, json_to_runtime(h, item)?);
             }
             RuntimeValue::Table(h.alloc(duka_gc::GcCell::new(table)))
         }
         Value::Object(map) => {
-            let mut table = crate::value::RuntimeDukaTable::new(map.len());
+            let mut table = RuntimeDukaTable::new(map.len());
             for (k, v) in map {
                 table.set(
                     RuntimeValue::from_string(h, k.clone()),

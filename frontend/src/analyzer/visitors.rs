@@ -1,4 +1,5 @@
 use super::AnalyzerData;
+use crate::analyzer::objects::is_metamethod_name;
 use crate::analyzer::{VisitMut, Visitor, VisitorMut};
 use crate::parser::ast::{
     AttrData, AttrTypedName, BangDoNode, Block, DestructingTableTerm, DestructingTerm,
@@ -1197,25 +1198,46 @@ transformer! {
     }
 }
 
+fn type_name_eq(target: Expr, name: &str) -> NodeKind {
+    let span = target.1;
+    NodeKind::Binary(
+        boxed!(
+            span * NodeKind::Call(
+                boxed!(access!(
+                    boxed!(Path::Base((ctype::TYPEOF.to_owned(), span))),
+                    span
+                )),
+                [target].into(),
+            )
+        ),
+        boxed!(literal!(ConstValue::String(name.as_bytes().into()), span)),
+        BinOp::Equal,
+    )
+}
+
 // Convert type to `typeof() == ...`
 fn type_to_checker(ty: Type, target: Expr) -> NodeKind {
     let span = target.1;
-    fn type_name_eq(target: Expr, name: &str) -> NodeKind {
-        let span = target.1;
-        NodeKind::Binary(
-            boxed!(
-                span * NodeKind::Call(
-                    boxed!(access!(
-                        boxed!(Path::Base((ctype::TYPEOF.to_owned(), span))),
-                        span
-                    )),
-                    [target].into(),
-                )
-            ),
-            boxed!(literal!(ConstValue::String(name.as_bytes().into()), span)),
-            BinOp::Equal,
-        )
+    // A bare `nil` is its own test; there is no non-nil core to read.
+    if matches!(ty.kind, TypeKind::Nil) {
+        return type_name_eq(target, ctype::NIL);
     }
+    // `T?` adds nil to the values the test accepts. The modifier is read here
+    // rather than in the kind match so a nilable union, and a union with a
+    // nilable member, both end up as one `... or typeof(x) == "nil"` test.
+    let nilable = ty.is_nilable();
+    let (core, _) = ty.strip_nilability();
+    let test = type_to_checker_kind(core, target.clone());
+    if nilable {
+        let nil_test = type_name_eq(target, ctype::NIL);
+        ((span * test) | (span * nil_test)).0
+    } else {
+        test
+    }
+}
+
+fn type_to_checker_kind(ty: Type, target: Expr) -> NodeKind {
+    let span = target.1;
     match &(ty).kind {
         // a label or a promise is not in the value, so the runtime name is the
         // one the value underneath carries
@@ -1249,13 +1271,15 @@ fn type_to_checker(ty: Type, target: Expr) -> NodeKind {
             type_name_eq(target, ctype::TAB)
         }
         TypeKind::Function(_) => type_name_eq(target, ctype::FUN),
+        // a record is stored as a table and a fixed tuple as an array: the
+        // shape is all the runtime can answer, fields and elements are not
+        // carried in the value's kind
+        TypeKind::Record(..) => type_name_eq(target, ctype::TAB),
+        TypeKind::Tuple(_, _) => type_name_eq(target, ctype::ARR),
         // 以下类型均不支持具体值比较
-        TypeKind::Param(_)
-        | TypeKind::Var(_)
-        | TypeKind::Record(..)
-        | TypeKind::Tuple(_, _)
-        | TypeKind::Recursive(_)
-        | TypeKind::Ext(_) => NodeKind::Literal(ConstValue::Bool(true)),
+        TypeKind::Param(_) | TypeKind::Var(_) | TypeKind::Recursive(_) | TypeKind::Ext(_) => {
+            NodeKind::Literal(ConstValue::Bool(true))
+        }
         TypeKind::Literal(lv) => NodeKind::Binary(
             //字面量类型则相当于与常量比较
             boxed!(target.clone()),
@@ -2364,7 +2388,7 @@ impl DesugarTransformer {
             let mut i = 0;
             while i < static_methods.len() {
                 let name = &static_methods[i].0.0;
-                if name == csugar::INIT_FUNC || crate::analyzer::objects::is_metamethod_name(name) {
+                if name == csugar::INIT_FUNC || is_metamethod_name(name) {
                     let func = static_methods.remove(i);
                     methods.push(func);
                 } else {

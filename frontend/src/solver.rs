@@ -647,11 +647,21 @@ impl Solution {
     /// answering it would make every check that reads the result pass.
     pub fn substitute(&self, ty: &Type) -> Type {
         if let TypeKind::Param(name) = &ty.kind {
-            return self
-                .bindings
-                .get(name)
-                .cloned()
-                .unwrap_or_else(|| ty.clone());
+            let Some(mut out) = self.bindings.get(name).cloned() else {
+                return ty.clone();
+            };
+            // The variable is the core; the modifiers around it are still the
+            // signature's own. `C?` solved to `int` is `int?`, not `int`.
+            if let Some(n) = ty.modifiers.nilability {
+                out.modifiers.nilability = Some(n);
+            }
+            if let Some(i) = ty.modifiers.immutability {
+                out.modifiers.immutability = Some(i);
+            }
+            for mark in &ty.modifiers.marks {
+                out.modifiers.push_mark(mark.clone());
+            }
+            return out;
         }
         let kind = match &ty.kind {
             TypeKind::Array(Some(inner)) => TypeKind::Array(Some(Box::new(self.substitute(inner)))),
@@ -753,30 +763,10 @@ impl Solution {
 }
 
 /// `int | nil` substituted into `T | nil` must not produce a nested union,
-/// `accepts` compares unions member by member
+/// `accepts` compares unions member by member. Folding through the shared
+/// rebuild also turns a substituted `nil` back into the nilability modifier.
 fn flatten(types: Vec<Type>) -> Type {
-    let mut flat: Vec<Type> = vec![];
-    for ty in types {
-        match &(ty).kind {
-            TypeKind::Union(members) => {
-                for member in members.clone().into_vec() {
-                    if !flat.contains(&member) {
-                        flat.push(member);
-                    }
-                }
-            }
-            other => {
-                let other = DukaType::new(other.clone());
-                if !flat.contains(&other) {
-                    flat.push(other);
-                }
-            }
-        }
-    }
-    match flat.len() {
-        1 => flat.pop().unwrap_or(Type::Any),
-        _ => Type::Union(flat.into()),
-    }
+    Type::from_union_kept(types)
 }
 
 #[cfg(test)]

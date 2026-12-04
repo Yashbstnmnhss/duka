@@ -15,6 +15,8 @@ use std::io::Cursor;
 use std::path::Path as SourcePath;
 use std::sync::Arc;
 
+use crate::analyzer::seed_enums;
+use crate::expander::BangExpanderRegistry;
 use crate::{
     analyzer::prelude::inject_all,
     analyzer::typechecker::ModuleValue,
@@ -133,15 +135,7 @@ pub fn build_module_types(
 ) -> ModuleBuild {
     let mut cache = ModuleBuildCache::default();
     build_module_types_cached(
-        entry,
-        entry_data,
-        config,
-        lexer_cfg,
-        parser_cfg,
-        provider,
-        &mut cache,
-        builtins,
-        type_ctx,
+        entry, entry_data, config, lexer_cfg, parser_cfg, provider, &mut cache, builtins, type_ctx,
     )
 }
 
@@ -376,7 +370,7 @@ fn collect_module(
     };
     // a dependency is parsed here too, so it has to be told the bang keywords
     // the same way the entry chunk is
-    let chunk = match crate::expander::BangExpanderRegistry::new()
+    let chunk = match BangExpanderRegistry::new()
         .names()
         .register_with(Parser::from_tokens(stream, parser_cfg.clone()))
         .parse_into_chunk()
@@ -398,7 +392,7 @@ fn collect_module(
         out: &mut enum_defs,
     });
     data.1.enum_defs = enum_defs.clone();
-    if let Err((kind, span, msg)) = crate::analyzer::seed_enums(&mut data.1, &enum_defs) {
+    if let Err((kind, span, msg)) = seed_enums(&mut data.1, &enum_defs) {
         errors.push(DukaSpannedError {
             kind: DukaSemanticError::from_attr_error(kind, msg).into(),
             span,
@@ -437,9 +431,12 @@ fn collect_module(
     let (typed, eval_errs) =
         TypeEval.analyze_with_provider(&chunk, (config.clone(), full), Some(provider));
     errors.extend(eval_errs);
-    let (data, type_errs, value) =
-        TypeChecker::with_type_context(type_ctx.clone())
-            .analyze_module(&chunk, typed, Some(provider), Some(&key));
+    let (data, type_errs, value) = TypeChecker::with_type_context(type_ctx.clone()).analyze_module(
+        &chunk,
+        typed,
+        Some(provider),
+        Some(&key),
+    );
     errors.extend(type_errs);
     let m = ModuleType {
         key: key.clone(),
@@ -1001,7 +998,9 @@ mod tests {
     use duka_shared::types::DukaParser;
     use std::collections::HashMap;
 
-    use crate::analyzer::{TypeBuiltinsContext, TypeChecker, TypeEval};
+    use crate::analyzer::{
+        TypeBuiltinsContext, TypeChecker, TypeEval, prelude::inject_type_prelude,
+    };
     use duka_shared::config::{DukaAnalyzerConfig, DukaLexerConfig, DukaParserConfig};
 
     struct TestProvider {
@@ -1091,7 +1090,7 @@ mod tests {
 
     #[test]
     fn type_prelude_parses() {
-        let errs = crate::analyzer::prelude::inject_type_prelude(&mut ScopeAnalysis::default());
+        let errs = inject_type_prelude(&mut ScopeAnalysis::default());
         assert!(errs.is_empty(), "{errs:?}");
     }
 

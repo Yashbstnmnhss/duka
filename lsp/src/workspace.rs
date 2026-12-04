@@ -25,7 +25,7 @@ use tower_lsp::lsp_types::{TextDocumentContentChangeEvent, Url};
 
 use crate::{
     compile::{self, DocAnalysis},
-    convert::LineIndex,
+    convert::{self, LineIndex},
 };
 
 /// The kao project a document belongs to.
@@ -250,7 +250,7 @@ impl Workspace {
                 self.revision += 1;
                 let mut text = (*doc.text).clone();
                 for change in changes {
-                    crate::convert::apply_change(&mut text, change);
+                    convert::apply_change(&mut text, change);
                 }
                 let old_text = doc
                     .parse_cache_text
@@ -270,7 +270,7 @@ impl Workspace {
                 self.revision += 1;
                 let mut text = String::new();
                 for change in changes {
-                    crate::convert::apply_change(&mut text, change);
+                    convert::apply_change(&mut text, change);
                 }
                 let mut doc = Document::new(Arc::new(text), version, self.revision);
                 doc.edit_at_char = Some(0);
@@ -800,9 +800,7 @@ mod tests {
             .errors
             .iter()
             .filter(|e| matches!(&e.source_info().name, SourceName::File(..)))
-            .filter(|e| {
-                crate::convert::error_uri(e, &entry) != Url::from_file_path(&entry_path).unwrap()
-            })
+            .filter(|e| convert::error_uri(e, &entry) != Url::from_file_path(&entry_path).unwrap())
             .collect();
         assert!(
             !foreign.is_empty(),

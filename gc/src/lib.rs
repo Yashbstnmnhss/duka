@@ -5,7 +5,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use crate::header::GcColor;
+use crate::header::{GcColor, drop_box};
 use crate::{
     header::GcHeader,
     page::{Page, SIZE_CLASSES, size_class_index},
@@ -363,7 +363,7 @@ impl Heap {
             obj: ptr,
             layout,
             type_id: TypeId::of::<T>(),
-            destructor: crate::header::drop_box::<T>,
+            destructor: drop_box::<T>,
         });
         self.total_objects += 1;
 

@@ -21,7 +21,10 @@ use tower_lsp::lsp_types::{
     SemanticToken, TextDocumentContentChangeEvent, Url,
 };
 
-use crate::roles::{Role, is_metamethod};
+use crate::{
+    hover::Card,
+    roles::{Role, is_metamethod},
+};
 
 pub const SEMANTIC_FUNCTION: u32 = 0;
 pub const SEMANTIC_VARIABLE: u32 = 1;
@@ -238,7 +241,7 @@ pub fn to_hover(text: &str, token: &Token, symbol: Option<&Symbol>) -> Hover {
             };
             MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: crate::hover::Card::new().signature(signature).render(),
+                value: Card::new().signature(signature).render(),
             }
         }
         _ => MarkupContent {
@@ -290,8 +293,7 @@ pub fn member_hover(
     } else {
         "field"
     };
-    let mut card =
-        crate::hover::Card::new().signature(format!("({tag}) {container}.{name}: {detail}"));
+    let mut card = Card::new().signature(format!("({tag}) {container}.{name}: {detail}"));
     if declared {
         card = card.prose(DECLARED_NOTE);
     }
@@ -304,7 +306,7 @@ pub fn to_table_key_hover(index: &LineIndex, text: &str, token: &Token) -> Optio
     let (kind, span) = token;
     let name = ident_text(kind)?;
     let source = index.slice(text, index.range(text, *span));
-    let card = crate::hover::Card::new()
+    let card = Card::new()
         .signature(source)
         .prose(format!("`(table key) {name}`"))
         .prose("Field of the table literal.");
@@ -312,7 +314,7 @@ pub fn to_table_key_hover(index: &LineIndex, text: &str, token: &Token) -> Optio
 }
 
 /// A hover card with the range of the token it describes.
-fn hover_of(text: &str, token: &Token, card: crate::hover::Card) -> Hover {
+fn hover_of(text: &str, token: &Token, card: Card) -> Hover {
     Hover {
         contents: HoverContents::Markup(MarkupContent {
             kind: MarkupKind::Markdown,
@@ -350,7 +352,7 @@ pub fn to_param_hover(text: &str, token: &Token, ty: Option<&str>) -> Hover {
         Some(ty) => format!("(param) {name}: {ty}"),
         None => format!("(param) {name}"),
     };
-    hover_of(text, token, crate::hover::Card::new().signature(signature))
+    hover_of(text, token, Card::new().signature(signature))
 }
 
 pub fn ident_text(kind: &TokenKind) -> Option<&str> {
@@ -366,7 +368,7 @@ pub fn to_vararg_hover(text: &str, token: &Token) -> Option<Hover> {
     if !matches!(kind, TokenKind::Dots) {
         return None;
     }
-    let card = crate::hover::Card::new()
+    let card = Card::new()
         .signature("...")
         .prose("`vararg`")
         .prose("Collects every remaining argument into a list. In a parameter list it declares the rest parameter.");
@@ -430,7 +432,7 @@ pub fn to_literal_hover(index: &LineIndex, text: &str, token: &Token) -> Option<
         _ => return None,
     };
 
-    let mut card = crate::hover::Card::new()
+    let mut card = Card::new()
         .signature(source)
         .prose(format!("`{type_name}`"))
         .bullets(details);
@@ -449,7 +451,7 @@ pub fn to_method_hover(
     let name = method.name.clone();
     let sig = format!("{}", Type::Function(Some(method.sig.clone())));
     let tail = sig.strip_prefix("function").unwrap_or(&sig);
-    let card = crate::hover::Card::new().signature(format!(
+    let card = Card::new().signature(format!(
         "(method) {}{}{}{}",
         type_name,
         if is_static { "." } else { ":" },

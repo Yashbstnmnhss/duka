@@ -9,6 +9,8 @@ use duka_shared::effects::EffectSet;
 use duka_shared::{config::DukaParsingConfig, constants::SOURCE_SUFFIX};
 use serde::{Deserialize, Serialize};
 
+use crate::semver::VersionReq;
+
 pub const KAO_FILE: &str = "kao.toml";
 /// The language edition a new project starts on. It is not the package
 /// version: an edition names the language a file is read with.
@@ -143,7 +145,7 @@ impl<'de> Deserialize<'de> for Dependency {
                         "`version` cannot be combined with `tag` or `branch`",
                     ));
                 }
-                crate::semver::VersionReq::parse(v).map_err(serde::de::Error::custom)?;
+                VersionReq::parse(v).map_err(serde::de::Error::custom)?;
             }
             Ok(Dependency {
                 source: DependencySource::Git {

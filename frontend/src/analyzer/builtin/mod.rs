@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use crate::analyzer::EnumType;
 use crate::analyzer::builtin::arg::{TypeResult, get_str, plain, string_arg};
+use crate::analyzer::eval::compose_contributions;
 use crate::analyzer::modules::ModuleMap;
 use crate::analyzer::objects::ObjectType;
 use crate::analyzer::tyval::{TypeClosure, TypeLeaf, TypeValue, TypeValueExt, has_typefn_value};
@@ -165,9 +166,7 @@ impl<'a> TypeNativeApi<'a> {
     }
 }
 
-/// 类型上下文的 builtin 注册表，对应 backend 的 `VMContext`：每个分析持有
-/// 一个实例，不再有进程级的可变全局表。`values` 是求值用的类型值，`decls`
-/// 是把名字声明进类型命名空间用的元数据（内建模块树或用户登记的条目）。
+/// 类型上下文的 builtin 注册表
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TypeBuiltinsContext {
     values: HashMap<Box<str>, TypeValue>,
@@ -780,7 +779,7 @@ duka_builtin_type_def! {
         #[duka_builtin(doc = "A if it answers, otherwise B -- one of the two, whichever answers", params(A: type, B: type), env)]
         fn Any(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
             if let Some(marks) = __env.marks {
-                crate::analyzer::eval::compose_contributions(__env.contributed, "Any", &v, marks);
+                compose_contributions(__env.contributed, "Any", &v, marks);
             }
             let mut v = v.into_iter();
             let a = v.next().expect("Checked").to_type();
@@ -804,7 +803,7 @@ duka_builtin_type_def! {
         #[duka_builtin(doc = "Narrow A when both answer -- either side may be the one that narrowed", params(A: type, B: type), env)]
         fn All(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
             if let Some(marks) = __env.marks {
-                crate::analyzer::eval::compose_contributions(__env.contributed, "All", &v, marks);
+                compose_contributions(__env.contributed, "All", &v, marks);
             }
             let mut v = v.into_iter();
             let a = v.next().expect("Checked").to_type();
@@ -840,7 +839,7 @@ duka_builtin_type_def! {
         #[duka_builtin(doc = "Narrow A when C does not answer -- impossible once C does", params(A: type, C: type), env)]
         fn Not(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
             if let Some(marks) = __env.marks {
-                crate::analyzer::eval::compose_contributions(__env.contributed, "Not", &v, marks);
+                compose_contributions(__env.contributed, "Not", &v, marks);
             }
             let mut v = v.into_iter();
             let a = v.next().expect("Checked").to_type();
@@ -967,6 +966,7 @@ pub use self::TYPE_MODULE_META as TYPE_BUILTINS_META;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyzer::ScopeAnalysis;
     use crate::analyzer::tyval::{TypeClosure, TypeLeaf, tv};
     use duka_shared::docs::MetaItemInfo;
     use std::cell::RefCell;
@@ -1062,7 +1062,7 @@ mod tests {
             TypeFunctionBuiltin::Plain(|_| plain(tv!(Type::Int))),
         );
 
-        let mut analysis = crate::analyzer::ScopeAnalysis::default();
+        let mut analysis = ScopeAnalysis::default();
         inject_type_builtins(&mut analysis, &Default::default(), &ctx);
 
         assert!(analysis.symbols.lookup_anywhere("MyConst").is_some());
@@ -1091,7 +1091,7 @@ mod tests {
             &[],
             TypeFunctionBuiltin::Plain(|_| plain(tv!(Type::Bool))),
         );
-        let mut analysis = crate::analyzer::ScopeAnalysis::default();
+        let mut analysis = ScopeAnalysis::default();
         inject_type_builtins(&mut analysis, &Default::default(), &ctx);
 
         let value = analysis.type_values.get("Elem").expect("declared");
@@ -1104,9 +1104,7 @@ mod tests {
         let contributed = Rc::new(RefCell::new(Vec::new()));
         let mut provided = Vec::new();
         let mut env = TypeNativeApi::new(&contributed, &mut provided, None, &[], &[], None);
-        let (result, _) = func
-            .call(&mut env, [tv(Type::Int)].into())
-            .expect("call");
+        let (result, _) = func.call(&mut env, [tv(Type::Int)].into()).expect("call");
         assert_eq!(result.to_type(), Type::Bool);
     }
 
@@ -1289,11 +1287,8 @@ mod tests {
         );
 
         let meets = |policy: Vec<(ConstValue, Box<Type>)>| {
-            apply_effects(
-                "Has",
-                [held.clone(), Type::TypeTable(policy, None)].into(),
-            )
-            .expect("policy checked")
+            apply_effects("Has", [held.clone(), Type::TypeTable(policy, None)].into())
+                .expect("policy checked")
         };
         assert_eq!(
             meets(vec![field("mutable", true)]),

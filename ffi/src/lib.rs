@@ -2,7 +2,7 @@ use libffi::low::CodePtr;
 use libloading::Library;
 
 use crate::{
-    bridge::{Layouts, Symbols, Value, read_c_value, write_c_value},
+    bridge::{EnumKind, Layouts, Symbols, Value, enum_kind, read_c_value, write_c_value},
     cdef::{CBaseType, CDecls, CType, FFIError, Sign},
     parser::parse_ffis,
 };
@@ -162,10 +162,10 @@ impl FFI {
                 CType::Ptr(_) | CType::Array(..) | CType::Function(_) => {
                     Value::Ptr(cif.call(fun, &arg_refs))
                 }
-                CType::Enum(e) => match crate::bridge::enum_kind(&e)? {
-                    crate::bridge::EnumKind::I32 => Value::Int(cif.call(fun, &arg_refs)),
-                    crate::bridge::EnumKind::U32 => Value::UInt(cif.call(fun, &arg_refs)),
-                    crate::bridge::EnumKind::Long => {
+                CType::Enum(e) => match enum_kind(&e)? {
+                    EnumKind::I32 => Value::Int(cif.call(fun, &arg_refs)),
+                    EnumKind::U32 => Value::UInt(cif.call(fun, &arg_refs)),
+                    EnumKind::Long => {
                         Value::Long(cif.call::<std::os::raw::c_long>(fun, &arg_refs) as i64)
                     }
                 },

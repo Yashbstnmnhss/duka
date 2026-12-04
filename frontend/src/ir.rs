@@ -1522,9 +1522,7 @@ impl IRGenerator {
                 let a = self.allocator.top();
                 let step_expr = match step {
                     Some(s) => *s,
-                    None => {
-                        crate::parser::ast::Node(NodeKind::Literal(ConstValue::Int(1)), var_span)
-                    }
+                    None => Node(NodeKind::Literal(ConstValue::Int(1)), var_span),
                 };
                 let ctl = self.do_consecutive_from(vec![*from, *limit, step_expr], a)?;
                 let mut control = self.take_many(ctl, 3)?;

@@ -6,7 +6,10 @@ use std::{
 use duka_macros::{Info, SpanMut, Visitor, VisitorMut, binops};
 use serde::{Deserialize, Serialize};
 
-use crate::lexer::token::{Token, TokenKind};
+use crate::{
+    analyzer::tcx,
+    lexer::token::{Token, TokenKind},
+};
 use crate::{
     analyzer::{Visit, VisitMut, Visitor, VisitorMut},
     lexer::span_mut::SpanMut,
@@ -499,7 +502,11 @@ pub enum DestructingTerm {
     /// A nested pattern that carries its own annotation and/or default:
     /// `{x, y}: T ?? d`. Kept apart from `Term` so the common case stays a
     /// plain pattern with no suffix.
-    Group(Box<Destructuring>, #[nonvisiting] Option<TypeDesc>, Option<Box<Expr>>),
+    Group(
+        Box<Destructuring>,
+        #[nonvisiting] Option<TypeDesc>,
+        Option<Box<Expr>>,
+    ),
 }
 impl Display for DestructingTerm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1235,13 +1242,20 @@ pub enum WhereClause {
         #[nonvisiting] Box<TypeDesc>,
         #[nonvisiting] Span,
     ),
-    /// `Sized(T)` -- a concept: a type-level expression read for its truth.
+    /// `require Sized(T)` -- a concept: a type-level expression read for its truth.
     ///
     /// The reading is Duka's own: `nil` and `false` fail and everything else
     /// answers, because a concept is written over types and almost no type is a
     /// boolean. A concept that cannot be decided yet is an obligation, not a
     /// failure.
-    Concept(Box<Expr>, #[nonvisiting] Span),
+    Require(Box<Expr>, #[nonvisiting] Span),
+    /// `match [A, B] = Addable(T)` -- a concept whose successful outputs are
+    /// bound by the pattern. A failed concept short-circuits the whole `where`.
+    Match(
+        #[nonvisiting] Destructuring,
+        #[nonvisiting] Box<Expr>,
+        #[nonvisiting] Span,
+    ),
     /// `type V = T` -- a type-level binding, whose right-hand side is an
     /// expression and may be anything one.
     ///
@@ -1259,7 +1273,8 @@ impl Display for WhereClause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             WhereClause::Bound((who, _), ty, _) => write!(f, "{who}: {ty}"),
-            WhereClause::Concept(..) => write!(f, "@concept"),
+            WhereClause::Require(..) => write!(f, "require @concept"),
+            WhereClause::Match(de, ..) => write!(f, "match {de}"),
             WhereClause::Bind(de, ty, _) => write!(f, "type {de} = {ty}"),
         }
     }
@@ -1761,7 +1776,8 @@ impl TypeDesc {
                     ..Default::default()
                 }
             })),
-            TypeDesc::NonNil(inner) | TypeDesc::Nilable(inner) => inner.as_type(),
+            TypeDesc::NonNil(inner) => inner.as_type().nonnilable(),
+            TypeDesc::Nilable(inner) => inner.as_type().nilable(),
             TypeDesc::Rec(inner) => Type::Rec(Box::new(inner.as_type())),
             TypeDesc::SelfType(_) => Type::Param(self_marker()),
             TypeDesc::Named(..)
@@ -1872,7 +1888,7 @@ impl Display for TypeDesc {
             // with operators goes through. That is what there being one shape buys:
             // `F(a)` and `F(a) + 1` read back the same way whether or not the
             // second one needed a parser of its own.
-            TypeDesc::Expr(expr) => write!(f, "{}", crate::analyzer::tcx::render(expr)),
+            TypeDesc::Expr(expr) => write!(f, "{}", tcx::render(expr)),
             TypeDesc::TypeOf(..) => write!(f, "typeof(...)"),
             TypeDesc::Array(inner) => match inner {
                 Some(inner) => write!(f, "[{inner}]"),

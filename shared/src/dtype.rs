@@ -13,6 +13,7 @@ use crate::{
     constants::{ckind, cpar, ctype},
     effects::EffectSet,
     errors::Span,
+    regex,
     types::{BinOp, Spanned, UnOp},
     utils::{MultiPeekable, MultiPeekableExtension},
     value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt},
@@ -30,6 +31,7 @@ impl<L: Display + PartialEq> Display for DukaType<L> {
                 TypeMark::Pattern(pred) => format!("{rendered} & {pred}"),
             };
         }
+
         if let Some(readonly) = self.modifiers.immutability {
             rendered = match readonly {
                 Immutability::Shallow => format!("readonly(shallow) {rendered}"),
@@ -37,6 +39,17 @@ impl<L: Display + PartialEq> Display for DukaType<L> {
                 Immutability::Mutable => format!("mutable {rendered}"),
             };
         }
+
+        if let Some(n) = self.modifiers.nilability {
+            if matches!(self.kind, TypeKind::Function(_) | TypeKind::Union(_)) {
+                rendered = format!("({rendered})")
+            }
+            match n {
+                Nilability::Nilable => rendered.push('?'),
+                Nilability::Nonnilable => rendered.push('!'),
+            }
+        }
+
         f.write_str(&rendered)
     }
 }
@@ -123,7 +136,6 @@ pub enum TypeMark {
 /// 类型的可空性, 即对nil的接纳程度
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Info)]
 pub enum Nilability {
-    Unknown,
     Nilable,
     Nonnilable,
 }
@@ -515,19 +527,33 @@ pub enum NoExt {}
 
 pub type Type = DukaType<NoExt>;
 
-impl DukaType<NoExt> {
+impl Type {
     pub fn accepts(&self, actual: &Self) -> bool {
         let expected_kind = DukaType {
             kind: self.kind.clone(),
             modifiers: TypeModifiers::default(),
         };
-        let actual_kind = DukaType {
-            kind: actual.kind.clone(),
-            modifiers: TypeModifiers::default(),
-        };
 
         if actual.kind == TypeKind::Unknown {
             return self.kind == TypeKind::Any && self.modifiers == TypeModifiers::default();
+        }
+
+        // Nilability is a modifier, so it is read off the type before the kind
+        // comparison: `T?` is `T` plus the promise that nil is also allowed. The
+        // core types carry neither the nil member nor the modifier, and the two
+        // flags say whether nil was one of the values each side could be.
+        let (expected_core, expected_nil) = self.strip_nilability();
+        let (actual_core, actual_nil) = actual.strip_nilability();
+
+        // A value that may be nil does not fit where nil is refused. `any` and
+        // `unknown` remain the escape hatches and are handled by the match below.
+        if actual_nil && !expected_nil && !matches!(self.kind, TypeKind::Any | TypeKind::Unknown) {
+            return false;
+        }
+
+        // The actual type was only nil: it fits exactly when nil is allowed.
+        if actual_core.kind == TypeKind::Never {
+            return expected_nil || matches!(self.kind, TypeKind::Any | TypeKind::Unknown);
         }
 
         for mark in &self.modifiers.marks {
@@ -579,14 +605,15 @@ impl DukaType<NoExt> {
             }
         }
 
-        match (&expected_kind.kind, &actual_kind.kind) {
-            (_, TypeKind::Union(actual_members)) => actual_members
-                .iter()
-                .all(|member| expected_kind.accepts(member)),
+        match (&expected_core.kind, &actual_core.kind) {
             (TypeKind::Any, _) => true,
             (TypeKind::Unknown, _) => true,
             (TypeKind::Never, _) => false,
             (_, TypeKind::Any | TypeKind::Never) => true,
+
+            (_, TypeKind::Union(actual_members)) => actual_members
+                .iter()
+                .all(|member| expected_core.accepts(member)),
             (TypeKind::Function(None), TypeKind::Function(_)) => true,
             (TypeKind::Function(Some(_)), TypeKind::Function(None)) => false,
             (TypeKind::Function(Some(expected)), TypeKind::Function(Some(actual))) => {
@@ -750,13 +777,13 @@ impl DukaType<NoExt> {
             ) => name.is_empty() || name == actual_name,
             (TypeKind::Union(expected), _) => expected
                 .iter()
-                .any(|candidate| candidate.accepts(&actual_kind)),
+                .any(|candidate| candidate.accepts(&actual_core)),
             (TypeKind::Recursive(expected), _) => rec_bisim(
                 expected,
-                &actual_kind,
+                &actual_core,
                 &mut std::collections::HashSet::new(),
             ),
-            _ => expected_kind == actual_kind,
+            _ => expected_core.kind == actual_core.kind,
         }
     }
 
@@ -778,7 +805,18 @@ pub fn to_vars(t: &Type, names: &[&str]) -> Type {
 }
 
 pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
-    if let Some(replaced) = f(t) {
+    if let Some(mut replaced) = f(t) {
+        // A replacement names the new core, not a new set of modifiers: `C?`
+        // becoming a variable is still nilable, and its marks stay attached.
+        if let Some(n) = t.modifiers.nilability {
+            replaced.modifiers.nilability = Some(n);
+        }
+        if let Some(i) = t.modifiers.immutability {
+            replaced.modifiers.immutability = Some(i);
+        }
+        for mark in &t.modifiers.marks {
+            replaced.modifiers.push_mark(mark.clone());
+        }
         return replaced;
     }
     let kind = match &t.kind {
@@ -1787,9 +1825,10 @@ impl TextPred {
             TextPred::Starts(part) => s.starts_with(&**part),
             TextPred::Ends(part) => s.ends_with(&**part),
             TextPred::Len(pred) => pred.contains(&(s.chars().count() as DukaInt)),
-            TextPred::Regex(source) => match crate::regex::compile(source) {
-                Ok(compiled) => crate::regex::match_str(&compiled, s)
-                    .is_some_and(|m| m.start == 0 && m.end == s.len()),
+            TextPred::Regex(source) => match regex::compile(source) {
+                Ok(compiled) => {
+                    regex::match_str(&compiled, s).is_some_and(|m| m.start == 0 && m.end == s.len())
+                }
                 Err(_) => false,
             },
             TextPred::And(items) => items.iter().all(|i| i.check(text)),
@@ -2246,12 +2285,14 @@ impl Display for TypeExpr {
 }
 
 /// A `where` clause stored on a function type, in a form builtins can read and
-/// rewrite. `Concept` holds a type-level expression as its data.
+/// rewrite. A `Require` is a concept that has to hold; a `Match` also binds the
+/// concept's successful outputs to a pattern.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FnWhere {
     Bound(Box<str>, TypeExpr),
     Bind(TypeDestructuring, TypeExpr),
-    Concept(TypeExpr),
+    Require(TypeExpr),
+    Match(TypeDestructuring, TypeExpr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2312,7 +2353,8 @@ impl Display for FnWhere {
         match self {
             FnWhere::Bound(name, ty) => write!(f, "{name}: {ty}"),
             FnWhere::Bind(names, ty) => write!(f, "type {names} = {ty}"),
-            FnWhere::Concept(e) => write!(f, "{e}"),
+            FnWhere::Require(e) => write!(f, "require {e}"),
+            FnWhere::Match(names, e) => write!(f, "match {names} = {e}"),
         }
     }
 }
@@ -3058,28 +3100,35 @@ impl Type {
             _ => return None,
         })
     }
-    /// Optional types are a union with `nil`, `nonnilable` strips every `nil`
-    /// member while `nilable` puts it back, `|` on two types builds a union
+    /// Nilability is a modifier, not a union member: `nilable` attaches `?`,
+    /// `nonnilable` attaches `!`, and `| nil` is the spelling that reaches
+    /// `nilable` rather than a union holding a nil member.
     ///
     /// ```
     /// use duka_shared::dtype::Type;
     ///
-    /// let maybe = Type::Int | Type::Nil;
-    /// assert_eq!(maybe.clone().nonnilable(), Type::Int);
-    /// assert_eq!(Type::Int.nilable(), maybe);
+    /// let maybe = Type::Int.nilable();
+    /// assert!(maybe.is_nilable());
+    /// assert!(!maybe.clone().nonnilable().is_nilable());
     /// assert_eq!(maybe.clone().nilable(), maybe); // already optional
+    /// assert_eq!(Type::Int | Type::Nil, maybe);
     ///
-    /// // nil was all there was, so the type collapses to `Any`
-    /// assert_eq!(Type::Nil.nonnilable(), Type::Any);
+    /// // nil stays nil: there is no non-nil value to fall back to
+    /// assert_eq!(Type::Nil.nonnilable(), Type::Nil);
     /// ```
-    pub fn nonnilable(self) -> Self {
+    pub fn nonnilable(mut self) -> Self {
+        if matches!(self.kind, TypeKind::Nil | TypeKind::Any | TypeKind::Never) {
+            return self;
+        }
+        self.modifiers.nilability = Some(Nilability::Nonnilable);
         self.into_vec_non_nil()
             .into_iter()
             .reduce(Type::bitor)
             .unwrap_or(Type::Any)
     }
     /// 展开为成员列表并去掉所有 nil(递归把嵌套 union 展平)
-    fn into_vec_non_nil(self) -> Vec<Type> {
+    fn into_vec_non_nil(mut self) -> Vec<Type> {
+        self.modifiers.nilability = Some(Nilability::Nonnilable);
         match self.kind {
             TypeKind::Nil => vec![],
             TypeKind::Union(ts) => ts
@@ -3090,10 +3139,41 @@ impl Type {
             _ => vec![self],
         }
     }
-    pub fn nilable(self) -> Self {
-        self | Type::Nil
+    pub fn nilable(mut self) -> Self {
+        if matches!(self.kind, TypeKind::Nil | TypeKind::Any | TypeKind::Never) {
+            self.modifiers.nilability = None;
+            return self;
+        }
+        self.modifiers.nilability = Some(Nilability::Nilable);
+        self
     }
-    pub fn is_var_arg(&self) -> bool {
+
+    pub fn is_nilable(&self) -> bool {
+        match &self.kind {
+            TypeKind::Nil => true,
+            TypeKind::Union(members) => {
+                matches!(self.modifiers.nilability, Some(Nilability::Nilable))
+                    || members.iter().any(Type::is_nilable)
+            }
+            _ => matches!(self.modifiers.nilability, Some(Nilability::Nilable)),
+        }
+    }
+
+    /// The type with nil folded out, and whether nil was one of its values.
+    ///
+    /// Nilability is a modifier, but a union may still hold a member that is
+    /// nilable (or a bare `nil`, from an older spelling). This is the single
+    /// place that reads all of those as the two-part answer the rest of the
+    /// code wants: what is left when nil is not one of the values, and whether
+    /// nil was allowed at all.
+    pub fn strip_nilability(&self) -> (Type, bool) {
+        let mut members = Vec::new();
+        let mut nil = false;
+        flatten_union_into(self.clone(), &mut members, &mut nil);
+        (rebuild_members(members), nil)
+    }
+
+    pub fn has_var_arg(&self) -> bool {
         match &self.kind {
             TypeKind::Function(Some(ft)) => ft.return_var_arg.is_some(),
             _ => false,
@@ -3123,6 +3203,13 @@ impl Type {
     /// compile-time constant (so `local f: Flag = "read"` works while a
     /// runtime string value is rejected).
     pub fn accepts_value(&self, actual: &Type, cv: Option<&ConstValue>) -> bool {
+        if !self.is_nilable()
+            && !matches!(self.kind, TypeKind::Any | TypeKind::Unknown)
+            && (matches!(cv, Some(ConstValue::Nil)) || actual.is_nilable())
+        {
+            return false;
+        }
+
         if let Some(pred) = self.pattern_pred() {
             let mut base = self.clone();
             base.modifiers
@@ -3153,6 +3240,7 @@ impl Type {
                 },
             };
         }
+
         if let Some(label) = self.modifiers.marks.iter().find_map(|mark| match mark {
             TypeMark::Brand(label) => Some(label),
             _ => None,
@@ -3191,6 +3279,9 @@ impl Type {
 
         match &self.kind {
             TypeKind::Literal(lv) => match cv {
+                // `nil` against a literal is answered by nilability, not by the
+                // literal: the value is the absence, not `"x"`.
+                Some(ConstValue::Nil) => self.is_nilable(),
                 Some(cv) => lv == cv,
                 // A value whose type is this literal says as much as the value
                 // itself would, and a value can carry that type without being
@@ -3224,6 +3315,7 @@ impl BitAnd for Type {
         if self == rhs {
             return self;
         }
+
         match (self.kind, rhs.kind) {
             (TypeKind::Literal(ConstValue::Bool(b)), TypeKind::Literal(ConstValue::Bool(b2)))
                 if b != b2 =>
@@ -3261,43 +3353,74 @@ impl BitAnd for Type {
         }
     }
 }
-impl Type {
-    /// A union of the members that survived removing one.
-    ///
-    /// Removing the last member leaves nothing inhabited behind, which is what
-    /// `Never` already means everywhere else in `accepts`: `Never => false`.
-    /// Building `Type::Union([])` instead would be a union with no way to
-    /// satisfy it that is not spelled `Never`.
-    pub fn from_union_kept(kept: Vec<Type>) -> Type {
-        // the members were picked one at a time and a pick may itself be a union:
-        // a `T | nil` that solved to `X | nil` has to read as one nil, not two
-        let mut flat: Vec<Type> = vec![];
-        for ty in kept {
-            if let TypeKind::Union(us) = ty.kind {
-                for member in us {
-                    if !flat.contains(&member) {
-                        flat.push(member);
-                    }
+/// Flattens nested unions into one member list, folding `nil` into a flag.
+///
+/// A union member may itself be nilable, or a bare `nil` may still be written
+/// in a union built before nilability became a modifier. Either way the answer
+/// is one nil, carried by the flag rather than left as a member.
+fn flatten_union_into(ty: Type, flat: &mut Vec<Type>, nil: &mut bool) {
+    match ty.kind {
+        TypeKind::Nil => *nil = true,
+        TypeKind::Union(members) => {
+            if matches!(ty.modifiers.nilability, Some(Nilability::Nonnilable)) {
+                // an explicit `!` on a union takes nil out of every member
+                for member in members {
+                    let mut ignored = false;
+                    flatten_union_into(member, flat, &mut ignored);
                 }
-            } else if !flat.contains(&ty) {
-                flat.push(ty);
+            } else {
+                *nil |= matches!(ty.modifiers.nilability, Some(Nilability::Nilable));
+                for member in members {
+                    flatten_union_into(member, flat, nil);
+                }
             }
         }
-        let mut kept = flat.into_iter();
-        match (kept.next(), kept.next()) {
-            (None, _) => Type::Never,
-            // one member left is not a union of one, it is that member
-            (Some(only), None) => only,
-            (Some(first), Some(second)) => {
-                Type::Union([first, second].into_iter().chain(kept).collect())
+        _ => {
+            let nilable = matches!(ty.modifiers.nilability, Some(Nilability::Nilable));
+            let mut core = ty;
+            if nilable {
+                *nil = true;
+                core.modifiers.nilability = None;
+            }
+            if core.kind != TypeKind::Never && !flat.contains(&core) {
+                flat.push(core);
             }
         }
     }
+}
 
-    /// A tuple of the members that survived removing one.
-    ///
-    /// Unlike a union, an empty tuple is still inhabited -- it is the type of
-    /// the empty array -- so this does not collapse to `Never`.
+fn rebuild_members(mut members: Vec<Type>) -> Type {
+    let mut kept = members.drain(..);
+    match (kept.next(), kept.next()) {
+        (None, _) => Type::Never,
+        // one member left is not a union of one, it is that member
+        (Some(only), None) => only,
+        (Some(first), Some(second)) => {
+            Type::Union([first, second].into_iter().chain(kept).collect())
+        }
+    }
+}
+
+fn with_nil(core: Type, nil: bool) -> Type {
+    if !nil {
+        core
+    } else if core.kind == TypeKind::Never {
+        Type::Nil
+    } else {
+        core.nilable()
+    }
+}
+
+impl Type {
+    pub fn from_union_kept(kept: Vec<Type>) -> Type {
+        let mut flat: Vec<Type> = vec![];
+        let mut nil = false;
+        for ty in kept {
+            flatten_union_into(ty, &mut flat, &mut nil);
+        }
+        with_nil(rebuild_members(flat), nil)
+    }
+
     pub fn from_tuple_kept(kept: Vec<Type>) -> Type {
         Type::TypeTuple(kept, None)
     }
@@ -3307,9 +3430,20 @@ impl Type {
 impl BitOr for Type {
     type Output = Type;
     fn bitor(self, rhs: Self) -> Self::Output {
-        match (self.kind.clone(), rhs.kind.clone()) {
-            (TypeKind::Never, _) => rhs,
-            (_, TypeKind::Never) => self,
+        if self == rhs {
+            return self;
+        }
+
+        // `|` builds the union of the non-nil parts and remembers whether
+        // either side allowed nil, so `T | nil` becomes `T?` instead of a union
+        // carrying a nil member.
+        let nil = self.is_nilable() || rhs.is_nilable();
+        let left = self.strip_nilability().0;
+        let right = rhs.strip_nilability().0;
+
+        let core = match (left.kind.clone(), right.kind.clone()) {
+            (TypeKind::Never, _) => right,
+            (_, TypeKind::Never) => left,
             (TypeKind::Record(..), TypeKind::Table(None, None, m))
             | (TypeKind::Table(None, None, m), TypeKind::Record(..)) => Type::Table(None, None, m),
             (TypeKind::Record(..), TypeKind::Table(k, None, m))
@@ -3320,32 +3454,25 @@ impl BitOr for Type {
             }
             (TypeKind::Any, _) | (_, TypeKind::Any) => Type::Any,
             (TypeKind::Union(a), TypeKind::Union(b)) => {
-                let mut vec = a.into_vec();
-                for bi in b {
-                    if !vec.contains(&bi) {
-                        vec.push(bi);
-                    }
-                }
-                Type::Union(vec.into_boxed_slice())
+                Type::from_union_kept(a.into_vec().into_iter().chain(b).collect())
             }
-            (TypeKind::Union(a), _) => {
-                let mut vec = a.into_vec();
-                if !vec.contains(&rhs) {
-                    vec.push(rhs);
-                }
-                Type::Union(vec.into_boxed_slice())
-            }
+            (TypeKind::Union(a), _) => Type::from_union_kept(
+                a.into_vec()
+                    .into_iter()
+                    .chain(std::iter::once(right))
+                    .collect(),
+            ),
             (TypeKind::Float, TypeKind::Int) | (TypeKind::Int, TypeKind::Float) => Type::Float,
-            _ if self == rhs => self,
             (TypeKind::Literal(ConstValue::Bool(a)), TypeKind::Literal(ConstValue::Bool(b)))
                 if a != b =>
             {
                 Type::Bool
             }
-            _ if self.accepts(&rhs) && folds_into(&self, &rhs) => self,
-            _ if rhs.accepts(&self) && folds_into(&rhs, &self) => rhs,
-            _ => Type::Union([self, rhs].into()),
-        }
+            _ if left.accepts(&right) && folds_into(&left, &right) => left,
+            _ if right.accepts(&left) && folds_into(&right, &left) => right,
+            _ => Type::from_union_kept(vec![left, right]),
+        };
+        with_nil(core, nil)
     }
 }
 
@@ -4030,7 +4157,7 @@ mod tests {
         );
         assert_eq!(
             (brand(Type::Int, "len") | Type::Nil).to_string(),
-            "(int ::len::)?"
+            "int ::len::?"
         );
     }
 

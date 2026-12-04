@@ -32,7 +32,7 @@ use crate::{
         ast::{
             Attr, AttrName, BangCollectedSource, BangDoNode, DestructingTableTerm, DestructingTerm,
             Destructuring, ExprOrStmt, TypeField, TypeOp, TypeParam, TypeParamBehavior,
-            TypeParamMode, WhereClause, get_typeop_info, type_access, type_application,
+            TypeParamMode, WhereClause, get_typeop_info, path_of, type_access, type_application,
         },
         bang::{BangExprHandler, BangHandler, BangHandlers, BangStmtHandler, ParserAPI},
     },
@@ -3605,6 +3605,33 @@ impl Parser<Token> {
     }
 
     fn where_clause(&mut self) -> Result<WhereClause, DukaSpannedError> {
+        // `require` stays an identifier in the lexer: the runtime has a
+        // `require` function. It is a keyword only where a `where` starts.
+        if matches!(&self.peek_token(0)?.0, TokenKind::Ident(name) if name == "require") {
+            self.next_token()?;
+            let start = self.current_span;
+            let concept = self.concept_expr()?;
+            let end = self.current_span;
+            return Ok(WhereClause::Require(Box::new(concept), start + end));
+        }
+        if self.then(TokenKind::Match)? {
+            let start = self.current_span;
+            let pattern = match self.destruct_term()? {
+                DestructingTerm::Bind(name, _, _) => Destructuring::Name(name, None),
+                DestructingTerm::Term(d) => d,
+                DestructingTerm::Group(d, _, _) => *d,
+                DestructingTerm::Ignored(..) | DestructingTerm::Rest(..) => {
+                    return Err(self.err(DukaParserError::UnexpectedToken {
+                        got: "_".into(),
+                        expected: "a type name, or a pattern of [ ] and { }".into(),
+                    }));
+                }
+            };
+            self.must_token(TokenKind::Assign)?;
+            let value = self.concept_expr()?;
+            let end = self.current_span;
+            return Ok(WhereClause::Match(pattern, Box::new(value), start + end));
+        }
         if self.then(TokenKind::Type)? {
             let start = self.current_span;
             let names = match self.destruct_term()? {
@@ -3638,7 +3665,7 @@ impl Parser<Token> {
         }
         let concept = self.concept_expr()?;
         let end = self.current_span;
-        Ok(WhereClause::Concept(Box::new(concept), start + end))
+        Ok(WhereClause::Require(Box::new(concept), start + end))
     }
 
     /// The right-hand side of a bound or a binding.
@@ -4678,7 +4705,7 @@ impl Parser<Token> {
                 unreachable!("`named` said so")
             };
             let name = String::from_utf8_lossy(&name).into_owned();
-            let base = crate::parser::ast::path_of(base, span);
+            let base = path_of(base, span);
             let path = Path::Chain(
                 Box::new(Path::Chain(Box::new(base), PathSuffix::Dot((name, span)))),
                 PathSuffix::TypeArgs(args.into(), span),

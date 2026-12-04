@@ -20,6 +20,8 @@ use duka_lib::duka_shared::dtype::FunctionType;
 use duka_lib::duka_shared::dtype::{Type, TypeKind};
 use duka_lib::duka_shared::effects::{Effect, EffectSet};
 
+use crate::hover::Card;
+
 /// What a hover shows, independent of where the documentation came from.
 pub struct DocView<'a> {
     /// The name it is written under, which is what a completion item is labelled
@@ -41,7 +43,7 @@ pub struct DocView<'a> {
 
 impl DocView<'_> {
     pub fn render(&self) -> String {
-        let mut card = crate::hover::Card::new();
+        let mut card = Card::new();
         if let Some(signature) = &self.signature {
             card = card.signature(signature.clone());
         }

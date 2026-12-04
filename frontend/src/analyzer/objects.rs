@@ -198,7 +198,7 @@ fn where_entails(have: Option<&FnDecl>, want: Option<&FnDecl>) -> bool {
 fn clause_entails(have: &FnWhere, want: &FnWhere) -> bool {
     match (have, want) {
         (FnWhere::Bound(hn, hb), FnWhere::Bound(wn, wb)) => hn == wn && wb == hb,
-        (FnWhere::Concept(he), FnWhere::Concept(we)) => he == we,
+        (FnWhere::Require(he), FnWhere::Require(we)) => he == we,
         _ => have == want,
     }
 }
