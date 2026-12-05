@@ -24,7 +24,7 @@ impl<L: Display + PartialEq> Display for DukaType<L> {
         let mut rendered = render_type_kind(&self.kind);
         for mark in &self.modifiers.marks {
             rendered = match mark {
-                TypeMark::Brand(label) => format!("{rendered} {label}"),
+                TypeMark::Label(label) => format!("{rendered} {label}"),
                 // `any & P` is just `P`: the base adds no restriction, so the
                 // conjunction is noise in a hover or an error.
                 TypeMark::Pattern(pred) if rendered == ctype::ANY => format!("{rendered} {pred}"),
@@ -40,13 +40,14 @@ impl<L: Display + PartialEq> Display for DukaType<L> {
             };
         }
 
-        // `Nonnilable` is an override used inside the checker, not something a
-        // reader needs to see: a type without `?` already says it is non-nil.
-        if matches!(self.modifiers.nilability, Some(Nilability::Nilable)) {
+        if let Some(n) = self.modifiers.nilability {
             if matches!(self.kind, TypeKind::Function(_) | TypeKind::Union(_)) {
                 rendered = format!("({rendered})")
             }
-            rendered.push('?');
+            rendered.push(match n {
+                Nilability::Nilable => '?',
+                Nilability::Nonnilable => '!',
+            });
         }
 
         f.write_str(&rendered)
@@ -127,7 +128,7 @@ pub enum Immutability {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Info)]
 pub enum TypeMark {
     /// 类型标签: 包括普通标签和量纲标签
-    Brand(Label),
+    Label(Label),
     /// 精炼类型: where规定的具体谓词
     Pattern(Pred),
 }
@@ -148,28 +149,41 @@ pub enum Nilability {
 pub struct TypeModifiers {
     pub immutability: Option<Immutability>,
     pub nilability: Option<Nilability>,
-    pub marks: Vec<TypeMark>,
+    marks: Vec<TypeMark>,
 }
 
 impl TypeModifiers {
+    pub fn marks(&self) -> &[TypeMark] {
+        &self.marks
+    }
+    pub fn clear_labels(&mut self) {
+        self.marks.retain(|i| !matches!(i, TypeMark::Label(_)));
+    }
+    pub fn clear_patterns(&mut self) {
+        self.marks.retain(|i| !matches!(i, TypeMark::Pattern(_)));
+    }
+    pub fn remove_unit(&mut self) {
+        self.marks
+            .retain(|i| !matches!(i, TypeMark::Label(Label::Unit(_))))
+    }
     pub fn clear_nominal_marks(&mut self) {
         self.marks
-            .retain(|i| matches!(i, TypeMark::Pattern(_) | TypeMark::Brand(Label::Unit(_))));
+            .retain(|i| matches!(i, TypeMark::Pattern(_) | TypeMark::Label(Label::Unit(_))));
     }
     pub fn set_nominal_mark(&mut self, mark: impl Into<Box<str>>) {
         self.clear_nominal_marks();
         self.marks
-            .push(TypeMark::Brand(Label::Nominal(mark.into())))
+            .push(TypeMark::Label(Label::Nominal(Nominal(mark.into()))))
     }
     pub fn remove_nominal_mark(&mut self, who: &str) {
         self.marks
-            .retain(|i| !matches!(i, TypeMark::Brand(Label::Nominal(l)) if &**l == who));
+            .retain(|i| !matches!(i, TypeMark::Label(Label::Nominal(l)) if &*l.0 == who));
     }
     pub fn push_mark(&mut self, mark: TypeMark) {
         match &mark {
-            TypeMark::Brand(Label::Unit(_)) => {
+            TypeMark::Label(Label::Unit(_)) => {
                 self.marks
-                    .retain(|existing| !matches!(existing, TypeMark::Brand(Label::Unit(_))));
+                    .retain(|existing| !matches!(existing, TypeMark::Label(Label::Unit(_))));
             }
             _ => {}
         }
@@ -324,8 +338,8 @@ impl<L: Clone> DukaType<L> {
 
     #[inline(always)]
     #[allow(non_snake_case)]
-    pub const fn Rec(inner: Box<Self>) -> Self {
-        Self::new(TypeKind::Recursive(inner))
+    pub fn Rec(inner: Self) -> Self {
+        Self::new(TypeKind::Recursive(Box::new(inner)))
     }
 
     #[inline(always)]
@@ -336,8 +350,8 @@ impl<L: Clone> DukaType<L> {
 
     #[inline(always)]
     #[allow(non_snake_case)]
-    pub fn Modified(modified: Box<Self>) -> Self {
-        *modified
+    pub fn Modified(modified: Self) -> Self {
+        modified
     }
 
     #[inline(always)]
@@ -354,9 +368,10 @@ impl<L: Clone> DukaType<L> {
 
 impl DukaType<NoExt> {
     #[allow(non_snake_case)]
-    pub fn Brand(brand: Box<Brand>) -> Self {
-        let mut ty = brand.base.clone();
-        ty.modifiers.push_mark(TypeMark::Brand(brand.label.clone()));
+    pub fn WithLabel(with_label: TypeWithLabel) -> Self {
+        let mut ty = with_label.base.unwrap_or_default();
+        ty.modifiers
+            .push_mark(TypeMark::Label(with_label.label.clone()));
         ty
     }
 
@@ -405,9 +420,6 @@ pub enum Kind<L> {
     OfType(DukaType<L>),
     LiteralType(DukaType<L>),
     Shape(KindShape, Box<[Kind<L>]>),
-    /// A type family. Its signature is written in kinds, so a family can take
-    /// and return other families -- `(kind, ...) -> kind` rather than a plain
-    /// `FunctionType` whose slots are concrete types.
     TypeFn(Option<Box<FunctionKind<L>>>),
     Either(Box<[Kind<L>]>),
     #[default]
@@ -583,12 +595,12 @@ impl Type {
                         },
                     }
                 }
-                TypeMark::Brand(expected) => {
+                TypeMark::Label(expected) => {
                     if !actual
                         .modifiers
                         .marks
                         .iter()
-                        .any(|mark| matches!(mark, TypeMark::Brand(actual) if actual == expected))
+                        .any(|mark| matches!(mark, TypeMark::Label(actual) if actual == expected))
                     {
                         return false;
                     }
@@ -907,27 +919,35 @@ pub fn map_type(t: &Type, f: &mut impl FnMut(&Type) -> Option<Type>) -> Type {
 pub type ObjectId = usize;
 pub type EnumId = usize;
 
-/// A label a type carries. `base` is what the label sits on, so unwrapping one
-/// leaves the type that was written underneath it.
+/// A label a type carries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Brand {
-    pub base: Type,
+pub struct TypeWithLabel {
+    pub base: Option<Type>,
     pub label: Label,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Label {
     /// A dimension: a free abelian group over symbols, so `m * s` is `m·s`.
-    Unit(Units),
+    Unit(Unit),
     /// A name with no algebra behind it: `UserId * UserId` is an error.
-    Nominal(Box<str>),
+    Nominal(Nominal),
 }
 
 /// The exponent vector of a unit label, normalized: sorted by symbol, one entry
 /// per symbol, no zero exponents. The empty vector is dimensionless, which is
 /// the same type as carrying no label at all.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-pub struct Units(pub Box<[(Box<str>, i32)]>);
+pub struct Unit(pub Box<[(Box<str>, i32)]>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct Nominal(pub Box<str>);
+
+impl Display for Nominal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 impl<L: Clone> DukaType<L> {
     pub fn is_enum(&self) -> bool {
@@ -962,11 +982,35 @@ impl<L: Clone> DukaType<L> {
         }
     }
 
-    pub fn brand_mark(&self) -> Option<Label> {
+    /// The one unit label a type may carry. Nominal labels do not count, and
+    /// several of them can coexist with the unit.
+    pub fn unit_mark(&self) -> Option<Unit> {
         self.modifiers.marks.iter().find_map(|mark| match mark {
-            TypeMark::Brand(label) => Some(label.clone()),
+            TypeMark::Label(Label::Unit(unit)) => Some(unit.clone()),
             _ => None,
         })
+    }
+
+    /// Every nominal label, in declaration order. A type may carry several.
+    pub fn nominal_marks(&self) -> impl Iterator<Item = &Nominal> {
+        self.modifiers.marks.iter().filter_map(|mark| match mark {
+            TypeMark::Label(Label::Nominal(name)) => Some(name),
+            _ => None,
+        })
+    }
+
+    /// Every label a type carries, unit and nominal alike, in declaration
+    /// order. Reading or rebuilding the whole set is what keeps several
+    /// nominal labels from being dropped one at a time.
+    pub fn labels(&self) -> Vec<Label> {
+        self.modifiers
+            .marks
+            .iter()
+            .filter_map(|mark| match mark {
+                TypeMark::Label(label) => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn pattern_mark(&self) -> Option<Pred> {
@@ -1127,8 +1171,8 @@ impl Display for Pred {
             Pred::Num(num_pred) => write!(f, "{num_pred}"),
             Pred::Text(text_pred) => write!(f, "{text_pred}"),
             Pred::Quant(q, p) => match q {
-                Quant::ForAll => write!(f, "forall({p})"),
-                Quant::Exists => write!(f, "exists({p})"),
+                Quant::ForAll => write!(f, "∀({p})"),
+                Quant::Exists => write!(f, "∃({p})"),
             },
         }
     }
@@ -1905,7 +1949,7 @@ impl Pattern {
     }
 }
 
-impl Units {
+impl Unit {
     /// The label `m/s^2` writes. Symbols keep their spelling; only the
     /// exponents are ordered, so two spellings of one dimension compare equal.
     pub fn parse(source: &str) -> Result<Self, String> {
@@ -1920,12 +1964,12 @@ impl Units {
             }
 
             #[inline]
-            fn parse(mut self) -> Result<Units, String> {
+            fn parse(mut self) -> Result<Unit, String> {
                 let items = self.expr()?;
                 if self.next().is_some() {
                     return Err("Invalid input at the tail of unit".to_owned());
                 }
-                Ok(Units::normalized(items))
+                Ok(Unit::from_vec(items))
             }
             fn normalized(
                 base: &mut Vec<(Box<str>, i32)>,
@@ -2063,7 +2107,7 @@ impl Units {
         Parser::new(source).parse()
     }
 
-    pub fn normalized(mut items: Vec<(Box<str>, i32)>) -> Self {
+    pub fn from_vec(mut items: Vec<(Box<str>, i32)>) -> Self {
         items.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out: Vec<(Box<str>, i32)> = Vec::with_capacity(items.len());
         for (name, exp) in items {
@@ -2073,7 +2117,7 @@ impl Units {
             }
         }
         out.retain(|(_, exp)| *exp != 0);
-        Units(out.into_boxed_slice())
+        Unit(out.into_boxed_slice())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2083,17 +2127,17 @@ impl Units {
     pub fn mul(&self, other: &Self) -> Self {
         let mut items: Vec<(Box<str>, i32)> = self.0.to_vec();
         items.extend(other.0.iter().cloned());
-        Self::normalized(items)
+        Self::from_vec(items)
     }
 
     pub fn div(&self, other: &Self) -> Self {
         let mut items: Vec<(Box<str>, i32)> = self.0.to_vec();
         items.extend(other.0.iter().map(|(name, exp)| (name.clone(), -exp)));
-        Self::normalized(items)
+        Self::from_vec(items)
     }
 
     pub fn pow(&self, n: i32) -> Self {
-        Self::normalized(
+        Self::from_vec(
             self.0
                 .iter()
                 .map(|(name, exp)| (name.clone(), exp * n))
@@ -2111,7 +2155,7 @@ impl Display for Label {
     }
 }
 
-impl Display for Units {
+impl Display for Unit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.0.is_empty() {
             return write!(f, "1");
@@ -2373,6 +2417,7 @@ pub struct FnReturn {
     pub var_arg: bool,
     pub var_arg_bind: Option<Box<str>>,
     pub ensure: Option<TypeExpr>,
+    pub concept: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2464,7 +2509,7 @@ fn folds_into(wider: &Type, narrower: &Type) -> bool {
         .modifiers
         .marks
         .iter()
-        .any(|mark| matches!(mark, TypeMark::Brand(_) | TypeMark::Pattern(_)))
+        .any(|mark| matches!(mark, TypeMark::Label(_) | TypeMark::Pattern(_)))
     {
         return false;
     }
@@ -2944,7 +2989,7 @@ fn render_type_kind<L: Display + PartialEq>(kind: &TypeKind<L>) -> String {
                         .modifiers
                         .marks
                         .iter()
-                        .any(|mark| matches!(mark, TypeMark::Brand(_)))
+                        .any(|mark| matches!(mark, TypeMark::Label(_)))
                 {
                     format!("({item})")
                 } else {
@@ -3012,7 +3057,7 @@ impl Type {
         self.modifiers
             .marks
             .iter()
-            .any(|mark| matches!(mark, TypeMark::Brand(_)))
+            .any(|mark| matches!(mark, TypeMark::Label(_)))
     }
 
     /// The type a `rec` alias wraps, if this is one.
@@ -3025,15 +3070,6 @@ impl Type {
             TypeKind::Recursive(inner) => Some(inner),
             _ => None,
         }
-    }
-    #[inline]
-    pub fn brand(&self) -> Option<Brand> {
-        let label = self.brand_mark()?;
-        let mut base = self.clone();
-        base.modifiers
-            .marks
-            .retain(|mark| !matches!(mark, TypeMark::Brand(_)));
-        Some(Brand { base, label })
     }
     #[inline]
     pub fn pattern(&self) -> Option<Pattern> {
@@ -3241,15 +3277,15 @@ impl Type {
         }
 
         if let Some(label) = self.modifiers.marks.iter().find_map(|mark| match mark {
-            TypeMark::Brand(label) => Some(label),
+            TypeMark::Label(label) => Some(label),
             _ => None,
         }) {
             let mut base = self.clone();
             base.modifiers
                 .marks
-                .retain(|m| !matches!(m, TypeMark::Brand(_)));
+                .retain(|m| !matches!(m, TypeMark::Label(_)));
             let actual_label = actual.modifiers.marks.iter().find_map(|mark| match mark {
-                TypeMark::Brand(label) => Some(label),
+                TypeMark::Label(label) => Some(label),
                 _ => None,
             });
             return match actual_label {
@@ -3261,7 +3297,7 @@ impl Type {
                     actual_base
                         .modifiers
                         .marks
-                        .retain(|m| !matches!(m, TypeMark::Brand(_)));
+                        .retain(|m| !matches!(m, TypeMark::Label(_)));
                     base.accepts_value(&actual_base, cv)
                 }
                 None if actual.kind == TypeKind::Any => true,
@@ -3361,15 +3397,23 @@ fn flatten_union_into(ty: Type, flat: &mut Vec<Type>, nil: &mut bool) {
     match ty.kind {
         TypeKind::Nil => *nil = true,
         TypeKind::Union(members) => {
-            if matches!(ty.modifiers.nilability, Some(Nilability::Nonnilable)) {
-                // an explicit `!` on a union takes nil out of every member
-                for member in members {
+            // A label written on a union applies to every member: flattening
+            // must not silently drop it.
+            let marks = ty.modifiers.marks.clone();
+            let nonnilable = matches!(ty.modifiers.nilability, Some(Nilability::Nonnilable));
+            if !nonnilable {
+                *nil |= matches!(ty.modifiers.nilability, Some(Nilability::Nilable));
+            }
+            for member in members {
+                let mut member = member;
+                for mark in &marks {
+                    member.modifiers.push_mark(mark.clone());
+                }
+                if nonnilable {
+                    // an explicit `!` on a union takes nil out of every member
                     let mut ignored = false;
                     flatten_union_into(member, flat, &mut ignored);
-                }
-            } else {
-                *nil |= matches!(ty.modifiers.nilability, Some(Nilability::Nilable));
-                for member in members {
+                } else {
                     flatten_union_into(member, flat, nil);
                 }
             }
@@ -3638,10 +3682,14 @@ impl Constraint {
 #[cfg(test)]
 mod tests {
     use super::{
-        Brand, CmpOp, DukaType, FunctionType, Immutability, Label, NumPred, NumSet, Pattern, Pred,
-        TextPred, Type, TypeKind, TypeMark, TypeModifiers, TypeVar, TypeVarBehavior, Units,
+        CmpOp, DukaType, FunctionType, Immutability, Label, NumPred, NumSet, Pattern, Pred,
+        TextPred, Type, TypeKind, TypeMark, TypeModifiers, TypeVar, TypeVarBehavior, TypeWithLabel,
+        Unit,
     };
-    use crate::value::{ConstValue, DukaInt};
+    use crate::{
+        dtype::Nominal,
+        value::{ConstValue, DukaInt},
+    };
 
     #[test]
     fn function_generics_use_variance_and_are_alpha_equivalent() {
@@ -3760,7 +3808,7 @@ mod tests {
         let brand = |name: &str| {
             let mut ty = DukaType::new(TypeKind::Int);
             ty.modifiers
-                .push_mark(TypeMark::Brand(Label::Nominal(name.into())));
+                .push_mark(TypeMark::Label(Label::Nominal(Nominal(name.into()))));
             ty
         };
         assert!(!brand("meters").accepts(&brand("seconds")));
@@ -3774,15 +3822,15 @@ mod tests {
         let mut modified = DukaType::from_type(&Type::Int);
         modified
             .modifiers
-            .push_mark(TypeMark::Brand(Label::Nominal("user".into())));
+            .push_mark(TypeMark::Label(Label::Nominal(Nominal("user".into()))));
         modified
             .modifiers
-            .push_mark(TypeMark::Brand(Label::Nominal("key".into())));
-        modified.modifiers.push_mark(TypeMark::Brand(Label::Unit(
-            Units::parse("m").expect("unit"),
+            .push_mark(TypeMark::Label(Label::Nominal(Nominal("key".into()))));
+        modified.modifiers.push_mark(TypeMark::Label(Label::Unit(
+            Unit::parse("m").expect("unit"),
         )));
-        modified.modifiers.push_mark(TypeMark::Brand(Label::Unit(
-            Units::parse("s").expect("unit"),
+        modified.modifiers.push_mark(TypeMark::Label(Label::Unit(
+            Unit::parse("s").expect("unit"),
         )));
 
         assert_eq!(
@@ -3790,7 +3838,7 @@ mod tests {
                 .modifiers
                 .marks
                 .iter()
-                .filter(|mark| matches!(mark, TypeMark::Brand(Label::Unit(_))))
+                .filter(|mark| matches!(mark, TypeMark::Label(Label::Unit(_))))
                 .count(),
             1
         );
@@ -3799,7 +3847,7 @@ mod tests {
                 .modifiers
                 .marks
                 .iter()
-                .filter(|mark| matches!(mark, TypeMark::Brand(Label::Nominal(_))))
+                .filter(|mark| matches!(mark, TypeMark::Label(Label::Nominal(_))))
                 .count(),
             2
         );
@@ -4049,18 +4097,18 @@ mod tests {
         }
     }
 
-    fn brand(base: Type, label: &str) -> Type {
-        Type::Brand(Box::new(Brand {
-            base,
-            label: Label::Nominal(label.into()),
-        }))
+    fn with_label(base: Type, label: &str) -> Type {
+        Type::WithLabel(TypeWithLabel {
+            base: Some(base),
+            label: Label::Nominal(Nominal(label.into())),
+        })
     }
 
     fn unit(base: Type, units: &str) -> Type {
-        Type::Brand(Box::new(Brand {
-            base,
-            label: Label::Unit(Units::parse(units).unwrap()),
-        }))
+        Type::WithLabel(TypeWithLabel {
+            base: Some(base),
+            label: Label::Unit(Unit::parse(units).unwrap()),
+        })
     }
 
     fn pat(base: Type, pred: Pred) -> Type {
@@ -4069,14 +4117,14 @@ mod tests {
 
     #[test]
     fn a_label_is_a_subtype_of_what_it_labels() {
-        assert!(Type::Int.accepts(&brand(Type::Int, "len")));
-        assert!(!brand(Type::Int, "len").accepts(&Type::Int));
+        assert!(Type::Int.accepts(&with_label(Type::Int, "len")));
+        assert!(!with_label(Type::Int, "len").accepts(&Type::Int));
     }
 
     #[test]
     fn two_labels_do_not_stand_in_for_each_other() {
-        assert!(!brand(Type::Int, "len").accepts(&brand(Type::Int, "usd")));
-        assert!(brand(Type::Int, "len").accepts(&brand(Type::Int, "len")));
+        assert!(!with_label(Type::Int, "len").accepts(&with_label(Type::Int, "usd")));
+        assert!(with_label(Type::Int, "len").accepts(&with_label(Type::Int, "len")));
     }
 
     #[test]
@@ -4089,14 +4137,12 @@ mod tests {
 
     #[test]
     fn units_are_a_group_so_order_does_not_matter() {
-        assert_eq!(Units::parse("m*s").unwrap(), Units::parse("s*m").unwrap());
-        assert_eq!(Units::parse("m/m").unwrap(), Units::parse("").unwrap());
-        assert_eq!(Units::parse("m/1").unwrap(), Units::parse("m").unwrap());
+        assert_eq!(Unit::parse("m*s").unwrap(), Unit::parse("s*m").unwrap());
+        assert_eq!(Unit::parse("m/m").unwrap(), Unit::parse("").unwrap());
+        assert_eq!(Unit::parse("m/1").unwrap(), Unit::parse("m").unwrap());
         assert_eq!(
-            Units::parse("m")
-                .unwrap()
-                .div(&Units::parse("s^2").unwrap()),
-            Units::parse("m/s^2").unwrap()
+            Unit::parse("m").unwrap().div(&Unit::parse("s^2").unwrap()),
+            Unit::parse("m/s^2").unwrap()
         );
     }
 
@@ -4140,14 +4186,14 @@ mod tests {
 
     #[test]
     fn a_label_and_a_pattern_render_the_way_the_editor_shows_them() {
-        assert_eq!(brand(Type::Int, "len").to_string(), "int ::len::");
+        assert_eq!(with_label(Type::Int, "len").to_string(), "int ::len::");
         assert_eq!(unit(Type::Float, "m/s^2").to_string(), "float <m/s^2>");
         assert_eq!(
             pat(Type::Int, Pred::Int(NumPred::half_open(0, 65535))).to_string(),
             "int & ∈[0, 65535)"
         );
         assert_eq!(
-            brand(
+            with_label(
                 pat(Type::Int, Pred::Int(NumPred::half_open(0, 65535))),
                 "len"
             )
@@ -4155,7 +4201,7 @@ mod tests {
             "int & ∈[0, 65535) ::len::"
         );
         assert_eq!(
-            (brand(Type::Int, "len") | Type::Nil).to_string(),
+            (with_label(Type::Int, "len") | Type::Nil).to_string(),
             "int ::len::?"
         );
     }

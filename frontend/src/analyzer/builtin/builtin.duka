@@ -197,6 +197,4 @@ export type function Integral(T)
     end
 end
 
-export type function IsSubOf(A, B) = IsSubType(A, B)
-
 export type Unsigned = Patterns.GePat(int, 0)

@@ -190,7 +190,7 @@ fn add(
     doc = "Calculate the maximum value in given values (or table/array)",
     type_params(...T),
     params(vals: vararg<T>),
-    returns(Units.Same(T))
+    returns(Units.Keep(T))
 )]
 fn impl_max(
     sv: &mut CoState,
@@ -262,7 +262,7 @@ fn impl_max(
     doc = "Calculate the minimum value in given values (or table/array)",
     type_params(...T),
     params(vals: vararg<T>),
-    returns(Units.Same(T))
+    returns(Units.Keep(T))
 )]
 fn impl_min(
     sv: &mut CoState,
@@ -334,7 +334,7 @@ fn impl_min(
     doc = "Calculate sum for given values (or table/array)",
     type_params(...T),
     params(vals: vararg<T>),
-    returns(Units.Same(T))
+    returns(Units.Keep(T))
 )]
 fn impl_sum(
     sv: &mut CoState,

@@ -3,8 +3,8 @@ use std::{collections::HashMap, fmt::Display};
 use duka_shared::{
     constants::ctype,
     dtype::{
-        Brand, Constraint, DukaType, Kind, KindShape, NoExt, Pattern, Pred, Type, TypeKind,
-        TypeMark, TypeModifiers, Units,
+        Constraint, DukaType, Kind, KindShape, Label, NoExt, Nominal, Pattern, Pred, Type,
+        TypeKind, TypeMark, TypeModifiers, Unit,
     },
     types::{BinOp, UnOp},
     value::ConstValue,
@@ -88,10 +88,17 @@ impl TypeUserDataPayload for Pred {
         }))
     }
     fn binary(&self, op: BinOp, other: &TypeValue) -> Option<TypeValue> {
-        let rhs = as_pred(other)?;
+        // Attaching a predicate to a base does not need the other side to be a
+        // predicate; only the boolean operators combine two predicates.
+        if matches!(op, BinOp::BitAnd) {
+            let mut ty = other.clone();
+            ty.modifiers.push_mark(TypeMark::Pattern(self.clone()));
+            return Some(ty);
+        }
+        let rhs = as_pred(other)?.clone();
         let pred = match op {
-            BinOp::And => self.clone().and(rhs.clone()),
-            BinOp::Or => self.clone().or(rhs.clone()),
+            BinOp::And => self.clone().and(rhs),
+            BinOp::Or => self.clone().or(rhs),
             _ => return None,
         };
         Some(pred_value(pred))
@@ -101,16 +108,16 @@ impl TypeUserDataPayload for Pred {
     }
 }
 
-fn units_from(value: &TypeValue) -> Option<Units> {
+fn units_from(value: &TypeValue) -> Option<Unit> {
     if let TypeKind::Ext(TypeLeaf::UserData(d)) = &value.untag().kind
         && d.payload.type_name() == ctype::UNIT_UD
     {
-        return d.payload.as_any().downcast_ref::<Units>().cloned();
+        return d.payload.as_any().downcast_ref::<Unit>().cloned();
     }
     units_of(value).ok()
 }
 
-pub(crate) fn unit_table_type(units: &Units) -> Type {
+pub(crate) fn unit_table_type(units: &Unit) -> Type {
     Type::TypeTable(
         units
             .0
@@ -126,7 +133,7 @@ pub(crate) fn unit_table_type(units: &Units) -> Type {
     )
 }
 
-impl TypeUserDataPayload for Units {
+impl TypeUserDataPayload for Unit {
     fn type_name(&self) -> &'static str {
         ctype::UNIT_UD
     }
@@ -139,7 +146,7 @@ impl TypeUserDataPayload for Units {
     fn eq_box(&self, other: &dyn TypeUserDataPayload) -> bool {
         other
             .as_any()
-            .downcast_ref::<Units>()
+            .downcast_ref::<Unit>()
             .is_some_and(|u| u == self)
     }
     fn as_type(&self) -> Type {
@@ -150,8 +157,14 @@ impl TypeUserDataPayload for Units {
     }
     fn binary(&self, op: BinOp, other: &TypeValue) -> Option<TypeValue> {
         let result = match &(op) {
-            BinOp::Multiply => Units::mul(self, &units_from(other)?),
-            BinOp::Divide => Units::div(self, &units_from(other)?),
+            BinOp::BitAnd => {
+                let mut ty = other.clone();
+                ty.modifiers
+                    .push_mark(TypeMark::Label(Label::Unit(self.clone())));
+                return Some(ty);
+            }
+            BinOp::Multiply => Unit::mul(self, &units_from(other)?),
+            BinOp::Divide => Unit::div(self, &units_from(other)?),
             BinOp::Pow => match &(other.to_type()).kind {
                 TypeKind::Literal(ConstValue::Int(n)) => self.pow(i32::try_from(*n).ok()?),
                 _ => return None,
@@ -162,9 +175,9 @@ impl TypeUserDataPayload for Units {
     }
 }
 
-impl TypeUserDataPayload for Brand {
+impl TypeUserDataPayload for Nominal {
     fn type_name(&self) -> &'static str {
-        ctype::BRAND_UD
+        ctype::NOMINAL_UD
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -175,11 +188,26 @@ impl TypeUserDataPayload for Brand {
     fn eq_box(&self, other: &dyn TypeUserDataPayload) -> bool {
         other
             .as_any()
-            .downcast_ref::<Brand>()
-            .is_some_and(|b| b == self)
+            .downcast_ref::<Self>()
+            .is_some_and(|u| u == self)
     }
     fn as_type(&self) -> Type {
-        DukaType::Brand(Box::new(self.clone()))
+        Type::Literal(ConstValue::String(
+            self.0.as_bytes().to_vec().into_boxed_slice(),
+        ))
+    }
+    fn display(&self) -> String {
+        format!("::{self}::")
+    }
+
+    fn binary(&self, op: BinOp, other: &TypeValue) -> Option<TypeValue> {
+        if matches!(op, BinOp::BitAnd) {
+            let mut ty = other.clone();
+            ty.modifiers
+                .push_mark(TypeMark::Label(Label::Nominal(self.clone())));
+            return Some(ty);
+        }
+        None
     }
 }
 
@@ -198,6 +226,56 @@ pub enum TypeLeaf {
     /// deferred answer carries symbolic outputs for a declaration still holding
     /// unbound type parameters.
     Answer(Box<ConceptAnswer>),
+}
+
+pub fn new_nominal_ud(name: &str) -> Result<TypeLeaf, String> {
+    Ok(TypeLeaf::new_user_data(Box::new(Nominal(name.into()))))
+}
+/// Apply a type-context userdata's own operator to another value. This is what
+/// a builtin has to call to get the same algebra the evaluator gives an operator
+/// written between two userdata values.
+/// The nominal a value is, when the value itself is a standalone label userdata.
+pub fn userdata_nominal(value: &TypeValue) -> Option<Nominal> {
+    match &untag(value).kind {
+        TypeKind::Ext(TypeLeaf::UserData(data)) => {
+            data.payload.as_any().downcast_ref::<Nominal>().cloned()
+        }
+        _ => None,
+    }
+}
+
+pub fn userdata_binary(value: &TypeValue, op: BinOp, other: &TypeValue) -> Option<TypeValue> {
+    match &untag(value).kind {
+        TypeKind::Ext(TypeLeaf::UserData(data)) => data.payload.binary(op, other),
+        _ => None,
+    }
+}
+
+pub fn new_unit_ud(src: &str) -> Result<TypeLeaf, String> {
+    Ok(TypeLeaf::new_user_data(Box::new(Unit::parse(src)?)))
+}
+pub fn new_pattern_ud(pred: Pred) -> TypeLeaf {
+    TypeLeaf::new_user_data(Box::new(pred))
+}
+
+impl TypeLeaf {
+    pub fn new_user_data(payload: Box<dyn TypeUserDataPayload>) -> Self {
+        Self::UserData(TypeUserData {
+            name: payload.type_name().into(),
+            payload,
+        })
+    }
+}
+
+impl From<TypeLeaf> for DukaType<TypeLeaf> {
+    fn from(value: TypeLeaf) -> Self {
+        Self::Ext(value)
+    }
+}
+impl From<TypeUserData> for TypeLeaf {
+    fn from(value: TypeUserData) -> Self {
+        Self::UserData(value)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -263,9 +341,7 @@ pub fn as_pattern(value: &TypeValue) -> Option<Pattern> {
     let ty = value.to_type();
     let pred = ty.pattern_mark()?;
     let mut base = ty.clone();
-    base.modifiers
-        .marks
-        .retain(|mark| !matches!(mark, TypeMark::Pattern(_)));
+    base.modifiers.clear_patterns();
     Some(Pattern { base, pred })
 }
 
@@ -277,14 +353,14 @@ pub fn pred_value(pred: Pred) -> TypeValue {
 }
 
 pub fn as_pred(value: &TypeValue) -> Option<&Pred> {
-    if let Some(pred) = value.modifiers.marks.iter().find_map(|mark| match mark {
+    if let Some(pred) = value.modifiers.marks().iter().find_map(|mark| match mark {
         TypeMark::Pattern(pred) => Some(pred),
         _ => None,
     }) {
         return Some(pred);
     }
     if let TypeKind::Ext(TypeLeaf::Final(ty)) = &value.kind
-        && let Some(pred) = ty.modifiers.marks.iter().find_map(|mark| match mark {
+        && let Some(pred) = ty.modifiers.marks().iter().find_map(|mark| match mark {
             TypeMark::Pattern(pred) => Some(pred),
             _ => None,
         })
@@ -299,17 +375,17 @@ pub fn as_pred(value: &TypeValue) -> Option<&Pred> {
     }
 }
 
-pub fn unit_value(units: Units) -> TypeValue {
+pub fn unit_value(unit: Unit) -> TypeValue {
     DukaType::Ext(TypeLeaf::UserData(TypeUserData {
         name: ctype::UNIT_UD.into(),
-        payload: Box::new(units),
+        payload: Box::new(unit),
     }))
 }
 
-pub fn brand_value(brand: Brand) -> TypeValue {
+pub fn nominal_value(nominal: Nominal) -> TypeValue {
     DukaType::Ext(TypeLeaf::UserData(TypeUserData {
-        name: ctype::BRAND_UD.into(),
-        payload: Box::new(brand),
+        name: ctype::NOMINAL_UD.into(),
+        payload: Box::new(nominal),
     }))
 }
 
@@ -326,7 +402,7 @@ fn with_context_modifiers(mut ty: Type, modifiers: &TypeModifiers) -> Type {
     if ty.modifiers.nilability.is_none() {
         ty.modifiers.nilability = modifiers.nilability;
     }
-    for mark in &modifiers.marks {
+    for mark in modifiers.marks() {
         ty.modifiers.push_mark(mark.clone());
     }
     ty
@@ -903,19 +979,6 @@ mod tests {
         let value = tv(DukaType::Pattern(Box::new(p.clone())));
         assert_eq!(value.to_type(), DukaType::Pattern(Box::new(p.clone())));
         assert_eq!(as_pattern(&value), Some(p));
-    }
-
-    #[test]
-    fn a_unit_value_is_userdata_and_materializes_back() {
-        use duka_shared::dtype::Label;
-
-        let b = Brand {
-            base: Type::Int,
-            label: Label::Unit(duka_shared::dtype::Units::default()),
-        };
-        let value = brand_value(b.clone());
-        assert!(matches!(value.kind, TypeKind::Ext(TypeLeaf::UserData(_))));
-        assert_eq!(value.to_type(), DukaType::Brand(Box::new(b)));
     }
 
     #[test]

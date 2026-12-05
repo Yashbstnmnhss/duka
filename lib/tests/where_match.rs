@@ -32,7 +32,7 @@ return f(nil)
 #[test]
 fn a_user_concept_can_fail_with_fail() {
     let src = "\
-type function Even(T): concept [type]
+type function Even(T): concept
     if T == int then
         return T
     end

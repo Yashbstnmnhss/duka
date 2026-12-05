@@ -326,6 +326,7 @@ pub fn make_fn_decl(body: &crate::parser::ast::FuncBody) -> Option<Box<FnDecl>> 
                 .ensure
                 .as_ref()
                 .and_then(|(e, _)| expr_to_type_expr(e).ok()),
+            concept: r.concept,
         }),
         None => None,
     };

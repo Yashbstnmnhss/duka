@@ -11,15 +11,13 @@ use crate::analyzer::tyval::{TypeValue, TypeValueExt};
 fn pat_of(base: Type, pred: Pred) -> TypeResult {
     let mut modified = DukaType::from_type(&base);
     modified.modifiers.push_mark(TypeMark::Pattern(pred));
-    plain(tv!(DukaType::Modified(Box::new(modified))))
+    plain(tv!(DukaType::Modified(modified)))
 }
 
 fn pattern_of(ty: &Type) -> Option<Pattern> {
     let pred = ty.pattern_pred()?;
     let mut base = ty.clone();
-    base.modifiers
-        .marks
-        .retain(|mark| !matches!(mark, TypeMark::Pattern(_)));
+    base.modifiers.clear_patterns();
     Some(Pattern {
         base,
         pred: pred.clone(),

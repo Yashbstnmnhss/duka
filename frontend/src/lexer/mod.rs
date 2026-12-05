@@ -870,6 +870,7 @@ impl<Source: Read> Lexer<Source> {
         Ok(match string {
             "where" => TokenKind::Where,
             "ensure" => TokenKind::Ensure,
+            "concept" => TokenKind::Concept,
             "type" => TokenKind::Type,
             "export" => TokenKind::Export,
             "do" => TokenKind::Do,

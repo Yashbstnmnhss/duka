@@ -11,8 +11,7 @@ use duka_shared::types::UnOp;
 use duka_shared::{
     dtype::{
         CmpOp, Constraint, DukaType, FunctionType, Kind, NoExt, NumPred, Pred, REC_PARAM_PREFIX,
-        SELF_MARKER, Subject, TextPred, Type, TypeKind, TypeMark, rec_marker, self_marker,
-        substitute_self,
+        SELF_MARKER, Subject, TextPred, Type, TypeKind, rec_marker, self_marker, substitute_self,
     },
     errors::{DukaSemanticError, DukaSpannedError, Span},
     types::{BinOp, DukaAnalyzer, SourceInfo},
@@ -29,7 +28,7 @@ use crate::analyzer::modules::{
 use crate::analyzer::tcx::TypeLevelGate;
 use crate::analyzer::typechecker::{resolve_self_in_sig, substitute_back_edges, substitute_params};
 use crate::analyzer::tyval::{
-    TypeClosure, TypeLeaf, TypeValue, TypeValueExt, anon_closure_name, as_pred, kind_accepts, lift,
+    TypeClosure, TypeLeaf, TypeValue, TypeValueExt, anon_closure_name, kind_accepts, lift,
     pred_value, tagged, tv,
 };
 use crate::parser::ast::QualKind;
@@ -1342,7 +1341,7 @@ impl<'a> EvalCtx<'a> {
             TypeDesc::Rec(inner) => {
                 let v = self.eval_type(&inner);
                 let t = self.to_type(&v);
-                tv!(Type::Rec(Box::new(t)))
+                tv!(Type::Rec(t))
             }
             // An application is an expression now, so it is read by `NodeKind::Call` below
             // -- one implementation, which already reached a type function and
@@ -1472,7 +1471,7 @@ impl<'a> EvalCtx<'a> {
                 let table = DukaType::TypeTable(fields, None);
                 let probe = self.to_type(&table);
                 if Self::mentions_self_marker(&probe) {
-                    DukaType::Rec(Box::new(table))
+                    DukaType::Rec(table)
                 } else {
                     table
                 }
@@ -1855,7 +1854,7 @@ impl<'a> EvalCtx<'a> {
             self.recursive_inline = None;
             let t = result.to_type();
             let marker = rec_marker(name);
-            let back = Type::Rec(Box::new(t.clone()));
+            let back = Type::Rec(t.clone());
             self.rec_back.insert(marker.clone(), back.clone());
             let mut subst = HashMap::new();
             subst.insert(marker, back);
@@ -1922,11 +1921,11 @@ impl<'a> EvalCtx<'a> {
             // the placeholder the recursive call left behind stands for the
             // result of this call, so the result is a recursive type whose back
             // edge points at itself
-            let back = Type::Rec(Box::new(ty.clone()));
+            let back = Type::Rec(ty.clone());
             self.rec_back.insert(marker.clone(), back.clone());
             let mut subst = HashMap::new();
             subst.insert(marker, back);
-            tv!(Type::Rec(Box::new(substitute_params(&ty, &subst))))
+            tv!(Type::Rec(substitute_params(&ty, &subst)))
         } else {
             result
         }
@@ -3778,16 +3777,6 @@ impl<'a> EvalCtx<'a> {
                     None => TypeValue::from(self.eval_expr_to_type(fn_name, &b, caller_span))
                         .without_tag(),
                 };
-
-                if matches!(op, BinOp::BitAnd) {
-                    for (base, pred) in [(&left, &right), (&right, &left)] {
-                        if let Some(p) = as_pred(pred) {
-                            let mut result = base.clone();
-                            result.modifiers.push_mark(TypeMark::Pattern(p.clone()));
-                            return ExprReturn::Value(result);
-                        }
-                    }
-                }
 
                 if let Some(val) = self.user_binary_right(&left, &right, op.clone(), caller_span) {
                     return ExprReturn::Value(val);

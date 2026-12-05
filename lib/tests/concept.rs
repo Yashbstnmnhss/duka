@@ -197,6 +197,7 @@ end
 object Rock
 end
 
+type function IsSubOf(A, B) = IsSubType(A, B)
 function as_animal<T>(x: T): T
     where IsSubOf(T, Animal)
     return x
@@ -339,6 +340,7 @@ end
 object Rock
 end
 
+type function IsSubOf(A, B) = IsSubType(A, B)
 function as_animal<T>(x: T): T
     where IsSubOf(T, Animal)
     return x

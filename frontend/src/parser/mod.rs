@@ -3293,34 +3293,47 @@ impl Parser<Token> {
 
         let ret = if self.config.type_annotations && self.then(TokenKind::Colon)? {
             let start = self.current_span;
-            // `: concept [type, type]` declares a concept type function: the
-            // return types name the goal's outputs.
-            if matches!(&self.peek_token(0)?.0, TokenKind::Ident(name) if name == "concept") {
-                self.next_token()?;
-            }
+
+            let is_concept = self.then(TokenKind::Concept)?;
+
             let saved_kind = self.kinding_context;
             self.kinding_context = true;
-            let empty = matches!(
-                self.peek_token(0)?.0,
-                TokenKind::If
-                    | TokenKind::Assign
-                    | TokenKind::Do
-                    | TokenKind::Local
-                    | TokenKind::Return
-                    | TokenKind::LBrace
-            );
-            let read = (!empty).then(|| self.parse_fn_returns());
+
+            let read = if is_concept {
+                // `concept` allows the return annotation to be omitted; the
+                // body starts with a statement in that case.
+                let body_start = matches!(
+                    self.peek_token(0)?.0,
+                    TokenKind::If
+                        | TokenKind::Assign
+                        | TokenKind::Do
+                        | TokenKind::Local
+                        | TokenKind::Return
+                        | TokenKind::LBrace
+                );
+                if body_start {
+                    None
+                } else {
+                    Some(must!(self.parse_fn_returns())?)
+                }
+            } else {
+                // A plain `:` always owes a type annotation.
+                Some(must!(self.parse_fn_returns())?)
+            };
+
             self.kinding_context = saved_kind;
             let (tys, var_arg, ensure, var_arg_bind) = match read {
-                Some(read) => read?,
+                Some(read) => read,
                 None => ([].into(), false, None, None),
             };
+
             Some(ReturnAnnotation {
                 tys,
                 var_arg,
                 var_arg_bind,
                 span: start + self.current_span,
                 ensure,
+                concept: is_concept,
             })
         } else {
             None
@@ -3381,13 +3394,14 @@ impl Parser<Token> {
 
         let ret = if self.config.type_annotations && self.then(TokenKind::Colon)? {
             let start = self.current_span;
-            let (tys, var_arg, ensure, var_arg_bind) = self.parse_fn_returns()?;
+            let (tys, var_arg, ensure, var_arg_bind) = must!(self.parse_fn_returns())?;
             Some(ReturnAnnotation {
                 tys,
                 var_arg,
                 var_arg_bind,
                 span: start + self.current_span,
                 ensure,
+                concept: false,
             })
         } else {
             None
@@ -3520,9 +3534,6 @@ impl Parser<Token> {
         self.function_body_tail(generics, params, declared, false)
     }
 
-    /// The half of a body after its generics and parameters, for a caller that
-    /// read those already -- `ty_def` reads `(params)` before it knows which
-    /// form the statement takes, and a block body must not read them twice.
     fn function_body_tail(
         &mut self,
         generics: Vec<TypeParam>,
@@ -3532,30 +3543,39 @@ impl Parser<Token> {
     ) -> Result<FuncBody, DukaSpannedError> {
         let ret = if self.config.type_annotations && self.then(TokenKind::Colon)? {
             let start = self.current_span;
-            // The `concept` marker is contextual: it only means anything in a
-            // type function's return annotation.
-            if kind_returns
-                && matches!(&self.peek_token(0)?.0, TokenKind::Ident(name) if name == "concept")
-            {
-                self.next_token()?;
-            }
+
+            let is_concept = kind_returns && self.then(TokenKind::Concept)?;
+
             let saved_kind = self.kinding_context;
             if kind_returns {
                 self.kinding_context = true;
             }
-            let empty = matches!(
-                self.peek_token(0)?.0,
-                TokenKind::If
-                    | TokenKind::Assign
-                    | TokenKind::Do
-                    | TokenKind::Local
-                    | TokenKind::Return
-                    | TokenKind::LBrace
-            );
-            let read = (!empty).then(|| self.parse_fn_returns());
+
+            let read = if is_concept {
+                // `concept` allows the return annotation to be omitted; the
+                // body starts with a statement in that case.
+                let body_start = matches!(
+                    self.peek_token(0)?.0,
+                    TokenKind::If
+                        | TokenKind::Assign
+                        | TokenKind::Do
+                        | TokenKind::Local
+                        | TokenKind::Return
+                        | TokenKind::LBrace
+                );
+                if body_start {
+                    None
+                } else {
+                    Some(must!(self.parse_fn_returns())?)
+                }
+            } else {
+                // A plain `:` always owes a type annotation.
+                Some(must!(self.parse_fn_returns())?)
+            };
+
             self.kinding_context = saved_kind;
             let (tys, var_arg, ensure, var_arg_bind) = match read {
-                Some(read) => read?,
+                Some(read) => read,
                 None => ([].into(), false, None, None),
             };
             Some(ReturnAnnotation {
@@ -3564,6 +3584,7 @@ impl Parser<Token> {
                 var_arg_bind,
                 span: start + self.current_span,
                 ensure,
+                concept: is_concept,
             })
         } else {
             None
@@ -4514,7 +4535,7 @@ impl Parser<Token> {
             let (params, var_arg) = self.parse_fn_params()?;
             let (returns, return_var_arg, _, return_var_arg_bind) =
                 if self.then(TokenKind::Arrow)? {
-                    self.parse_fn_returns()?
+                    must!(self.parse_fn_returns())?
                 } else {
                     ([].into(), false, None, None)
                 };
@@ -4860,7 +4881,7 @@ impl Parser<Token> {
     /// returns `(returns, return_var_arg, ensure)`
     fn parse_fn_returns(
         &mut self,
-    ) -> Result<
+    ) -> TryDo<
         (
             Box<[TypeDesc]>,
             bool,
@@ -4887,7 +4908,7 @@ impl Parser<Token> {
 
     fn parse_fn_returns_inner(
         &mut self,
-    ) -> Result<
+    ) -> TryDo<
         (
             Box<[TypeDesc]>,
             bool,
@@ -4896,42 +4917,44 @@ impl Parser<Token> {
         ),
         DukaSpannedError,
     > {
-        if self.then(TokenKind::Ensure)? {
-            let start = self.current_span;
-            let expr = Box::new(self.concept_expr()?);
-            let span = start + self.current_span;
-            return Ok(([].into(), false, Some((expr, span)), None));
-        }
-        if self.then(TokenKind::Dots)? {
-            let bind = self.opt_pack_name()?;
-            return Ok(([].into(), true, None, bind));
-        }
-        if !self.then(TokenKind::LParen)? {
-            let ty = self.parse_type_annotation()?;
-            return Ok(([ty].into(), false, None, None));
-        }
-        let mut returns = vec![];
-        if self.then(TokenKind::RParen)? {
-            return Ok(([].into(), false, None, None));
-        }
-        if self.then(TokenKind::Dots)? {
-            let bind = self.opt_pack_name()?;
-            self.must_token(TokenKind::RParen)?;
-            return Ok(([].into(), true, None, bind));
-        }
-        loop {
-            returns.push(self.parse_type_annotation()?);
-            if !self.then(TokenKind::Comma)? {
-                break;
+        oneof! {
+            if self.then(TokenKind::Ensure)? {
+                let start = self.current_span;
+                let expr = Box::new(self.concept_expr()?);
+                let span = start + self.current_span;
+                return Ok(Some(([].into(), false, Some((expr, span)), None)));
+            }
+            if self.then(TokenKind::Dots)? {
+                let bind = self.opt_pack_name()?;
+                return Ok(Some(([].into(), true, None, bind)));
+            }
+            if !self.then(TokenKind::LParen)? {
+                let ty = self.parse_type_annotation()?;
+                return Ok(Some(([ty].into(), false, None, None)));
+            }
+            let mut returns = vec![];
+            if self.then(TokenKind::RParen)? {
+                return Ok(Some(([].into(), false, None, None)));
             }
             if self.then(TokenKind::Dots)? {
                 let bind = self.opt_pack_name()?;
                 self.must_token(TokenKind::RParen)?;
-                return Ok((returns.into(), true, None, bind));
+                return Ok(Some(([].into(), true, None, bind)));
             }
+            loop {
+                returns.push(self.parse_type_annotation()?);
+                if !self.then(TokenKind::Comma)? {
+                    break;
+                }
+                if self.then(TokenKind::Dots)? {
+                    let bind = self.opt_pack_name()?;
+                    self.must_token(TokenKind::RParen)?;
+                    return Ok(Some((returns.into(), true, None, bind)));
+                }
+            }
+            self.must_token(TokenKind::RParen)?;
+            Ok(Some((returns.into(), false, None, None)))
         }
-        self.must_token(TokenKind::RParen)?;
-        Ok((returns.into(), false, None, None))
     }
 
     /// `(` is consumed

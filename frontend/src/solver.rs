@@ -656,7 +656,7 @@ impl Solution {
             if let Some(i) = ty.modifiers.immutability {
                 out.modifiers.immutability = Some(i);
             }
-            for mark in &ty.modifiers.marks {
+            for mark in ty.modifiers.marks() {
                 out.modifiers.push_mark(mark.clone());
             }
             return out;

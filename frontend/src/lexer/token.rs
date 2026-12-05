@@ -51,6 +51,9 @@ pub enum TokenKind {
     #[tag(keyword)]
     #[tag(contextual)]
     Ensure,
+    #[tag(keyword)]
+    #[tag(contextual)]
+    Concept,
     //EPYT
     #[tag(keyword)]
     #[tag(sync)]

@@ -85,9 +85,7 @@ pub fn binops(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     def.generate().into()
 }
 
-/// A very simple macro like thiserror crate
-/// ## You must ensure that the count of message's interpolations is equal to the count of variants' parameters
-/// *otherwise errors occur*
+/// A macro like thiserror crate
 #[proc_macro_derive(ThatError, attributes(error))]
 pub fn derive_that_error(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

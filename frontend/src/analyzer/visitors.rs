@@ -2287,6 +2287,7 @@ impl DesugarTransformer {
                         var_arg_bind: None,
                         span,
                         ensure: None,
+                        concept: false,
                     };
                     let body = FuncBody(
                         fn_params.into(),
@@ -2795,6 +2796,7 @@ impl DesugarTransformer {
                     var_arg_bind: None,
                     span,
                     ensure: None,
+                    concept: false,
                 })
             };
             let new_params: Box<[Param]> = init_params

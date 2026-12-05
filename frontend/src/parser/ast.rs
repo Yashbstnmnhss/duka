@@ -345,6 +345,7 @@ pub struct ReturnAnnotation {
     pub var_arg_bind: Option<Name>,
     pub span: Span,
     pub ensure: Option<Spanned<Box<Expr>>>,
+    pub concept: bool,
 }
 
 #[derive(
@@ -1760,7 +1761,7 @@ impl TypeDesc {
                 // its `Self` stands for. A nested table is its own boundary:
                 // its `Self` belongs to it, not to this one.
                 if ts.iter().any(|f| f.ty.contains_self_type()) {
-                    Type::Rec(Box::new(table))
+                    Type::Rec(table)
                 } else {
                     table
                 }
@@ -1785,7 +1786,7 @@ impl TypeDesc {
             })),
             TypeDesc::NonNil(inner) => inner.as_type().nonnilable(),
             TypeDesc::Nilable(inner) => inner.as_type().nilable(),
-            TypeDesc::Rec(inner) => Type::Rec(Box::new(inner.as_type())),
+            TypeDesc::Rec(inner) => Type::Rec(inner.as_type()),
             TypeDesc::SelfType(_) => Type::Param(self_marker()),
             TypeDesc::Named(..)
             | TypeDesc::Qualified(..)

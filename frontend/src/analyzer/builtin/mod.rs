@@ -22,9 +22,9 @@ use crate::analyzer::tyval::{
 };
 
 pub mod arg;
-mod brands;
 mod concepts;
 mod effects;
+mod nominals;
 mod patterns;
 mod units;
 
@@ -244,7 +244,7 @@ pub fn register_all(ctx: &mut TypeBuiltinsContext) {
     for (module, values) in [
         ("Patterns", patterns::registry().into_inner()),
         ("Effects", effects::registry().into_inner()),
-        ("Brands", brands::registry().into_inner()),
+        ("Nominals", nominals::registry().into_inner()),
         ("Units", units::registry().into_inner()),
         ("Concepts", concepts::registry().into_inner()),
     ] {
@@ -874,7 +874,7 @@ duka_builtin_type_def! {
             let base = v[0].to_type();
             let mut modified = DukaType::from_type(&base);
             modified.modifiers.immutability = Some(Immutability::Mutable);
-            plain(tv!(Type::Modified(Box::new(modified))))
+            plain(tv!(Type::Modified(modified)))
         },
 
         #[duka_builtin(doc = "Create a deep readonly type", count = 1)]
@@ -882,7 +882,7 @@ duka_builtin_type_def! {
             let base = v[0].to_type();
             let mut modified = DukaType::from_type(&base);
             modified.modifiers.immutability = Some(Immutability::Deep);
-            plain(tv!(Type::Modified(Box::new(modified))))
+            plain(tv!(Type::Modified(modified)))
         },
 
         #[duka_builtin(doc = "Create a shallow readonly type", count = 1)]
@@ -890,7 +890,7 @@ duka_builtin_type_def! {
             let base = v[0].to_type();
             let mut modified = DukaType::from_type(&base);
             modified.modifiers.immutability = Some(Immutability::Shallow);
-            plain(tv!(Type::Modified(Box::new(modified))))
+            plain(tv!(Type::Modified(modified)))
         },
 
         #[duka_builtin(doc = "Get metatable type", count = 1)]
@@ -965,7 +965,7 @@ duka_builtin_type_def! {
         },
     }
 
-    mod { patterns, effects, brands, units, concepts }
+    mod { patterns, effects, nominals, units, concepts }
 }
 
 pub use self::TYPE_MODULE_META as TYPE_BUILTINS_META;

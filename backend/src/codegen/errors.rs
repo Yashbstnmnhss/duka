@@ -8,7 +8,7 @@ pub enum DukaCodegenError {
     UnsupportedFeature(String),
     #[error("Invalid address: {}")]
     InvalidAddress(usize),
-    #[error("Invalid jumping position: from {} to {}")]
+    #[error("Invalid jumping position: from {from} to {to}")]
     InvalidJumpPosition { from: usize, to: usize },
     #[error("No 'take' found after {}")]
     ExpectedTake(String),

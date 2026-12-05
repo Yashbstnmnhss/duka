@@ -346,7 +346,7 @@ fn inject_type_members(
 }
 
 /// What one entry of the builtin module stands for. A module is registered as
-/// a record in the context (`Patterns`, `Brands`, ...); its members are read
+/// a record in the context (`Patterns`, `Nominals`, ...); its members are read
 /// through `.`. Feature gating still applies when the record is handed to a
 /// particular analysis: a member whose flag the config does not enable is
 /// left out of the copy that goes into the type namespace.

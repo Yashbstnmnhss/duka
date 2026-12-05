@@ -11,8 +11,8 @@ use duka_shared::{
     config::StrictConfig,
     constants::csugar,
     dtype::{
-        Brand, CmpOp, Constraint, FunctionType, Label, NumPred, ObjectId, Pattern, Pred, Subject,
-        Type, TypeKind, TypeVar, self_marker, substitute_self, to_vars,
+        CmpOp, Constraint, FunctionType, Label, Nilability, NumPred, ObjectId, Pattern, Pred,
+        Subject, Type, TypeKind, TypeVar, self_marker, substitute_self, to_vars,
     },
     effects::{EFFECT_ATOMS, Effect, EffectSet},
     errors::{DukaErrorKind, DukaErrorLevel, DukaSemanticError, DukaSpannedError, Span},
@@ -30,7 +30,7 @@ use crate::analyzer::{
 };
 
 use crate::parser::ast::TypeField;
-use crate::solver;
+use crate::solver::{self, Solver};
 use crate::{
     analyzer::{
         AnalyzerData, CallResults, EnumType, InlineTypeFn, TypeFn, Visit, Visitor,
@@ -1283,13 +1283,36 @@ impl<'a> TypeCheckerCtx<'a> {
         matches!(&**path, Path::Base((name, _)) if self.tables.implicit_unknown.contains(name.as_str()))
     }
 
+    /// A type with no nilability modifier takes the default from the analyzer's
+    /// strictness: strict means non-nil, relaxed means nilable.
+    fn with_default_nilability(&self, ty: &Type) -> Type {
+        if self.env.strict.nonnilable
+            || !matches!(ty.modifiers.nilability, None)
+            || matches!(ty.kind, TypeKind::Nil | TypeKind::Any | TypeKind::Never)
+        {
+            return ty.clone();
+        }
+        let mut out = ty.clone();
+        out.modifiers.nilability = Some(Nilability::Nilable);
+        out
+    }
+
     fn accepts(&self, expected: &Type, actual: &Type) -> bool {
-        objects::accepts(expected, actual, self.env.objects, self.env.strict.fn_types)
+        // The config default applies to what a declaration asks for. A value's
+        // own type is what it was read as and must keep its flow narrowing.
+        let expected = self.with_default_nilability(expected);
+        objects::accepts(
+            &expected,
+            actual,
+            self.env.objects,
+            self.env.strict.fn_types,
+        )
     }
 
     fn accepts_value(&self, expected: &Type, actual: &Type, cv: Option<&ConstValue>) -> bool {
+        let expected = self.with_default_nilability(expected);
         objects::accepts_value(
-            expected,
+            &expected,
             actual,
             cv,
             self.env.objects,
@@ -3318,13 +3341,40 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
         }
     }
 
-    fn visit_node(&mut self, stmt: &crate::parser::ast::Stmt) {
+    fn visit_node(&mut self, stmt: &Stmt) {
         if let NodeKind::While(cond, blk, ..) = &stmt.0
             && matches!(cond.0, NodeKind::Literal(ConstValue::Bool(true)))
             && !has_break(blk)
         {
             self.warn(DukaSemanticError::MayNotTerminate, stmt.1);
         }
+
+        if let NodeKind::TypeFunction(_, _, body) = &stmt.0
+            && let Some(ra) = &body.2
+            && ra.ensure.is_some()
+        {
+            self.warn(
+                DukaSemanticError::InvalidUsage(
+                    "ensure".into(),
+                    "cannot use ensure in type-context function as return annotation".to_owned(),
+                ),
+                ra.span,
+            );
+        }
+
+        if let NodeKind::FunctionDecl(_, _, body, _) = &stmt.0
+            && let Some(ra) = &body.2
+            && ra.concept
+        {
+            self.warn(
+                DukaSemanticError::InvalidUsage(
+                    "concept".into(),
+                    "concepts are not available in value-context function".to_owned(),
+                ),
+                ra.span,
+            );
+        }
+
         // the whole `if` has been walked, so its branches can be joined
         if let NodeKind::If(_) = &stmt.0 {
             self.apply_if_join();
@@ -5119,8 +5169,9 @@ impl TypeCheckerCtx<'_> {
             Some(t) if t.kind == TypeKind::Nil => None,
             other => other,
         };
-        if let Some(b) = val.brand() {
-            let base = b.base.clone();
+        let labels = val.labels();
+        if !labels.is_empty() {
+            let base = without_labels(&val);
             let inner = match &base.kind {
                 TypeKind::Table(k, v, _) => {
                     Type::Table(k.clone(), v.clone(), mt.clone().map(Box::new))
@@ -5146,9 +5197,9 @@ impl TypeCheckerCtx<'_> {
                     },
                     modifiers: base.modifiers.clone(),
                 },
-                _ => base.clone(),
+                _ => base,
             };
-            return with_brand(inner, b.label);
+            return with_labels(inner, &labels);
         }
         match &(val).kind {
             TypeKind::Table(k, v, _) => Type::Table(k.clone(), v.clone(), mt.map(Box::new)),
@@ -5291,34 +5342,38 @@ impl TypeCheckerCtx<'_> {
         if let Some(pattern) = affine_pattern(op, left, right, base.clone(), left_cv, right_cv) {
             return pattern;
         }
-        let ll = left.brand().map(|b| b.label);
-        let rl = right.brand().map(|b| b.label);
-        let label = match op {
+        let left_unit = left.unit_mark();
+        let right_unit = right.unit_mark();
+        let left_nominal: Vec<_> = left.nominal_marks().cloned().collect();
+        let right_nominal: Vec<_> = right.nominal_marks().cloned().collect();
+        let mut labels: Vec<Label> = vec![];
+
+        match op {
             BinOp::Multiply | BinOp::Divide => {
+                // A nominal names an identity, not a quantity: it has no
+                // algebra to combine.
+                if let Some(name) = left_nominal.first().or(right_nominal.first()) {
+                    self.err(
+                        DukaSemanticError::TypeMismatchArg(
+                            "a unit for this operand".to_owned(),
+                            format!("the nominal label `{name}`"),
+                        ),
+                        span,
+                    );
+                    return Type::Any;
+                }
                 let divide = matches!(op, BinOp::Divide);
-                match (ll, rl) {
+                if let Some(unit) = match (left_unit, right_unit) {
                     (None, None) => None,
-                    (Some(Label::Nominal(n)), _) | (_, Some(Label::Nominal(n))) => {
-                        self.err(
-                            DukaSemanticError::TypeMismatchArg(
-                                "a unit for this operand".to_owned(),
-                                format!("the nominal label `{n}`"),
-                            ),
-                            span,
-                        );
-                        return Type::Any;
-                    }
-                    (Some(Label::Unit(a)), None) => Some(Label::Unit(a)),
-                    (None, Some(Label::Unit(b))) => {
-                        Some(Label::Unit(if divide { b.pow(-1) } else { b }))
-                    }
-                    (Some(Label::Unit(a)), Some(Label::Unit(b))) => {
-                        Some(Label::Unit(if divide { a.div(&b) } else { a.mul(&b) }))
-                    }
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(if divide { b.pow(-1) } else { b }),
+                    (Some(a), Some(b)) => Some(if divide { a.div(&b) } else { a.mul(&b) }),
+                } {
+                    labels.push(Label::Unit(unit));
                 }
             }
             BinOp::Pow => {
-                if rl.is_some() {
+                if right_unit.is_some() || !right_nominal.is_empty() {
                     self.err(
                         DukaSemanticError::TypeMismatchArg(
                             "a dimensionless exponent".to_owned(),
@@ -5328,20 +5383,19 @@ impl TypeCheckerCtx<'_> {
                     );
                     return Type::Any;
                 }
-                match ll {
-                    None => None,
-                    Some(Label::Nominal(n)) => {
-                        self.err(
-                            DukaSemanticError::TypeMismatchArg(
-                                "a unit for this operand".to_owned(),
-                                format!("the nominal label `{n}`"),
-                            ),
-                            span,
-                        );
-                        return Type::Any;
-                    }
-                    Some(Label::Unit(a)) => match right_cv {
-                        Some(ConstValue::Int(n)) => Some(Label::Unit(a.pow(*n as i32))),
+                if let Some(name) = left_nominal.first() {
+                    self.err(
+                        DukaSemanticError::TypeMismatchArg(
+                            "a unit for this operand".to_owned(),
+                            format!("the nominal label `{name}`"),
+                        ),
+                        span,
+                    );
+                    return Type::Any;
+                }
+                if let Some(unit) = left_unit {
+                    match right_cv {
+                        Some(ConstValue::Int(n)) => labels.push(Label::Unit(unit.pow(*n as i32))),
                         Some(other) => {
                             self.err(
                                 DukaSemanticError::TypeMismatchArg(
@@ -5362,11 +5416,14 @@ impl TypeCheckerCtx<'_> {
                             );
                             return Type::Any;
                         }
-                    },
+                    }
                 }
             }
             _ => {
-                if ll != rl {
+                // `+` and `-` keep every label both operands share, and demand
+                // that they carry the same set: a unit alone, or any number of
+                // nomina, but not a different set on each side.
+                if left_unit != right_unit || left_nominal != right_nominal {
                     self.err(
                         DukaSemanticError::TypeMismatchArg(
                             format!(
@@ -5379,19 +5436,20 @@ impl TypeCheckerCtx<'_> {
                     );
                     return Type::Any;
                 }
-                ll
+                if let Some(unit) = left_unit {
+                    if !unit.is_empty() {
+                        labels.push(Label::Unit(unit));
+                    }
+                }
+                labels.extend(left_nominal.into_iter().map(Label::Nominal));
             }
-        };
-        let label = match label {
-            // an exponent can empty the exponents back to nothing, and that is
-            // the same type as carrying no label at all
-            Some(Label::Unit(units)) if units.is_empty() => None,
-            other => other,
-        };
-        match label {
-            Some(label) => Type::Brand(Box::new(Brand { base, label })),
-            None => base,
         }
+
+        let mut out = base;
+        for label in labels {
+            out.modifiers.push_mark(TypeMark::Label(label));
+        }
+        out
     }
 
     /// The branches a numeric operand may take, and whether it may be `nil`.
@@ -5533,7 +5591,7 @@ impl TypeCheckerCtx<'_> {
             TypeKind::Recursive(inner) => {
                 let rec = recv.clone();
                 let written = self.record_after_write(inner, key, value, span, Some(&rec))?;
-                return Some(Type::Rec(Box::new(written)));
+                return Some(Type::Rec(written));
             }
             TypeKind::Table(None, None, _) => vec![entry()],
             TypeKind::Record(fields, held) => {
@@ -6515,13 +6573,7 @@ impl TypeCheckerCtx<'_> {
                 .flatten()
                 .unwrap_or_else(|| actual.clone());
             if !self.from_implicit_unknown(args.get(idx))
-                && !objects::accepts_value(
-                    formal,
-                    &checked,
-                    cv.as_ref(),
-                    self.env.objects,
-                    self.env.strict.fn_types,
-                )
+                && !self.accepts_value(formal, &checked, cv.as_ref())
             {
                 self.err(
                     DukaSemanticError::TypeMismatchArg(
@@ -6739,9 +6791,6 @@ impl TypeCheckerCtx<'_> {
     /// `given` are the type arguments written at the call site, which take
     /// precedence over what the arguments imply.
     fn decl_of(&self, ft: &FunctionType) -> Option<GenericDecl> {
-        use crate::analyzer::typechecker::{GenericDecl, TypeParamMode};
-        use crate::parser::ast::{ReturnAnnotation, TypeParam, WhereClause};
-
         let decl = ft.decl.as_ref()?;
         let params = decl
             .params
@@ -6762,11 +6811,11 @@ impl TypeCheckerCtx<'_> {
             .filter_map(|w| match w {
                 FnWhere::Bound(name, ty) => Some(WhereClause::Bound(
                     (name.to_string(), Span::EMPTY),
-                    Box::new(crate::analyzer::tcx::type_expr_to_type_desc(ty)),
+                    Box::new(tcx::type_expr_to_type_desc(ty)),
                     Span::EMPTY,
                 )),
                 FnWhere::Require(e) => Some(WhereClause::Require(
-                    Box::new(crate::analyzer::tcx::type_expr_to_expr(e)),
+                    Box::new(tcx::type_expr_to_expr(e)),
                     Span::EMPTY,
                 )),
                 FnWhere::Match(names, e) => Some(WhereClause::Match(
@@ -6780,25 +6829,20 @@ impl TypeCheckerCtx<'_> {
         let ensure = decl
             .ensure
             .as_ref()
-            .map(|e| Box::new(crate::analyzer::tcx::type_expr_to_expr(e)));
+            .map(|e| Box::new(tcx::type_expr_to_expr(e)));
         let returns = decl.returns.as_ref().map(|r| ReturnAnnotation {
-            tys: r
-                .tys
-                .iter()
-                .map(crate::analyzer::tcx::type_expr_to_type_desc)
-                .collect(),
+            tys: r.tys.iter().map(tcx::type_expr_to_type_desc).collect(),
             var_arg: r.var_arg,
             var_arg_bind: r
                 .var_arg_bind
                 .as_ref()
                 .map(|n| (n.to_string(), Span::EMPTY)),
             span: Span::EMPTY,
-            ensure: r.ensure.as_ref().map(|e| {
-                (
-                    Box::new(crate::analyzer::tcx::type_expr_to_expr(e)),
-                    Span::EMPTY,
-                )
-            }),
+            ensure: r
+                .ensure
+                .as_ref()
+                .map(|e| (Box::new(tcx::type_expr_to_expr(e)), Span::EMPTY)),
+            concept: r.concept,
         });
         Some(GenericDecl {
             params,
@@ -6823,7 +6867,7 @@ impl TypeCheckerCtx<'_> {
         }
         let ft = &ft.param_view();
         let vars = Self::signature_vars(ft);
-        let mut solver = solver::Solver::new(vars.clone())
+        let mut solver = Solver::new(vars.clone())
             .with_objects(self.env.objects)
             .with_fn_types(self.env.strict.fn_types);
         let actuals = self.constrain_arguments(
@@ -7791,7 +7835,7 @@ pub(crate) fn substitute_params(ty: &Type, subst: &HashMap<Box<str>, Type>) -> T
             decl: ft.decl.clone(),
             effects: ft.effects,
         })),
-        TypeKind::Recursive(inner) => Type::Rec(Box::new(substitute_params(inner, subst))),
+        TypeKind::Recursive(inner) => Type::Rec(substitute_params(inner, subst)),
         other => DukaType::new(other.clone()),
     };
     // Modifiers belong to the type that carried them: `C?` substituted to `1`
@@ -7802,7 +7846,7 @@ pub(crate) fn substitute_params(ty: &Type, subst: &HashMap<Box<str>, Type>) -> T
     if let Some(i) = ty.modifiers.immutability {
         out.modifiers.immutability = Some(i);
     }
-    for mark in &ty.modifiers.marks {
+    for mark in ty.modifiers.marks() {
         out.modifiers.push_mark(mark.clone());
     }
     out
@@ -7908,7 +7952,7 @@ pub(crate) fn substitute_back_edges(ty: &Type, subst: &HashMap<Box<str>, Type>) 
     if let Some(i) = ty.modifiers.immutability {
         out.modifiers.immutability = Some(i);
     }
-    for mark in &ty.modifiers.marks {
+    for mark in ty.modifiers.marks() {
         out.modifiers.push_mark(mark.clone());
     }
     out
@@ -8688,17 +8732,25 @@ fn with_pattern(base: Type, pred: Pred) -> Type {
     ty
 }
 
-fn with_brand(base: Type, label: Label) -> Type {
-    let mut ty = base;
-    ty.modifiers.push_mark(TypeMark::Brand(label));
-    ty
+fn without_labels(t: &Type) -> Type {
+    let mut base = t.clone();
+    base.modifiers.clear_labels();
+    base
+}
+
+fn with_labels(mut base: Type, labels: &[Label]) -> Type {
+    for label in labels {
+        base.modifiers.push_mark(TypeMark::Label(label.clone()));
+    }
+    base
 }
 
 fn narrow_by_cmp(t: &Type, op: CmpOp, value: &ConstValue) -> Type {
-    if let Some(b) = t.brand() {
-        return match narrow_by_cmp(&b.base, op, value) {
+    let labels = t.labels();
+    if !labels.is_empty() {
+        return match narrow_by_cmp(&without_labels(t), op, value) {
             t if t.kind == TypeKind::Never => Type::Never,
-            base => with_brand(base, b.label),
+            base => with_labels(base, &labels),
         };
     }
     if let Some(p) = t.pattern() {
@@ -8750,10 +8802,11 @@ fn narrow_by_cmp(t: &Type, op: CmpOp, value: &ConstValue) -> Type {
 /// Narrows a position by a claim about what it equals, keeping any member
 /// that could carry a metatable and answer for anything.
 fn narrow_pos(pos: &Type, value: &ConstValue, is_equal: bool) -> Type {
-    if let Some(b) = pos.brand() {
-        return match narrow_pos(&b.base, value, is_equal) {
+    let labels = pos.labels();
+    if !labels.is_empty() {
+        return match narrow_pos(&without_labels(pos), value, is_equal) {
             t if t.kind == TypeKind::Never => Type::Never,
-            base => with_brand(base, b.label),
+            base => with_labels(base, &labels),
         };
     }
     if let Some(p) = pos.pattern() {
@@ -8825,7 +8878,7 @@ fn write_pos(t: &Type, key: &ConstValue, new: &Type) -> Option<Type> {
             Some(ty)
         }
         (TypeKind::Recursive(inner), _) => {
-            let mut ty = Type::Rec(Box::new(write_pos(&inner, key, new)?));
+            let mut ty = Type::Rec(write_pos(&inner, key, new)?);
             ty.modifiers = t.modifiers.clone();
             Some(ty)
         }
@@ -11326,7 +11379,7 @@ return 0
                 _ => None,
             })
             .expect("g(2) against an annotation of 1 is a mismatch");
-        assert_eq!(mismatch, ("1".to_owned(), "2".to_owned()));
+        assert_eq!(mismatch, ("1".to_owned(), "2!".to_owned()));
     }
 
     #[test]

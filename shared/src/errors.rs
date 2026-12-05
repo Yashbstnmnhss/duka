@@ -293,6 +293,9 @@ pub enum DukaSemanticError {
     #[error("circular require: {}")]
     CircularRequire(Box<str>),
 
+    #[error("Invalid usage here: {}")]
+    InvalidUsage(Box<str>, String),
+
     #[error("unknown attribute \"{}\"")]
     AttributeUndefined(Box<str>),
     #[error("duplicated attribute \"{}\"")]
@@ -355,6 +358,9 @@ impl DukaSemanticError {
 
     pub fn get_help(&self) -> String {
         match self {
+            DukaSemanticError::InvalidUsage(_, help) => {
+                help.to_owned()
+            }
             DukaSemanticError::InvalidEnumVariant(who, reason) => {
                 format!("Variant \"{who}\" is invalid for \"{reason}\"")
             }
@@ -531,7 +537,7 @@ pub enum DukaParserError {
     UnexpectedEnd(Box<str>),
     #[error("Found unknown bang keyword: {}")]
     UnknownBang(Box<str>),
-    #[error("Unexpected token {}, expected {}")]
+    #[error("Unexpected token {got}, expected {expected}")]
     UnexpectedToken { got: Box<str>, expected: Box<str> },
     #[error("Duplicated name used: {}")]
     DuplicatedName(Box<str>),
@@ -936,9 +942,9 @@ pub enum DukaIRErrorKind {
     InvalidUserDefined(Box<str>),
     #[error("Unsupported feature read: {}, try to use \"DukaAdapter\" to desugar it first")]
     UnsupportedFeature(Box<str>),
-    #[error("Code used too many register: {} > {}")]
+    #[error("Code used too many register: {got} > {limit}")]
     TooManyRegisters { got: usize, limit: usize },
-    #[error("Code used too many local variables: {} > {}")]
+    #[error("Code used too many local variables: {got} > {limit}")]
     TooManyLocals { got: usize, limit: usize },
     #[error("Got invalid address: {}")]
     InvalidAddress(usize),

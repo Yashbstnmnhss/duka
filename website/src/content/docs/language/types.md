@@ -195,12 +195,12 @@ local b: int! = nil -- TypeMismatchErr
 
 ### Markers
 
-#### With `Brand`
+#### With `Nominal`
 
-A brand is a name a type carries. `WithBrand(T, "name")` puts one on any type.
+An nominal is a name a type carries. `Nominals.With(T, "name")` puts one on any type.
 
 ```duka del={3}
-type UserId = WithBrand(int, "user")
+type UserId = Nominals.With(int, "user")
 local a: UserId = as.<UserId>(1) -- Ok
 local b: UserId = 1              -- TypeMismatchErr
 ```

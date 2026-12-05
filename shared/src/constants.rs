@@ -150,7 +150,7 @@ pub mod ctype {
     const_str!(type sugar SELF_MARKER = "Self");
 
     const_str!(UNIT_UD = "Unit");
-    const_str!(BRAND_UD = "Brand");
+    const_str!(NOMINAL_UD = "Nominal");
     const_str!(PRED_UD = "Pred");
 
     const_str!(REQUIRE = "RequireType");

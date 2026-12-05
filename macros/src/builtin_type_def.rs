@@ -1,8 +1,8 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens, quote};
 use syn::{
-    Attribute, Ident, ItemConst, ItemFn, LitInt, LitStr, Meta, Path, ReturnType, Token, braced,
-    parenthesized, parse::Parse, punctuated::Punctuated,
+    Attribute, Expr, Ident, ItemConst, ItemFn, LitInt, LitStr, Meta, Path, ReturnType, Token,
+    braced, parenthesized, parse::Parse, punctuated::Punctuated,
 };
 
 use crate::attr::{
@@ -16,6 +16,7 @@ mod kw {
     custom_keyword!(doc);
     custom_keyword!(example);
     custom_keyword!(flags);
+    custom_keyword!(init);
 }
 
 struct ParamSpec {
@@ -283,6 +284,30 @@ impl Parse for TypeConstEntry {
     }
 }
 
+/// A value computed at registration time, like the runtime backend's `init`
+/// section. Used for prebuilt `TypeValue`s such as type userdata.
+struct InitEntry {
+    name: Ident,
+    expr: Expr,
+    doc: Option<String>,
+}
+
+impl Parse for InitEntry {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let name: Ident = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let expr: Expr = input.parse()?;
+        let doc = if input.parse::<kw::doc>().is_ok() {
+            let content;
+            parenthesized!(content in input);
+            Some(content.parse::<LitStr>()?.value())
+        } else {
+            None
+        };
+        Ok(Self { name, expr, doc })
+    }
+}
+
 pub struct BuiltinTypeDef {
     name: Ident,
     meta_name: Option<String>,
@@ -291,6 +316,7 @@ pub struct BuiltinTypeDef {
     flags: MetaInfoFlags,
     fns: Vec<TypeFnEntry>,
     consts: Vec<TypeConstEntry>,
+    init: Punctuated<InitEntry, Token![,]>,
     mods: Vec<Path>,
 }
 
@@ -338,6 +364,7 @@ impl Parse for BuiltinTypeDef {
 
         let mut fns: Option<Vec<TypeFnEntry>> = None;
         let mut consts: Option<Vec<TypeConstEntry>> = None;
+        let mut init: Option<Punctuated<InitEntry, Token![,]>> = None;
         let mut mods: Option<Punctuated<Path, Token![,]>> = None;
 
         while !input.is_empty() {
@@ -375,6 +402,14 @@ impl Parse for BuiltinTypeDef {
                         .into_iter()
                         .collect(),
                 );
+            } else if input.peek(kw::init) {
+                if init.is_some() {
+                    return Err(input.error("duplicate `init` section"));
+                }
+                input.parse::<kw::init>()?;
+                let inner;
+                braced!(inner in input);
+                init = Some(inner.parse_terminated(InitEntry::parse, Token![,])?);
             } else if input.peek(Token![mod]) {
                 if mods.is_some() {
                     return Err(input.error("duplicate `mod` section"));
@@ -410,6 +445,7 @@ impl Parse for BuiltinTypeDef {
                 ));
             }
         }
+        let init = init.unwrap_or_default();
         let mods = mods.unwrap_or_default().into_iter().collect();
 
         Ok(Self {
@@ -420,6 +456,7 @@ impl Parse for BuiltinTypeDef {
             flags: flags.unwrap_or_default(),
             fns,
             consts,
+            init,
             mods,
         })
     }
@@ -435,6 +472,7 @@ impl BuiltinTypeDef {
             flags,
             fns,
             consts,
+            init,
             mods,
         } = self;
 
@@ -515,6 +553,15 @@ impl BuiltinTypeDef {
             }
         });
 
+        let init_registers = init.iter().map(|e| {
+            let ident = &e.name;
+            let expr = &e.expr;
+            let name_lit = LitStr::new(&ident.to_string(), ident.span());
+            quote! {
+                b = b.register(#name_lit, #expr);
+            }
+        });
+
         let mod_registers = mods.iter().map(|path| {
             quote! {
                 for (k, v) in #path::registry().into_inner() {
@@ -582,10 +629,28 @@ impl BuiltinTypeDef {
             }
         });
 
+        let init_metas = init.iter().map(|e| {
+            let name_lit = LitStr::new(&e.name.to_string(), e.name.span());
+            let doc_lit = LitStr::new(e.doc.as_deref().unwrap_or_default(), e.name.span());
+            let flags = MetaInfoFlags::default().into_tokens();
+            quote! {
+                ::duka_shared::docs::MetaInfo {
+                    name: #name_lit,
+                    doc: #doc_lit,
+                    example: None,
+                    info: ::duka_shared::docs::MetaItemInfo::Type { params: &[] },
+                    flags: #flags,
+                }
+            }
+        });
+
         let mod_metas = mods.iter().map(|path| quote! { #path::TYPE_MODULE_META });
 
-        let all_meta_list: Vec<TokenStream> =
-            fn_metas.chain(const_metas).chain(mod_metas).collect();
+        let all_meta_list: Vec<TokenStream> = fn_metas
+            .chain(const_metas)
+            .chain(init_metas)
+            .chain(mod_metas)
+            .collect();
 
         let meta_name = meta_name.unwrap_or_else(|| name.to_string());
         let meta_name_lit = LitStr::new(&meta_name, name.span());
@@ -607,6 +672,7 @@ impl BuiltinTypeDef {
                 // (`Has`, `Remove`, ...) must not shadow the bare root name.
                 #(#mod_registers)*
                 #(#const_registers)*
+                #(#init_registers)*
                 #(#fn_registers)*
                 b
             }

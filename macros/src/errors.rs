@@ -1,11 +1,87 @@
 use proc_macro2::Span;
-use quote::quote;
-use syn::{Attribute, Data, DeriveInput, Error, Fields, Ident, LitStr};
+use quote::{format_ident, quote};
+use syn::{Attribute, Data, DeriveInput, Error, Fields, LitStr, spanned::Spanned};
 
 macro_rules! err {
     ($msg: expr, $span: expr) => {
         Error::new($span, $msg)
     };
+}
+
+#[derive(Debug, Clone)]
+enum Interpolation {
+    Positioned,
+    Indexed(usize),
+    Named(String),
+}
+
+fn parse_template(str: &str) -> Result<Vec<Interpolation>, String> {
+    let mut res = vec![];
+    let mut chars = str.chars().peekable();
+    let mut in_part = false;
+
+    while let Some(char) = chars.peek() {
+        if *char == '{' {
+            chars.next();
+            if in_part {
+                in_part = false;
+            } else {
+                in_part = true;
+            }
+        } else if in_part {
+            if *char == '}' {
+                chars.next();
+                res.push(Interpolation::Positioned);
+                in_part = false;
+            } else if char.is_digit(10) {
+                let mut buffer = String::new();
+
+                while let Some(ch) = chars.peek() {
+                    if *ch == '}' {
+                        break;
+                    } else if ch.is_digit(10) {
+                        buffer.push(*ch);
+                        chars.next();
+                    } else {
+                        return Err(format!("Invalid number: {ch}"));
+                    }
+                }
+
+                chars.next_if_eq(&'}').ok_or("Expected \"}\" at end")?;
+                res.push(Interpolation::Indexed(
+                    buffer.parse::<usize>().map_err(|e| e.to_string())?,
+                ));
+                in_part = false;
+            } else if char.is_ascii_alphabetic() {
+                let mut buffer = String::new();
+
+                while let Some(ch) = chars.peek() {
+                    if *ch == '}' {
+                        break;
+                    } else if ch.is_ascii_alphanumeric() {
+                        buffer.push(*ch);
+                        chars.next();
+                    } else {
+                        return Err(format!("Invalid identifier: {ch}"));
+                    }
+                }
+
+                chars.next_if_eq(&'}').ok_or("Expected \"}\" at end")?;
+                res.push(Interpolation::Named(buffer));
+                in_part = false;
+            } else {
+                return Err(format!("Invalid interpolation character: {char}"));
+            }
+        } else {
+            chars.next();
+        }
+    }
+
+    if in_part {
+        return Err("Got single \"{\"".to_owned());
+    }
+
+    Ok(res)
 }
 
 pub fn generate_errors(input: DeriveInput) -> proc_macro2::TokenStream {
@@ -26,24 +102,144 @@ pub fn generate_errors(input: DeriveInput) -> proc_macro2::TokenStream {
             Err(e) => return e.into_compile_error(),
         })
         .unwrap_or_else(|| format!("{}", variant_name));
+        let template = match parse_template(&msg) {
+            Err(e) => return err!(e, Span::call_site()).into_compile_error(),
+            Ok(t) => t,
+        };
 
         match fields {
             Fields::Named(fields) => {
-                let field_names = fields.named.iter().map(|f| &f.ident);
-                let field_names_2 = field_names.clone();
+                let field_names = fields
+                    .named
+                    .iter()
+                    .filter_map(|f| f.ident.as_ref())
+                    .collect::<Vec<_>>();
+
+                let mut inserted: Vec<usize> = Vec::with_capacity(template.len());
+
+                let mut idx = 0usize;
+                for t in &template {
+                    match t {
+                        Interpolation::Indexed(_) => {
+                            return err!("Unsupported interpolation here", variant.span())
+                                .into_compile_error();
+                        }
+                        Interpolation::Named(name) => {
+                            // Named placeholders are captured from the bindings
+                            // the pattern introduces; only `{}` needs an
+                            // explicit argument.
+                            if field_names.iter().find(|i| **i == name).is_none() {
+                                return err!(format!("No such key: {name}"), variant.span())
+                                    .into_compile_error();
+                            }
+                        }
+                        Interpolation::Positioned => {
+                            if idx >= fields.named.len() {
+                                return err!(
+                                    format!(
+                                        "No {idx}{} field",
+                                        match idx {
+                                            1 => "st",
+                                            2 => "nd",
+                                            3 => "rd",
+                                            _ => "th",
+                                        }
+                                    ),
+                                    variant.span()
+                                )
+                                .into_compile_error();
+                            }
+
+                            if !inserted.contains(&idx) {
+                                inserted.push(idx);
+                            }
+
+                            idx += 1;
+                        }
+                    }
+                }
+
+                let inserted = inserted
+                    .into_iter()
+                    .map(|i| field_names[i])
+                    .collect::<Vec<_>>();
+
                 quote! {
-                    #name::#variant_name { #(#field_names_2),* } => {
-                        write!(f, #msg, #(#field_names),*)
+                    #name::#variant_name { #(#field_names),* } => {
+                        write!(f, #msg, #(#inserted),*)
                     }
                 }
             }
             Fields::Unnamed(fields) => {
-                let field_patterns = (0..fields.unnamed.len())
-                    .map(|i| Ident::new(&format!("_{}", i), Span::call_site()));
-                let field_patterns_2 = field_patterns.clone();
+                let field_names = fields
+                    .unnamed
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| format_ident!("_{i}"));
+                let mut inserted: Vec<usize> = Vec::with_capacity(template.len());
+
+                let mut idx = 0usize;
+                for t in &template {
+                    match t {
+                        Interpolation::Indexed(idx) => {
+                            if *idx >= fields.unnamed.len() {
+                                return err!(
+                                    format!(
+                                        "No {idx}{} field",
+                                        match idx {
+                                            1 => "st",
+                                            2 => "nd",
+                                            3 => "rd",
+                                            _ => "th",
+                                        }
+                                    ),
+                                    variant.span()
+                                )
+                                .into_compile_error();
+                            }
+
+                            if !inserted.contains(idx) {
+                                inserted.push(*idx);
+                            }
+                        }
+                        Interpolation::Named(_) => {
+                            return err!("Unsupported interpolation here", variant.span())
+                                .into_compile_error();
+                        }
+                        Interpolation::Positioned => {
+                            if idx >= fields.unnamed.len() {
+                                return err!(
+                                    format!(
+                                        "No {idx}{} field",
+                                        match idx {
+                                            1 => "st",
+                                            2 => "nd",
+                                            3 => "rd",
+                                            _ => "th",
+                                        }
+                                    ),
+                                    variant.span()
+                                )
+                                .into_compile_error();
+                            }
+
+                            if !inserted.contains(&idx) {
+                                inserted.push(idx);
+                            }
+
+                            idx += 1;
+                        }
+                    }
+                }
+
+                let inserted = inserted
+                    .into_iter()
+                    .map(|i| format_ident!("_{i}"))
+                    .collect::<Vec<_>>();
+
                 quote! {
-                    #name::#variant_name( #(#field_patterns_2),* ) => {
-                        write!(f, #msg, #(#field_patterns),*)
+                    #name::#variant_name( #(#field_names),* ) => {
+                        write!(f, #msg, #(#inserted),*)
                     }
                 }
             }

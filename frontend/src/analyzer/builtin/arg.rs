@@ -1,7 +1,7 @@
 use crate::analyzer::TypeValue;
 use crate::analyzer::tyval::TypeValueExt;
 use duka_shared::{
-    dtype::{Constraint, TypeKind, Units},
+    dtype::{Constraint, TypeKind, Unit},
     value::ConstValue,
 };
 
@@ -26,7 +26,7 @@ pub fn string_arg(value: &TypeValue) -> Result<String, String> {
     }
 }
 
-pub(crate) fn units_of(value: &TypeValue) -> Result<Units, String> {
+pub(crate) fn units_of(value: &TypeValue) -> Result<Unit, String> {
     let ty = value.to_type();
     let TypeKind::Record(fields, _) = &(ty).kind else {
         return Err(format!("expected a unit, got {ty}"));
@@ -45,5 +45,5 @@ pub(crate) fn units_of(value: &TypeValue) -> Result<Units, String> {
             exp,
         ));
     }
-    Ok(Units::normalized(items))
+    Ok(Unit::from_vec(items))
 }
