@@ -40,14 +40,13 @@ impl<L: Display + PartialEq> Display for DukaType<L> {
             };
         }
 
-        if let Some(n) = self.modifiers.nilability {
+        // `Nonnilable` is an override used inside the checker, not something a
+        // reader needs to see: a type without `?` already says it is non-nil.
+        if matches!(self.modifiers.nilability, Some(Nilability::Nilable)) {
             if matches!(self.kind, TypeKind::Function(_) | TypeKind::Union(_)) {
                 rendered = format!("({rendered})")
             }
-            match n {
-                Nilability::Nilable => rendered.push('?'),
-                Nilability::Nonnilable => rendered.push('!'),
-            }
+            rendered.push('?');
         }
 
         f.write_str(&rendered)

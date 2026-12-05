@@ -116,7 +116,7 @@
         },
         "special-variable": {
             "name": "variable.language.duka",
-            "match": "\\b(self|super|provide|ensure)\\b"
+            "match": "\\b(self|super|provide|fail|concept|ensure)\\b"
         },
         "keyword": {
             "patterns": [

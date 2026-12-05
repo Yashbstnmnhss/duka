@@ -17,10 +17,13 @@ use crate::analyzer::builtin::arg::{TypeResult, get_str, plain, string_arg};
 use crate::analyzer::eval::compose_contributions;
 use crate::analyzer::modules::ModuleMap;
 use crate::analyzer::objects::ObjectType;
-use crate::analyzer::tyval::{TypeClosure, TypeLeaf, TypeValue, TypeValueExt, has_typefn_value};
+use crate::analyzer::tyval::{
+    TypeClosure, TypeLeaf, TypeValue, TypeValueExt, concept_err, has_typefn_value,
+};
 
 pub mod arg;
 mod brands;
+mod concepts;
 mod effects;
 mod patterns;
 mod units;
@@ -230,8 +233,6 @@ impl TypeBuiltinsContext {
     }
 }
 
-/// 对应 backend 的 `builtin::register_all(heap, &mut VMContext)`：把宏生成的
-/// `registry()` 和静态元数据源装进一个上下文实例。
 pub fn register_all(ctx: &mut TypeBuiltinsContext) {
     ctx.register_decl(TYPE_MODULE_META);
     for (name, value) in registry().into_inner() {
@@ -245,6 +246,7 @@ pub fn register_all(ctx: &mut TypeBuiltinsContext) {
         ("Effects", effects::registry().into_inner()),
         ("Brands", brands::registry().into_inner()),
         ("Units", units::registry().into_inner()),
+        ("Concepts", concepts::registry().into_inner()),
     ] {
         let fields: Vec<(ConstValue, Box<TypeValue>)> = values
             .into_iter()
@@ -276,6 +278,24 @@ duka_builtin_type_def! {
     flags(@feature("type-context"))
 
     fn {
+        #[duka_builtin(doc = "Hand a type back while keeping the constraints its evaluation contributed", params(A: type), env)]
+        fn provide(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
+            if v.len() != 1 {
+                return Err("provide expects exactly one argument".to_owned());
+            }
+            let constraints = match __env.marks.and_then(|m| m.first()).map(|r| r.start) {
+                Some(start) => __env.take_contributed(start),
+                None => vec![],
+            };
+            __env.provided.extend(constraints.iter().cloned());
+            Ok((v.into_iter().next().expect("Checked"), constraints))
+        },
+        #[duka_builtin(doc = "Fail a concept goal with a reason", count = 1)]
+        fn fail(v: Box<[TypeValue]>) -> TypeResult {
+            let reason = v.into_iter().next().unwrap_or_else(|| tv!(Type::Nil));
+            Ok((concept_err(reason), vec![]))
+        },
+
         #[duka_builtin(doc = "Throw an error with a message", count = 1)]
         fn Error(v: Box<[TypeValue]>) -> TypeResult {
             Err(v[0].to_string())
@@ -823,19 +843,6 @@ duka_builtin_type_def! {
             plain(tv!(Type::Literal(ConstValue::Bool(matches!( &(v.into_iter().next().expect("Checked").to_type()).kind, TypeKind::Tuple(..))))))
         },
 
-        #[duka_builtin(doc = "Hand a type back while keeping the constraints its evaluation contributed", params(A: type), env)]
-        fn provide(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
-            if v.len() != 1 {
-                return Err("provide expects exactly one argument".to_owned());
-            }
-            let constraints = match __env.marks.and_then(|m| m.first()).map(|r| r.start) {
-                Some(start) => __env.take_contributed(start),
-                None => vec![],
-            };
-            __env.provided.extend(constraints.iter().cloned());
-            Ok((v.into_iter().next().expect("Checked"), constraints))
-        },
-
         #[duka_builtin(doc = "Narrow A when C does not answer -- impossible once C does", params(A: type, C: type), env)]
         fn Not(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
             if let Some(marks) = __env.marks {
@@ -958,7 +965,7 @@ duka_builtin_type_def! {
         },
     }
 
-    mod { patterns, effects, brands ,units }
+    mod { patterns, effects, brands, units, concepts }
 }
 
 pub use self::TYPE_MODULE_META as TYPE_BUILTINS_META;

@@ -37,7 +37,7 @@ use crate::{
         eval::{EvalCtx, EvalCtxInit},
         modules::DukaSourceProvider,
         objects::{self, MethodLink, ObjectMethod, ObjectType},
-        tyval::{TypeLeaf, TypeValue, TypeValueExt, tv},
+        tyval::{ConceptAnswer, TypeLeaf, TypeValue, TypeValueExt, tv},
     },
     parser::ast::{
         Attrs, Block, DestructingTerm, Destructuring, DukaChunk, Expr, Field, FuncBody,
@@ -959,7 +959,42 @@ impl InferredReturns {
     }
 }
 
-#[inline]
+/// What a concept goal answered. `Ok`/`Deferred` carry the output types; only
+/// `Err` fails the goal. A bare value is the legacy spelling: it stands for a
+/// single output, and its truth is Duka's own (`false`/`nil`/`never` fail).
+enum ConceptOutcome {
+    Ok(Vec<Type>),
+    /// `Some` is an explicit reason from `fail`; `None` is a legacy bare
+    /// false/nil/never, whose diagnostic still names the call's arguments.
+    Err(Option<Type>),
+    Deferred(Vec<Type>),
+}
+
+fn concept_outcome(value: &TypeValue) -> ConceptOutcome {
+    // A call's result is tagged with the call that produced it; the answer is
+    // under the tag, not the tag itself.
+    let value = value.untag();
+    match &value.kind {
+        TypeKind::Ext(TypeLeaf::Answer(answer)) => match &**answer {
+            ConceptAnswer::Ok(payloads) => {
+                ConceptOutcome::Ok(payloads.iter().map(|p| p.to_type()).collect())
+            }
+            ConceptAnswer::Err(reason) => ConceptOutcome::Err(Some(reason.to_type())),
+            ConceptAnswer::Deferred(payloads) => {
+                ConceptOutcome::Deferred(payloads.iter().map(|p| p.to_type()).collect())
+            }
+        },
+        _ => {
+            let ty = value.to_type();
+            if concept_holds(&ty) {
+                ConceptOutcome::Ok(vec![ty])
+            } else {
+                ConceptOutcome::Err(None)
+            }
+        }
+    }
+}
+
 fn build_concept_err(node: &NodeKind, args: Option<&str>) -> DukaSemanticError {
     match node {
         NodeKind::Literal(l) => {
@@ -1587,6 +1622,76 @@ impl<'a> TypeCheckerCtx<'a> {
         self.resolve_type_with(ty, contributed, false)
     }
 
+    /// The evaluator's answer before it is collapsed into a `Type`. Concept
+    /// goals need this: their `Ok`/`Err`/`Deferred` result is an evaluator
+    /// intermediate, not a value-level type.
+    fn resolve_type_value(&mut self, ty: &TypeDesc) -> TypeValue {
+        self.resolve_type_value_with_constraints(ty).0
+    }
+
+    fn resolve_type_value_with_constraints(
+        &mut self,
+        ty: &TypeDesc,
+    ) -> (TypeValue, Vec<Constraint>) {
+        self.record_type_members(ty);
+        match ty {
+            TypeDesc::Pure(t) => (tv!(t.clone()), vec![]),
+            other => {
+                let contributed = Rc::new(RefCell::new(Vec::new()));
+                let init = EvalCtxInit {
+                    source: self.env.source.clone(),
+                    contributed: contributed.clone(),
+                    viewer: self.env.viewer.clone(),
+                    type_fns: self.env.type_fns,
+                    inline_type_fns: self.env.inline_type_fns,
+                    objects: self.env.objects,
+                    enums: self.env.enums,
+                    userdata_types: self.env.userdata_types,
+                    aliases: self.env.aliases,
+                    type_values: self.env.type_values,
+                    results: self.env.call_cache.clone(),
+                    modules: Some(self.env.modules),
+                    provider: self.env.provider,
+                    report_errors: false,
+                    module: self.env.module.clone(),
+                };
+                let (value, guarantees, errs) = {
+                    let self_ty = self.current_self().map(tv);
+                    let report_span = self.report_span;
+                    let mut hook = |t: &TypeDesc| match t {
+                        TypeDesc::TypeOf(expr, _) => Some(tv!(self.infer_expr(expr))),
+                        TypeDesc::Named(name, _) => {
+                            if self
+                                .env
+                                .viewer
+                                .lookup_type(name)
+                                .is_some_and(|s| s.symbol_type.is_enum())
+                            {
+                                None
+                            } else {
+                                self.lookup_type(name).map(tv)
+                            }
+                        }
+                        _ => None,
+                    };
+                    let mut ev = EvalCtx::new(init)
+                        .with_hook(Some(&mut hook))
+                        .with_self_ty(self_ty);
+                    if let Some(span) = report_span {
+                        ev = ev.with_report_span(span);
+                    }
+                    let value = ev.eval_type(other);
+                    let provided = std::mem::take(&mut ev.provided);
+                    ev.contributed.borrow_mut().extend(provided);
+                    let guarantees = contributed.borrow().clone();
+                    (value, guarantees, std::mem::take(&mut ev.errors))
+                };
+                self.out.errors.extend(errs);
+                (value, guarantees)
+            }
+        }
+    }
+
     fn resolve_type_with(
         &mut self,
         ty: &TypeDesc,
@@ -1871,10 +1976,20 @@ impl<'a> TypeCheckerCtx<'a> {
                         }
                         continue;
                     }
-                    if !self.concept_truth(cond, *span, params) {
-                        self.err(build_concept_err(&cond.0, None), *span);
-                    }
-                    let ty = self.resolve_type_quiet(&TypeDesc::Expr(cond.clone()));
+                    let value = self.resolve_type_value(&TypeDesc::Expr(cond.clone()));
+                    let ty = match concept_outcome(&value) {
+                        ConceptOutcome::Ok(payloads) | ConceptOutcome::Deferred(payloads) => {
+                            match payloads.len() {
+                                0 => Type::Nil,
+                                1 => payloads.into_iter().next().unwrap_or(Type::Nil),
+                                _ => Type::TypeTuple(payloads, None),
+                            }
+                        }
+                        ConceptOutcome::Err(_) => {
+                            self.err(build_concept_err(&cond.0, None), *span);
+                            continue;
+                        }
+                    };
                     for bind in destructuring::bind(names, &ty) {
                         if let destructuring::Bind::Named(name, found) = bind {
                             self.declare(&name.0, name.1, found.unwrap_or_else(|| ty.clone()));
@@ -1909,8 +2024,11 @@ impl<'a> TypeCheckerCtx<'a> {
         if type_expr_names_type_param(cond, params) {
             return true;
         }
-        let ty = self.resolve_type(&TypeDesc::Expr(Box::new(cond.clone())));
-        concept_holds(&ty)
+        let value = self.resolve_type_value(&TypeDesc::Expr(Box::new(cond.clone())));
+        matches!(
+            concept_outcome(&value),
+            ConceptOutcome::Ok(_) | ConceptOutcome::Deferred(_)
+        )
     }
 
     fn ensure_of(body: &FuncBody) -> Option<Box<Expr>> {
@@ -5785,24 +5903,16 @@ impl TypeCheckerCtx<'_> {
                     }
                     let saved_report_span = self.report_span;
                     self.report_span = Some(call_span);
-                    let (ty, guarantees) =
-                        self.resolve_type_and_constraints(&TypeDesc::Expr(cond.clone()));
+                    let (value, guarantees) =
+                        self.resolve_type_value_with_constraints(&TypeDesc::Expr(cond.clone()));
                     self.report_span = saved_report_span;
                     self.scopes.types.pop();
-                    if mentions_param(&ty) {
-                        continue;
-                    }
-                    if matches!(
-                        &(ty).kind,
-                        TypeKind::Literal(ConstValue::Bool(false))
-                            | TypeKind::Literal(ConstValue::Nil)
-                            | TypeKind::Nil
-                            | TypeKind::Never
-                    ) {
-                        let args = match &cond.0 {
-                            NodeKind::Call(_, call_args) => {
-                                let rendered: Vec<String> =
-                                    call_args
+                    if let ConceptOutcome::Err(reason) = concept_outcome(&value) {
+                        let args =
+                            match reason {
+                                Some(reason) => reason.to_string(),
+                                None => match &cond.0 {
+                                    NodeKind::Call(_, call_args) => call_args
                                         .iter()
                                         .map(|a| {
                                             solution
@@ -5811,11 +5921,11 @@ impl TypeCheckerCtx<'_> {
                                                 )))
                                                 .to_string()
                                         })
-                                        .collect();
-                                rendered.join(", ")
-                            }
-                            _ => String::new(),
-                        };
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                    _ => String::new(),
+                                },
+                            };
                         self.err(build_concept_err(&cond.0, Some(&args)), call_span);
                         break;
                     }
@@ -5839,23 +5949,24 @@ impl TypeCheckerCtx<'_> {
                     }
                     let saved_report_span = self.report_span;
                     self.report_span = Some(call_span);
-                    let (ty, guarantees) =
-                        self.resolve_type_and_constraints(&TypeDesc::Expr(cond.clone()));
+                    let (value, guarantees) =
+                        self.resolve_type_value_with_constraints(&TypeDesc::Expr(cond.clone()));
                     self.report_span = saved_report_span;
                     self.scopes.types.pop();
-                    if mentions_param(&ty) {
-                        continue;
-                    }
-                    if matches!(
-                        &(ty).kind,
-                        TypeKind::Literal(ConstValue::Bool(false))
-                            | TypeKind::Literal(ConstValue::Nil)
-                            | TypeKind::Nil
-                            | TypeKind::Never
-                    ) {
-                        self.err(build_concept_err(&cond.0, None), call_span);
-                        break;
-                    }
+                    let ty = match concept_outcome(&value) {
+                        ConceptOutcome::Ok(payloads) | ConceptOutcome::Deferred(payloads) => {
+                            match payloads.len() {
+                                0 => Type::Nil,
+                                1 => payloads.into_iter().next().unwrap_or(Type::Nil),
+                                _ => Type::TypeTuple(payloads, None),
+                            }
+                        }
+                        ConceptOutcome::Err(reason) => {
+                            let rendered = reason.map(|r| r.to_string()).unwrap_or_default();
+                            self.err(build_concept_err(&cond.0, Some(&rendered)), call_span);
+                            break;
+                        }
+                    };
                     for bind in destructuring::bind(names, &ty) {
                         if let destructuring::Bind::Named(name, found) = bind {
                             self.scopes
@@ -7414,6 +7525,11 @@ fn type_expr_names_type_param(expr: &Expr, params: &[Box<str>]) -> bool {
         fn visit_node(&mut self, expr: &Expr) {
             if let NodeKind::TypeLit(td) = &expr.0 {
                 self.1 |= type_desc_names_any(td, self.0);
+                // A type-level call is held as `TypeDesc::Expr`; the derived
+                // TypeDesc visitor does not descend into it.
+                if let TypeDesc::Expr(e) = td {
+                    self.1 |= type_expr_names_type_param(e, self.0);
+                }
             }
             // In a concept expression a bare path names a type: `Addable(T)`
             // mentions the parameter `T`.
@@ -11210,7 +11326,7 @@ return 0
                 _ => None,
             })
             .expect("g(2) against an annotation of 1 is a mismatch");
-        assert_eq!(mismatch, ("1".to_owned(), "2!".to_owned()));
+        assert_eq!(mismatch, ("1".to_owned(), "2".to_owned()));
     }
 
     #[test]

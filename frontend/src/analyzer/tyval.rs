@@ -187,9 +187,24 @@ impl TypeUserDataPayload for Brand {
 pub enum TypeLeaf {
     Final(Type),
     Closure(Box<TypeClosure>),
-    Tagged { ty: Box<TypeContext>, id: usize },
+    Tagged {
+        ty: Box<TypeContext>,
+        id: usize,
+    },
     Constraints(Box<[Constraint]>),
     UserData(TypeUserData),
+    /// The answer of a concept goal. It is an evaluator intermediate, never a
+    /// `Type`: success carries its outputs, failure carries a reason, and a
+    /// deferred answer carries symbolic outputs for a declaration still holding
+    /// unbound type parameters.
+    Answer(Box<ConceptAnswer>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConceptAnswer {
+    Ok(Box<[TypeValue]>),
+    Err(TypeValue),
+    Deferred(Box<[TypeValue]>),
 }
 
 impl PartialEq for TypeLeaf {
@@ -200,6 +215,7 @@ impl PartialEq for TypeLeaf {
             (Self::Tagged { ty: a, .. }, Self::Tagged { ty: b, .. }) => a == b,
             (Self::Constraints(a), Self::Constraints(b)) => a == b,
             (Self::UserData(a), Self::UserData(b)) => a == b,
+            (Self::Answer(a), Self::Answer(b)) => a == b,
             _ => false,
         }
     }
@@ -228,6 +244,11 @@ impl Display for TypeLeaf {
             TypeLeaf::Closure(tc) => write!(f, "Closure({})", tc.name()),
             TypeLeaf::Constraints(cs) => write!(f, "constraints[{}]", cs.len()),
             TypeLeaf::UserData(d) => write!(f, "{}", d.payload.display()),
+            TypeLeaf::Answer(a) => match &**a {
+                ConceptAnswer::Ok(_) => write!(f, "concept ok"),
+                ConceptAnswer::Err(_) => write!(f, "concept err"),
+                ConceptAnswer::Deferred(_) => write!(f, "concept deferred"),
+            },
         }
     }
 }
@@ -319,7 +340,9 @@ pub fn to_type_lossy(value: &TypeContext) -> Type {
         TypeKind::Ext(TypeLeaf::Tagged { ty, .. }) => {
             return with_context_modifiers(to_type_lossy(ty), &value.modifiers);
         }
-        TypeKind::Ext(TypeLeaf::Closure(_)) | TypeKind::Ext(TypeLeaf::Constraints(_)) => {
+        TypeKind::Ext(TypeLeaf::Closure(_))
+        | TypeKind::Ext(TypeLeaf::Constraints(_))
+        | TypeKind::Ext(TypeLeaf::Answer(_)) => {
             return Type::Any;
         }
         TypeKind::Ext(TypeLeaf::UserData(d)) => return d.payload.as_type(),
@@ -746,6 +769,7 @@ pub fn collapse(value: &TypeContext) -> Type {
         TypeLeaf::Closure(_) => DukaType::Function(None), // FIXME
         TypeLeaf::Constraints(_) => DukaType::Any,
         TypeLeaf::UserData(d) => d.payload.as_type(),
+        TypeLeaf::Answer(_) => DukaType::Any,
     };
     if let TypeKind::Ext(ext) = &value.kind {
         return with_context_modifiers(leaf(ext), &value.modifiers);
@@ -954,6 +978,23 @@ pub fn tv(value: Type) -> TypeValue {
 #[inline(always)]
 pub fn closure(value: Box<TypeClosure>) -> TypeValue {
     DukaType::Ext(TypeLeaf::Closure(value))
+}
+
+#[inline(always)]
+pub fn concept_ok(payloads: Box<[TypeValue]>) -> TypeValue {
+    DukaType::Ext(TypeLeaf::Answer(Box::new(ConceptAnswer::Ok(payloads))))
+}
+
+#[inline(always)]
+pub fn concept_err(reason: TypeValue) -> TypeValue {
+    DukaType::Ext(TypeLeaf::Answer(Box::new(ConceptAnswer::Err(reason))))
+}
+
+#[inline(always)]
+pub fn concept_deferred(payloads: Box<[TypeValue]>) -> TypeValue {
+    DukaType::Ext(TypeLeaf::Answer(Box::new(ConceptAnswer::Deferred(
+        payloads,
+    ))))
 }
 
 #[inline(always)]

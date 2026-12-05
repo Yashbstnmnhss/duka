@@ -3293,11 +3293,28 @@ impl Parser<Token> {
 
         let ret = if self.config.type_annotations && self.then(TokenKind::Colon)? {
             let start = self.current_span;
+            // `: concept [type, type]` declares a concept type function: the
+            // return types name the goal's outputs.
+            if matches!(&self.peek_token(0)?.0, TokenKind::Ident(name) if name == "concept") {
+                self.next_token()?;
+            }
             let saved_kind = self.kinding_context;
             self.kinding_context = true;
-            let read = self.parse_fn_returns();
+            let empty = matches!(
+                self.peek_token(0)?.0,
+                TokenKind::If
+                    | TokenKind::Assign
+                    | TokenKind::Do
+                    | TokenKind::Local
+                    | TokenKind::Return
+                    | TokenKind::LBrace
+            );
+            let read = (!empty).then(|| self.parse_fn_returns());
             self.kinding_context = saved_kind;
-            let (tys, var_arg, ensure, var_arg_bind) = read?;
+            let (tys, var_arg, ensure, var_arg_bind) = match read {
+                Some(read) => read?,
+                None => ([].into(), false, None, None),
+            };
             Some(ReturnAnnotation {
                 tys,
                 var_arg,
@@ -3515,13 +3532,32 @@ impl Parser<Token> {
     ) -> Result<FuncBody, DukaSpannedError> {
         let ret = if self.config.type_annotations && self.then(TokenKind::Colon)? {
             let start = self.current_span;
+            // The `concept` marker is contextual: it only means anything in a
+            // type function's return annotation.
+            if kind_returns
+                && matches!(&self.peek_token(0)?.0, TokenKind::Ident(name) if name == "concept")
+            {
+                self.next_token()?;
+            }
             let saved_kind = self.kinding_context;
             if kind_returns {
                 self.kinding_context = true;
             }
-            let read = self.parse_fn_returns();
+            let empty = matches!(
+                self.peek_token(0)?.0,
+                TokenKind::If
+                    | TokenKind::Assign
+                    | TokenKind::Do
+                    | TokenKind::Local
+                    | TokenKind::Return
+                    | TokenKind::LBrace
+            );
+            let read = (!empty).then(|| self.parse_fn_returns());
             self.kinding_context = saved_kind;
-            let (tys, var_arg, ensure, var_arg_bind) = read?;
+            let (tys, var_arg, ensure, var_arg_bind) = match read {
+                Some(read) => read?,
+                None => ([].into(), false, None, None),
+            };
             Some(ReturnAnnotation {
                 tys,
                 var_arg,

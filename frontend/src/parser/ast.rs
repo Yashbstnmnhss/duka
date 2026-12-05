@@ -1546,6 +1546,13 @@ impl TypeDesc {
                     returns: returns.into(),
                 }))))
             }
+            Self::TypeTuple(items, _) => Some(Kind::Shape(
+                KindShape::Tuple,
+                items
+                    .iter()
+                    .map(|item| item.kind_of().unwrap_or(Kind::AnyType))
+                    .collect(),
+            )),
             Self::ShapeTypeKind(ks, inner, _) => Some(Kind::Shape(
                 *ks,
                 inner

@@ -6,9 +6,7 @@
 
 use std::collections::HashMap;
 
-use duka_shared::dtype::{
-    DukaType, FunctionType, Type, TypeKind, TypeVarBehavior, TypeVarMode,
-};
+use duka_shared::dtype::{DukaType, FunctionType, Type, TypeKind, TypeVarBehavior, TypeVarMode};
 use duka_shared::errors::Span;
 
 use crate::analyzer::objects::{self, ObjectType};
