@@ -5,7 +5,7 @@ use duka_shared::dtype::{
 use duka_shared::value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt};
 
 use super::{TypeResult, plain, string_arg};
-use crate::analyzer::tyval::{TypeValue, TypeValueExt};
+use crate::analyzer::typevalue::{TypeValue, TypeValueExt};
 
 #[inline(always)]
 fn pat_of(base: Type, pred: Pred) -> TypeResult {

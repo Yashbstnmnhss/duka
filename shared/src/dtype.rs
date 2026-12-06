@@ -179,6 +179,18 @@ impl TypeModifiers {
         self.marks
             .retain(|i| !matches!(i, TypeMark::Label(Label::Nominal(l)) if &*l.0 == who));
     }
+    pub fn get_unit(&self) -> Option<Unit> {
+        self.marks
+            .iter()
+            .find_map(|i| {
+                if let TypeMark::Label(Label::Unit(u)) = i {
+                    Some(u)
+                } else {
+                    None
+                }
+            })
+            .cloned()
+    }
     pub fn push_mark(&mut self, mark: TypeMark) {
         match &mark {
             TypeMark::Label(Label::Unit(_)) => {

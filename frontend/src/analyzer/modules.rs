@@ -441,7 +441,7 @@ fn collect_module(
     let m = ModuleType {
         key: key.clone(),
         source: Arc::new(chunk.source_info.clone()),
-        analysis: Arc::new(data.1),
+        analysis: Arc::new(data.0.1),
         exported,
         value,
     };
@@ -1139,7 +1139,7 @@ mod tests {
         let (data, _errs) = TypeEval.analyze_with_provider(&chunk, data, Some(provider));
         let checker = TypeChecker::default();
         let (data, _errs) = checker.analyze_with_modules(&chunk, data, Some(provider));
-        data.1
+        data.0.1
     }
 
     #[test]

@@ -11,6 +11,8 @@ use crate::pipeline::{
 };
 use clap::{ArgAction, Parser as ClapParser, Subcommand, ValueEnum};
 use colored::Colorize;
+use duka_lib::duka_frontend::analyzer::ScopeAnalysis;
+use duka_lib::duka_frontend::analyzer::prelude::inject_type_prelude;
 use duka_lib::duka_frontend::transpiler::DebugTranspiler;
 use duka_lib::duka_frontend::{
     analyzer::{ScopeAnalyzer, TypeChecker},
@@ -21,7 +23,7 @@ use duka_lib::duka_frontend::{
     prelude::*,
 };
 use duka_lib::duka_gc::Heap;
-use duka_lib::duka_shared::types::SourceName;
+use duka_lib::duka_shared::types::{DukaTypeChecker, SourceName};
 use duka_lib::duka_shared::{
     config::{DukaAnalyzerConfig, DukaIRConfig, DukaLexerConfig, DukaParserConfig, StrictConfig},
     constants::COMPILED_SUFFIX,
@@ -398,9 +400,7 @@ fn handle_type_query(rl: &mut Editor<DukaHelper, FileHistory>, src: String) -> R
     Ok(())
 }
 
-fn analyze_with_prelude(
-    chunk: &DukaChunk,
-) -> Option<duka_lib::duka_frontend::analyzer::ScopeAnalysis> {
+fn analyze_with_prelude(chunk: &DukaChunk) -> Option<ScopeAnalysis> {
     let cfg = DukaAnalyzerConfig {
         type_annotations: true,
         var_default_local: false,
@@ -411,13 +411,19 @@ fn analyze_with_prelude(
         return None;
     }
     let (cfg2, mut sa) = d0;
-    duka_lib::duka_frontend::analyzer::prelude::inject_type_prelude(&mut sa);
-    let pipeline = BasicAnalyzer.chain(TypeChecker::default());
-    let (d1, errs) = pipeline.analyze(chunk, (cfg2, sa));
-    if errs.filter(|e| e.level == DukaErrorLevel::Error).count() > 0 {
+    inject_type_prelude(&mut sa);
+    let (d1, errs) = BasicAnalyzer.analyze(chunk, (cfg2, sa));
+    let (d2, errs2) = TypeChecker::default().check(chunk, d1, None);
+
+    if errs
+        .chain(errs2)
+        .filter(|e| e.level == DukaErrorLevel::Error)
+        .count()
+        > 0
+    {
         return None;
     }
-    Some(d1.1)
+    Some(d2.0.1)
 }
 
 const PROBE: &str = "__private_ReplProbe__";
@@ -661,15 +667,19 @@ fn do_cmd(cmd: Commands) -> Result<()> {
 
                 let errs: Vec<_> = Adapter.adapt(&mut chunk).1.collect();
 
-                let analyzer = ScopeAnalyzer.chain(BasicAnalyzer).chain(TypeChecker::default());
-                let (mut checked_data, diagnostics) = analyzer.analyze(
+                let analyzer = ScopeAnalyzer.chain(BasicAnalyzer);
+                let (data, diagnostics) = analyzer.analyze(
                     &chunk,
                     DukaAnalyzerConfig {
                         var_default_local: false,
                         ..Default::default()
                     },
                 );
-                let diags: Vec<_> = diagnostics.chain(errs).collect();
+
+                let (mut checked_data, diagnostics2) =
+                    TypeChecker::default().check(&chunk, data, None);
+
+                let diags: Vec<_> = diagnostics.chain(diagnostics2).chain(errs).collect();
                 let (errors, warnings): (Vec<_>, Vec<_>) = diags
                     .into_iter()
                     .partition(|e| e.level == DukaErrorLevel::Error);
@@ -711,7 +721,7 @@ fn do_cmd(cmd: Commands) -> Result<()> {
                     &mut proto,
                     OptimizeData {
                         evidence: Some(TypeEvidence::new(std::mem::take(
-                            &mut checked_data.1.type_at_span,
+                            &mut checked_data.0.1.type_at_span,
                         ))),
                     },
                 );

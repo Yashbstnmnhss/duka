@@ -108,13 +108,9 @@ impl TypeUserDataPayload for Pred {
     }
 }
 
+#[inline]
 fn units_from(value: &TypeValue) -> Option<Unit> {
-    if let TypeKind::Ext(TypeLeaf::UserData(d)) = &value.untag().kind
-        && d.payload.type_name() == ctype::UNIT_UD
-    {
-        return d.payload.as_any().downcast_ref::<Unit>().cloned();
-    }
-    units_of(value).ok()
+    units_of(value)
 }
 
 pub(crate) fn unit_table_type(units: &Unit) -> Type {
@@ -163,8 +159,8 @@ impl TypeUserDataPayload for Unit {
                     .push_mark(TypeMark::Label(Label::Unit(self.clone())));
                 return Some(ty);
             }
-            BinOp::Multiply => Unit::mul(self, &units_from(other)?),
-            BinOp::Divide => Unit::div(self, &units_from(other)?),
+            BinOp::Multiply => self.mul(&units_from(other)?),
+            BinOp::Divide => self.div(&units_from(other)?),
             BinOp::Pow => match &(other.to_type()).kind {
                 TypeKind::Literal(ConstValue::Int(n)) => self.pow(i32::try_from(*n).ok()?),
                 _ => return None,
@@ -234,6 +230,16 @@ pub fn new_nominal_ud(name: &str) -> Result<TypeLeaf, String> {
 /// Apply a type-context userdata's own operator to another value. This is what
 /// a builtin has to call to get the same algebra the evaluator gives an operator
 /// written between two userdata values.
+/// The unit a value is, when the value itself is a standalone label userdata.
+pub fn userdata_unit(value: &TypeValue) -> Option<Unit> {
+    match &untag(value).kind {
+        TypeKind::Ext(TypeLeaf::UserData(data)) => {
+            data.payload.as_any().downcast_ref::<Unit>().cloned()
+        }
+        _ => None,
+    }
+}
+
 /// The nominal a value is, when the value itself is a standalone label userdata.
 pub fn userdata_nominal(value: &TypeValue) -> Option<Nominal> {
     match &untag(value).kind {

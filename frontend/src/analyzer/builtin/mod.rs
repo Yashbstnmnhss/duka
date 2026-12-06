@@ -17,7 +17,7 @@ use crate::analyzer::builtin::arg::{TypeResult, get_str, plain, string_arg};
 use crate::analyzer::eval::compose_contributions;
 use crate::analyzer::modules::ModuleMap;
 use crate::analyzer::objects::ObjectType;
-use crate::analyzer::tyval::{
+use crate::analyzer::typevalue::{
     TypeClosure, TypeLeaf, TypeValue, TypeValueExt, concept_err, has_typefn_value,
 };
 
@@ -177,25 +177,21 @@ pub struct TypeBuiltinsContext {
 }
 
 impl TypeBuiltinsContext {
-    /// 空上下文，供宿主登记自己的类型 builtin。
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 带全部内建类型 builtin 的上下文。
     pub fn with_builtins() -> Self {
         let mut ctx = Self::new();
         register_all(&mut ctx);
         ctx
     }
 
-    /// 登记一个类型值。
     pub fn register_value(&mut self, name: impl Into<Box<str>>, value: TypeValue) -> &mut Self {
         self.values.insert(name.into(), value);
         self
     }
 
-    /// 登记一个 Rust 类型函数：值与声明一次完成，不需要静态元数据配合。
     pub fn register_func(
         &mut self,
         name: &'static str,
@@ -216,18 +212,15 @@ impl TypeBuiltinsContext {
         )
     }
 
-    /// 登记已有声明（内建模块树或单个条目）。
     pub fn register_decl(&mut self, meta: MetaInfo) -> &mut Self {
         self.decls.push(meta);
         self
     }
 
-    /// 按名字取回类型值。
     pub fn value(&self, name: &str) -> Option<TypeValue> {
         self.values.get(name).cloned()
     }
 
-    /// 顶层声明，供注入器遍历。
     pub fn decls(&self) -> &[MetaInfo] {
         &self.decls
     }
@@ -249,14 +242,20 @@ pub fn register_all(ctx: &mut TypeBuiltinsContext) {
         ("Concepts", concepts::registry().into_inner()),
     ] {
         let fields: Vec<(ConstValue, Box<TypeValue>)> = values
-            .into_iter()
+            .iter()
             .map(|(name, value)| {
                 (
                     ConstValue::String(name.as_bytes().to_vec().into_boxed_slice()),
-                    Box::new(value),
+                    Box::new(value.clone()),
                 )
             })
             .collect();
+        // Keep each member under its qualified name too: a module member can be
+        // a userdata value whose `Type` materialization is not the value itself.
+        for (name, value) in values {
+            let qualified = format!("{module}.{name}").into_boxed_str();
+            ctx.register_value(qualified, value);
+        }
         ctx.register_value(module, DukaType::TypeTable(fields, None));
     }
 }
@@ -278,7 +277,12 @@ duka_builtin_type_def! {
     flags(@feature("type-context"))
 
     fn {
-        #[duka_builtin(doc = "Hand a type back while keeping the constraints its evaluation contributed", params(A: type), env)]
+        #[duka_builtin(
+            doc = "Hand a type back while keeping the constraints its evaluation contributed",
+            params(what: type),
+            env,
+            flags(@keywordish())
+        )]
         fn provide(__env: &mut TypeNativeApi<'_>, v: Box<[TypeValue]>) -> TypeResult {
             if v.len() != 1 {
                 return Err("provide expects exactly one argument".to_owned());
@@ -290,7 +294,11 @@ duka_builtin_type_def! {
             __env.provided.extend(constraints.iter().cloned());
             Ok((v.into_iter().next().expect("Checked"), constraints))
         },
-        #[duka_builtin(doc = "Fail a concept goal with a reason", count = 1)]
+        #[duka_builtin(
+            doc = "Fail a concept goal with a reason",
+            params(reason: type),
+            flags(@keywordish())
+        )]
         fn fail(v: Box<[TypeValue]>) -> TypeResult {
             let reason = v.into_iter().next().unwrap_or_else(|| tv!(Type::Nil));
             Ok((concept_err(reason), vec![]))
@@ -642,7 +650,7 @@ duka_builtin_type_def! {
                 if let Some(TypeKind::Literal(ConstValue::String(tar))) = v[0].as_type().map(|t| &t.kind) && let Some(TypeKind::Literal(ConstValue::Int(start))) = v[1].as_type().map(|t| &t.kind) {
                     let start = *start as usize;
                     let tar = get_str(&tar)?;
-                    Type::Literal(ConstValue::String(if let Some(TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(::duka_shared::dtype::DukaType { kind: TypeKind::Literal(ConstValue::Int(end)), .. }))) = v.get(2).map(|t| &t.kind) {
+                    Type::Literal(ConstValue::String(if let Some(TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Final(::duka_shared::dtype::DukaType { kind: TypeKind::Literal(ConstValue::Int(end)), .. }))) = v.get(2).map(|t| &t.kind) {
                         let end = *end as usize;
                         &tar[start..end]
                     } else {
@@ -974,7 +982,7 @@ pub use self::TYPE_MODULE_META as TYPE_BUILTINS_META;
 mod tests {
     use super::*;
     use crate::analyzer::ScopeAnalysis;
-    use crate::analyzer::tyval::{TypeClosure, TypeLeaf, tv};
+    use crate::analyzer::typevalue::{TypeClosure, TypeLeaf, tv};
     use duka_shared::docs::MetaItemInfo;
     use std::cell::RefCell;
     use std::rc::Rc;

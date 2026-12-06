@@ -1,16 +1,16 @@
 macro_rules! tv {
     ($($t:tt)*) => {
-        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Final($($t)*))
+        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::typevalue::TypeLeaf::Final($($t)*))
     };
 }
 macro_rules! closure {
     ($($t:tt)*) => {
-        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Closure($($t)*))
+        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::typevalue::TypeLeaf::Closure($($t)*))
     };
 }
 macro_rules! constraints {
     ($($t:tt)*) => {
-        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Constraints($($t)*))
+        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::typevalue::TypeLeaf::Constraints($($t)*))
     };
 }
 macro_rules! tvp {
@@ -18,48 +18,48 @@ macro_rules! tvp {
         ::duka_shared::dtype::TypeKind::Ext($($t)*)
     };
     (TypeKind::Literal($p:pat)) => {
-        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Final(
             ::duka_shared::dtype::DukaType { kind: ::duka_shared::dtype::TypeKind::Literal($p), .. }
         ))
     };
     (TypeKind::Tuple($($p:tt)*)) => {
-        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Final(
             ::duka_shared::dtype::DukaType { kind: ::duka_shared::dtype::TypeKind::Tuple($($p)*), .. }
         ))
     };
     (TypeKind::Record($($p:tt)*)) => {
-        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Final(
             ::duka_shared::dtype::DukaType { kind: ::duka_shared::dtype::TypeKind::Record($($p)*), .. }
         ))
     };
     (TypeKind::Union($($p:tt)*)) => {
-        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Final(
             ::duka_shared::dtype::DukaType { kind: ::duka_shared::dtype::TypeKind::Union($($p)*), .. }
         ))
     };
     (TypeKind::Object $($p:tt)*) => {
-        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final(
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Final(
             ::duka_shared::dtype::DukaType { kind: ::duka_shared::dtype::TypeKind::Object $($p)*, .. }
         ))
     };
     ($t:pat) => {
-        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Final($t))
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Final($t))
     };
 }
 
 macro_rules! closurep {
     ($($t:tt)*) => {
-        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Closure($($t)*))
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Closure($($t)*))
     };
 }
 macro_rules! constraintsp {
     ($($t:tt)*) => {
-        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Constraints($($t)*))
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Constraints($($t)*))
     };
 }
 macro_rules! taggedp {
     ($($t:tt)*) => {
-        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::tyval::TypeLeaf::Tagged { $($t)* })
+        ::duka_shared::dtype::TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Tagged { $($t)* })
     };
 }
 
@@ -68,10 +68,11 @@ pub mod builtin;
 pub mod eval;
 pub mod modules;
 pub mod objects;
+pub mod postadapter;
 pub mod prelude;
-pub mod tcx;
 pub mod typechecker;
-pub mod tyval;
+pub mod typeexpr;
+pub mod typevalue;
 pub mod visitors;
 
 use duka_shared::{
@@ -81,7 +82,7 @@ use duka_shared::{
     docs::{BuiltinInfo, ConstraintMeta, WhereMeta},
     dtype::{FunctionType, Type, TypeVar, TypeVarMode},
     errors::{DukaErrorKind, DukaSemanticError, DukaSpannedError, Span},
-    types::{DukaAdapter, DukaAnalyzer, SourceInfo},
+    types::{DukaAdapter, DukaAnalyzer, DukaTypeChecker, SourceInfo},
     utils::{ScopeType, SymbolTable},
 };
 use std::collections::{HashMap, HashSet};
@@ -95,8 +96,8 @@ pub use modules::{
 };
 pub mod destructuring;
 pub use typechecker::TypeChecker;
-pub use tyval::TypeClosure;
-pub use tyval::TypeValue;
+pub use typevalue::TypeClosure;
+pub use typevalue::TypeValue;
 
 /// What a builtin says about its own call.
 ///
@@ -115,34 +116,18 @@ pub struct BuiltinRules {
     pub returns: duka_shared::docs::ReturnMeta,
 }
 
-/// A stage of the type system.
-///
-/// Separate from `DukaAnalyzer` because an analyzer is handed what the stage
-/// before it produced, and a type checker also needs the tree.
-pub trait DukaTypeChecker {
-    type OutputData;
-
-    fn check(
-        &self,
-        chunk: &crate::parser::ast::DukaChunk,
-        data: AnalyzerData,
-        provider: Option<&dyn DukaSourceProvider>,
-    ) -> (Self::OutputData, Vec<DukaSpannedError>);
-}
-
 impl DukaTypeChecker for TypeChecker {
-    type OutputData = AnalyzerData;
+    type InputData = AnalyzerData;
+    type InputType = DukaChunk;
+    type ProviderType<'a> = Option<&'a dyn DukaSourceProvider>;
+    type OutputData = CheckerData;
 
     fn check(
         &self,
-        chunk: &crate::parser::ast::DukaChunk,
-        data: AnalyzerData,
-        provider: Option<&dyn DukaSourceProvider>,
-    ) -> (AnalyzerData, Vec<DukaSpannedError>) {
-        // The provider is what lets a `RequireType("m")` be resolved here rather
-        // than only afterwards: a module name is relative, so a name that is not
-        // yet a key in the map cannot be found without asking, and asking without
-        // one made a chained `RequireType("m").A.B` an error rather than a type.
+        chunk: &Self::InputType,
+        data: Self::InputData,
+        provider: Self::ProviderType<'_>,
+    ) -> (Self::OutputData, Vec<DukaSpannedError>) {
         let (data, errors) = TypeEval.analyze_with_provider(chunk, data, provider);
         let errors: Vec<_> = errors.collect();
         let (data, errs) = self.analyze_with_modules(chunk, data, provider);
@@ -153,9 +138,10 @@ impl DukaTypeChecker for TypeChecker {
 use crate::{
     analyzer::{
         objects::{func_body_span, is_metamethod_name, object_span},
+        postadapter::RewriteItems,
         prelude::{inject_builtins, inject_type_builtins, inject_type_prelude},
-        tcx::make_fn_decl,
         typechecker::ModuleValue,
+        typeexpr::make_fn_decl,
         visitors::{
             CalcFoldTransformer, DesugarTransformer, ExportDesugarer, LabelChecker, LoopChecker,
             MeaninglessTransformer, ParamDefaultDesugar, ParamDestructureDesugar, VarArgChecker,
@@ -335,6 +321,7 @@ impl DukaAnalyzer for EmptyAnalyzer {
 }
 
 pub type AnalyzerData = (DukaAnalyzerConfig, ScopeAnalysis);
+pub type CheckerData = (AnalyzerData, RewriteItems);
 pub type CallResults = Vec<(Box<str>, Box<[TypeValue]>, TypeValue)>;
 
 #[derive(Debug, Clone)]
@@ -510,7 +497,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
             #[inline]
             fn check_name(&mut self, name: &str, span: Span, type_context: bool) {
                 let error = if type_context {
-                    name == ctype::REQUIRE
+                    cpar::TYPE_PRESERVED.contains(&name)
                 } else {
                     cpar::PRESERVED.contains(&name) || ccallish::CALLISHES.contains(&name)
                 };
@@ -782,7 +769,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
                             .symbols
                             .declare_type_alias(key.0.0.as_str(), *span, id);
                         if let Err((e, s, n)) =
-                            self.record_attribute(owner, AttrUsage::Type, &key.1)
+                            self.record_attribute(owner, AttrUsage::TypeAlias, &key.1)
                         {
                             self.err(DukaSemanticError::from_attr_error(e, n), s);
                         }
@@ -804,7 +791,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
                                 .declare_type_function(key.0.0.as_str(), *span, id);
                         self.record_type_param_list(owner, body);
                         if let Err((e, s, n)) =
-                            self.record_attribute(owner, AttrUsage::Type, &key.1)
+                            self.record_attribute(owner, AttrUsage::TypeFunction, &key.1)
                         {
                             self.err(DukaSemanticError::from_attr_error(e, n), s);
                         }
@@ -825,7 +812,7 @@ impl DukaAnalyzer for ScopeAnalyzer {
                             id,
                         );
                         if let Err((e, s, n)) =
-                            self.record_attribute(owner, AttrUsage::Type, &key.1)
+                            self.record_attribute(owner, AttrUsage::TypeFunction, &key.1)
                         {
                             self.err(DukaSemanticError::from_attr_error(e, n), s);
                         }
@@ -964,18 +951,25 @@ impl DukaAnalyzer for ScopeAnalyzer {
                     // read, which is why `where type C = T` can be used in the
                     // return annotation above it.
                     for clause in block.3.iter() {
-                        if let WhereClause::Bind(names, value, _) = clause {
-                            // A destructuring binding introduces a type per name,
-                            // each standing for the same source, so a hover on
-                            // any of them answers the same way.
-                            let source = value.to_string().into_boxed_str();
-                            for name in destructuring::names(names) {
-                                self.0.symbols.declare_type_binding(
-                                    name.0.as_str(),
-                                    name.1,
-                                    source.clone(),
-                                );
+                        // A destructuring introduces a type per name, each standing
+                        // for the same source, so a hover on any of them answers
+                        // the same way. A concept's outputs are types too and are
+                        // readable in the signature and the body just like `type`.
+                        let (names, source) = match clause {
+                            WhereClause::Bind(names, value, _) => {
+                                (names, value.to_string().into_boxed_str())
                             }
+                            WhereClause::Match(names, ..) => {
+                                (names, format!("match {names}").into_boxed_str())
+                            }
+                            WhereClause::Bound(..) | WhereClause::Require(..) => continue,
+                        };
+                        for name in destructuring::names(names) {
+                            self.0.symbols.declare_type_binding(
+                                name.0.as_str(),
+                                name.1,
+                                source.clone(),
+                            );
                         }
                     }
                     for param in block.0.iter() {
@@ -1228,7 +1222,11 @@ impl<'a> TypeAnalyzer<'a> {
 }
 
 impl DukaTypeChecker for TypeAnalyzer<'_> {
-    type OutputData = AnalyzerData;
+    type InputType = DukaChunk;
+    type InputData = AnalyzerData;
+    type OutputData = CheckerData;
+    type ProviderType<'a> = Option<&'a dyn DukaSourceProvider>;
+
     fn check(
         &self,
         chunk: &crate::parser::ast::DukaChunk,

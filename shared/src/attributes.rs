@@ -328,7 +328,8 @@ bitflags! {
         Function,
         Object,
         Variable,
-        Type,
+        TypeAlias,
+        TypeFunction,
         Enum,
         Field,
         Parameter,
@@ -507,7 +508,7 @@ pub const ATTRIBUTES: &[(&str, AttrDef, &KeywordDoc)] = &[
         @(catt::MUST_USE)(
             reason: String = AttrValue::Single(AttrConstValue::StaticString(Cow::Borrowed("This value must be used")))
         )
-        for Function in Analysis
+        for Function, TypeFunction in Analysis
         repeat = false;
         name = "must_use", doc = "Marks the result of this function cannot be discarded directly."
     ),
@@ -536,7 +537,7 @@ An effect atom is one of `mutable`, `external`, `throw`, `diverge`, `nondet`, `c
     ),
     attr!(
         @(catt::DECLARE)()
-        for Function, Object, Variable, Type in Parsing
+        for Function, Object, Variable, TypeAlias, TypeFunction in Parsing
         repeat = false;
         name = "declare", doc =
 r#"Says what exists rather than what to build. 
@@ -557,6 +558,12 @@ r#"Says what the return slots stand for.
 - `result`: the return values follow the **Result Protocol**, the first is whether the call succeeded and the rest are its own values. 
 - `exit`: nothing comes back and nothing after the call means anything either, so there is no question of what it returned.
 "#
+    ),
+    attr!(
+        @(catt::CONCEPT)()
+        for TypeFunction in Analysis
+        repeat = false;
+        name = "concept", doc = r#"Marks this type function a concept"#
     ),
 ];
 

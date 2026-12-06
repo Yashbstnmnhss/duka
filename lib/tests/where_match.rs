@@ -32,7 +32,7 @@ return f(nil)
 #[test]
 fn a_user_concept_can_fail_with_fail() {
     let src = "\
-type function Even(T): concept
+@concept type function Even(T)
     if T == int then
         return T
     end
@@ -44,7 +44,7 @@ return f(1)
     assert_eq!(simple_run_last(src).unwrap(), RuntimeValue::Int(1));
 
     let bad = "\
-type function Even(T): concept [type]
+@concept type function Even(T): [type]
     if T == int then
         return T
     end
@@ -59,7 +59,7 @@ return f(\"a\")
 #[test]
 fn concept_annotation_can_be_bare() {
     let src = "\
-type function Even(T): concept
+@concept type function Even(T)
     if T == int then
         return T
     end
@@ -74,7 +74,7 @@ return f(1)
 #[test]
 fn concept_annotation_can_name_a_tuple_of_type_kinds() {
     let src = "\
-type function Pair(T): concept [type, type]
+@concept type function Pair(T): [type, type]
     return T, T
 end
 function f<T>(x: T)
@@ -110,4 +110,79 @@ function f<T>(x: T): T where require Integral(T) return x end
 return f(\"x\")
 ";
     assert!(simple_run_last(bad).is_err());
+}
+
+#[test]
+fn a_later_clause_may_read_a_match_output() {
+    // The output is a placeholder at the declaration, so a later clause that
+    // reads it is deferred rather than failing there; the call decides it.
+    let ok = "\
+@concept type function IsInt(T)
+    return T == int
+end
+@concept type function Ints(T): [type, type]
+    return int, int
+end
+function f<T>(x: T)
+where
+    match [A, B] = Ints(T),
+    require IsInt(A)
+return x
+end
+return f(1)
+";
+    assert_eq!(simple_run_last(ok).unwrap(), RuntimeValue::Int(1));
+
+    let bad = "\
+@concept type function IsInt(T)
+    return T == int
+end
+@concept type function Strings(T): [type, type]
+    return string, string
+end
+function f<T>(x: T)
+where
+    match [A, B] = Strings(T),
+    require IsInt(A)
+return x
+end
+return f(1)
+";
+    assert!(simple_run_last(bad).is_err());
+}
+
+#[test]
+fn a_match_output_can_feed_a_later_match() {
+    let src = "\
+@concept type function Pair(T): [type, type]
+    return int, int
+end
+function f<T>(x: T)
+where
+    match [A, B] = Pair(T),
+    type C = A,
+    match [D, E] = Pair(C)
+return as.<D>(x)
+end
+return f(1)
+";
+    assert_eq!(simple_run_last(src).unwrap(), RuntimeValue::Int(1));
+}
+
+#[test]
+fn a_concept_attribute_and_where_chain_parse_cleanly() {
+    let src = "\
+@concept type function UserConcept(T)
+    return fail(312321)
+end
+function concept_test<T>(who: T): RRR
+    where
+        match [R, O] = Concepts.Addable(T),
+        require Concepts.Lenable(T),
+        type RRR = [R, O]
+    return [1 |> as, 2 |> as]
+end
+return 1
+";
+    assert_eq!(simple_run_last(src).unwrap(), RuntimeValue::Int(1));
 }

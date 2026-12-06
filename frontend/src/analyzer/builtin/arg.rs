@@ -1,5 +1,6 @@
-use crate::analyzer::TypeValue;
-use crate::analyzer::tyval::TypeValueExt;
+use crate::analyzer::typevalue::TypeValueExt;
+use crate::analyzer::{TypeValue, typevalue::TypeLeaf};
+use duka_shared::constants::ctype;
 use duka_shared::{
     dtype::{Constraint, TypeKind, Unit},
     value::ConstValue,
@@ -26,24 +27,12 @@ pub fn string_arg(value: &TypeValue) -> Result<String, String> {
     }
 }
 
-pub(crate) fn units_of(value: &TypeValue) -> Result<Unit, String> {
-    let ty = value.to_type();
-    let TypeKind::Record(fields, _) = &(ty).kind else {
-        return Err(format!("expected a unit, got {ty}"));
-    };
-    let mut items = Vec::with_capacity(fields.len());
-    for (key, value) in fields.iter() {
-        let ConstValue::String(name) = key else {
-            return Err("a unit table is keyed by symbol names".to_owned());
-        };
-        let TypeKind::Literal(ConstValue::Int(exp)) = &(**value).kind else {
-            return Err("a unit table holds whole exponents".to_owned());
-        };
-        let exp = i32::try_from(*exp).map_err(|_| "a unit exponent is out of range".to_owned())?;
-        items.push((
-            String::from_utf8_lossy(name).into_owned().into_boxed_str(),
-            exp,
-        ));
+pub(crate) fn units_of(value: &TypeValue) -> Option<Unit> {
+    if let TypeKind::Ext(TypeLeaf::UserData(ud)) = &value.kind
+        && &*ud.name == ctype::UNIT_UD
+    {
+        ud.payload.as_any().downcast_ref::<Unit>().cloned()
+    } else {
+        value.modifiers.get_unit()
     }
-    Ok(Unit::from_vec(items))
 }

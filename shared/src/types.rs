@@ -269,6 +269,66 @@ impl<I, A: DukaAdapter<InputType = I>, B: DukaAdapter<InputType = I>> DukaAdapte
     }
 }
 
+/// Common checker for duka. With provider for its checking through modules
+pub trait DukaTypeChecker {
+    type InputType;
+    type InputData;
+    type ProviderType<'a>;
+    type OutputData;
+
+    fn check(
+        &self,
+        chunk: &Self::InputType,
+        data: Self::InputData,
+        provider: Self::ProviderType<'_>,
+    ) -> (Self::OutputData, Vec<DukaSpannedError>);
+}
+
+/// Common adapter for duka but after type checker, before generator
+pub trait DukaPostAdapter: Sized {
+    type InputData;
+    type InputType;
+    /// What the rewrite leaves behind for the stages that run after it.
+    type OutputData;
+
+    /// Accept mutable reference of chunk, this will modify it
+    fn adapt(
+        &self,
+        chunk: &mut Self::InputType,
+        data: Self::InputData,
+    ) -> (Self::OutputData, impl Iterator<Item = DukaSpannedError>);
+    /// Chain two adapters, apply them orderly
+    fn chain<N: DukaPostAdapter<InputType = Self::InputType>>(
+        self,
+        next: N,
+    ) -> PostAdapterChain<Self, N> {
+        PostAdapterChain(self, next)
+    }
+}
+
+pub struct PostAdapterChain<A: DukaPostAdapter, B: DukaPostAdapter>(A, B);
+impl<
+    I,
+    AD,
+    A: DukaPostAdapter<InputType = I, OutputData = AD>,
+    B: DukaPostAdapter<InputType = I, InputData = AD>,
+> DukaPostAdapter for PostAdapterChain<A, B>
+{
+    type InputData = A::InputData;
+    type InputType = I;
+    type OutputData = B::OutputData;
+    fn adapt(
+        &self,
+        chunk: &mut Self::InputType,
+        data: Self::InputData,
+    ) -> (Self::OutputData, impl Iterator<Item = DukaSpannedError>) {
+        let (a, ae) = self.0.adapt(chunk, data);
+        let ae: Vec<_> = ae.collect();
+        let (b, be) = self.1.adapt(chunk, a);
+        (b, ae.into_iter().chain(be))
+    }
+}
+
 /// Common generator for duka. This can be used to generate IR from AST, and generate target code from IR. This can also be a transpiler
 pub trait DukaGenerator<OutputType, E = DukaIRError> {
     type InputType;
@@ -480,7 +540,7 @@ pub fn current_seed() -> u32 {
     {
         use std::sync::atomic::{AtomicU32, Ordering};
         static NEXT: AtomicU32 = AtomicU32::new(0x0017_1912);
-        NEXT.fetch_add(0x9E37_79B9, Ordering::Relaxed)
+        NEXT.fetch_add(0x9E37_79B9, Ordering::Relaxed) // HACK?
     }
 }
 
@@ -649,8 +709,10 @@ pub enum Goal {
     Meta(String, Vec<Term>),
 }
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Clone, Info)]
 pub enum LogicOp {
+    #[name("or")]
     Or,
+    #[name("and")]
     And,
 }

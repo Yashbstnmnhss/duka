@@ -8,7 +8,7 @@ use duka_shared::{
 use crate::analyzer::{
     TypeValue,
     builtin::arg::{TypeResult, plain, string_arg, units_of},
-    tyval::{TypeValueExt, new_unit_ud, unit_value, userdata_binary},
+    typevalue::{TypeValueExt, new_unit_ud, unit_value, userdata_binary},
 };
 
 fn collect_label(t: &Type, found: &mut Option<Unit>) -> Result<(), String> {
@@ -135,7 +135,7 @@ fn unit_of(v: Box<[TypeValue]>) -> TypeResult {
     if label.is_none() {
         // A standalone unit userdata carries the unit in its payload; its
         // materialized type is only the exponent table.
-        label = units_of(&source).ok().filter(|unit| !unit.is_empty());
+        label = units_of(&source).filter(|unit| !unit.is_empty());
     }
     plain(tv!(with_label(base, label)))
 }
@@ -144,7 +144,7 @@ fn sqrt_of(v: Box<[TypeValue]>) -> TypeResult {
     let source_value = v.into_iter().next().expect("Checked");
     let source = source_value.to_type();
     let unit =
-        label_of(&source).or_else(|| units_of(&source_value).ok().filter(|unit| !unit.is_empty()));
+        label_of(&source).or_else(|| units_of(&source_value).filter(|unit| !unit.is_empty()));
     match unit {
         None => plain(tv!(Type::Float)),
         Some(units) => {
@@ -167,22 +167,6 @@ fn sqrt_of(v: Box<[TypeValue]>) -> TypeResult {
             plain(base)
         }
     }
-}
-
-fn unit_table(units: &Unit, mt: Option<Box<TypeValue>>) -> TypeValue {
-    DukaType::TypeTable(
-        units
-            .0
-            .iter()
-            .map(|(name, exp)| {
-                (
-                    ConstValue::String(name.as_bytes().to_vec().into_boxed_slice()),
-                    Box::new(tv!(Type::Literal(ConstValue::Int(*exp as i64)))),
-                )
-            })
-            .collect(),
-        mt,
-    )
 }
 
 fn unit_algebra(
@@ -235,18 +219,11 @@ fn unit_algebra(
         return plain(value);
     }
 
-    // Otherwise read the unit off whatever the operands are: a unit table, or
-    // a mixed pair of a table and a number.
-    let a = units_of(left)?;
-    let b = units_of(right)?;
-    let carried = match &(left.to_type()).kind {
-        TypeKind::Record(_, Some(mt)) => Some(Box::new(tv!((**mt).clone()))),
-        _ => match &(right.to_type()).kind {
-            TypeKind::Record(_, Some(mt)) => Some(Box::new(tv!((**mt).clone()))),
-            _ => None,
-        },
-    };
-    plain(unit_table(&combine(&a, &b), carried))
+    // Otherwise read the unit off the operands themselves. The result stays a
+    // unit value, not a materialized exponent table.
+    let a = units_of(left).ok_or("left operand is not unit".to_owned())?;
+    let b = units_of(right).ok_or("right operand is not unit".to_owned())?;
+    plain(unit_value(combine(&a, &b)))
 }
 
 duka_builtin_type_def! {
@@ -268,7 +245,7 @@ duka_builtin_type_def! {
             if !matches!(base.structural_base().kind, TypeKind::Int | TypeKind::Float) {
                 return Err(format!("Units.With needs a number, got {base}"));
             }
-            let units = units_of(&v[1])?;
+            let units = units_of(&v[1]).ok_or("right operand is not unit".to_owned())?;
             if units.is_empty() {
                 return plain(tv!(base));
             }
@@ -294,7 +271,7 @@ duka_builtin_type_def! {
             if let Some(value) = userdata_binary(&v[0], BinOp::Pow, &v[1]) {
                 return plain(value);
             }
-            let units = units_of(&v[0])?;
+            let units = units_of(&v[0]).ok_or("left operand is not unit".to_owned())?;
             let power = v[1].to_type();
             let n = match &power.kind {
                 TypeKind::Literal(ConstValue::Int(n)) => *n,
@@ -303,11 +280,24 @@ duka_builtin_type_def! {
             let Ok(n) = i32::try_from(n) else {
                 return Err("a unit exponent is out of range".to_owned());
             };
-            let carried = match &(v[0].to_type()).kind {
-                TypeKind::Record(_, mt) => mt.as_deref().map(|m| Box::new(tv!(m.clone()))),
-                _ => None,
-            };
-            plain(unit_table(&units.pow(n), carried))
+            let powered = units.pow(n);
+            let source = v[0].to_type();
+            if matches!(
+                source.structural_base().kind,
+                TypeKind::Int | TypeKind::Float
+            ) {
+                let mut value = match source.structural_base().kind {
+                    TypeKind::Float => TypeValue::Float,
+                    _ => TypeValue::Int,
+                };
+                if !powered.is_empty() {
+                    value
+                        .modifiers
+                        .push_mark(TypeMark::Label(Label::Unit(powered)));
+                }
+                return plain(value);
+            }
+            plain(unit_value(powered))
         },
 
         #[duka_builtin(doc = "The one unit a pack of numbers shares, on their widened type", count = 1)]
@@ -324,10 +314,10 @@ duka_builtin_type_def! {
     init {
         Meter: new_unit_ud("m").expect("Ensured").into(),
         Kilogram: new_unit_ud("kg").expect("Ensured").into(),
-        Second: new_unit_ud("s").expect("Checked").into(),
-        Ampere: new_unit_ud("A").expect("Checked").into(),
-        Kelvin: new_unit_ud("K").expect("Checked").into(),
-        Candela: new_unit_ud("cd").expect("Checked").into(),
-        Mole: new_unit_ud("mol").expect("Checked").into(),
+        Second: new_unit_ud("s").expect("Ensured").into(),
+        Ampere: new_unit_ud("A").expect("Ensured").into(),
+        Kelvin: new_unit_ud("K").expect("Ensured").into(),
+        Candela: new_unit_ud("cd").expect("Ensured").into(),
+        Mole: new_unit_ud("mol").expect("Ensured").into(),
     }
 }

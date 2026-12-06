@@ -7,7 +7,7 @@ use duka_shared::{
 use crate::analyzer::{
     TypeValue,
     builtin::arg::{TypeResult, plain, string_arg},
-    tyval::{self, TypeValueExt, nominal_value},
+    typevalue::{self, TypeValueExt, nominal_value},
 };
 
 duka_builtin_type_def! {
@@ -79,7 +79,7 @@ duka_builtin_type_def! {
             }
             // A standalone nominal userdata carries the name itself, not in the
             // modifiers of its materialized string literal.
-            let result = match tyval::userdata_nominal(&value) {
+            let result = match typevalue::userdata_nominal(&value) {
                 Some(nominal) => *nominal.0 == name,
                 None => DukaType::from_type(&value.to_type())
                     .modifiers

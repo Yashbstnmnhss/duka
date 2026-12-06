@@ -7,7 +7,7 @@ use duka_macros::{Info, SpanMut, Visitor, VisitorMut, binops};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    analyzer::tcx,
+    analyzer::typeexpr,
     lexer::token::{Token, TokenKind},
 };
 use crate::{
@@ -1896,7 +1896,7 @@ impl Display for TypeDesc {
             // with operators goes through. That is what there being one shape buys:
             // `F(a)` and `F(a) + 1` read back the same way whether or not the
             // second one needed a parser of its own.
-            TypeDesc::Expr(expr) => write!(f, "{}", tcx::render(expr)),
+            TypeDesc::Expr(expr) => write!(f, "{}", typeexpr::render(expr)),
             TypeDesc::TypeOf(..) => write!(f, "typeof(...)"),
             TypeDesc::Array(inner) => match inner {
                 Some(inner) => write!(f, "[{inner}]"),

@@ -8,7 +8,7 @@ use duka_shared::constants::cfn::{COSTATUS, FILE_TYPE};
 use duka_shared::errors::{DukaSpannedError, Span};
 use duka_shared::types::{DukaAnalyzer, DukaLexer, DukaParser, SourceInfo, SourceName};
 
-use crate::analyzer::{InlineTypeFn, TypeFn, tyval};
+use crate::analyzer::{InlineTypeFn, TypeFn, typevalue};
 use crate::lexer::LexerWithMacro;
 use crate::parser::ast::{Node, NodeKind, Path, PathSuffix, TypeDesc};
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
         BuiltinRules, ScopeAnalysis, ScopeAnalyzer,
         builtin::TypeBuiltinsContext,
         eval::{EvalCtx, EvalCtxInit},
-        tyval::{TypeValue, TypeValueExt},
+        typevalue::{TypeValue, TypeValueExt},
     },
     parser::{Parser, ast::TypeFnParam},
 };
@@ -338,6 +338,17 @@ fn inject_type_members(
         let Some(value) = type_builtin_value(member, cfg, ctx) else {
             continue;
         };
+        if let MetaItemInfo::Module { inner } = &member.info {
+            // A module member may be a userdata value; its materialized `Type`
+            // in the module record is not that value, so keep the raw one under
+            // its qualified name for readers like the language server.
+            for item in inner.iter() {
+                let qualified = format!("{}.{}", member.name, item.name).into_boxed_str();
+                if let Some(item_value) = ctx.value(&qualified) {
+                    analysis.type_values.insert(qualified, item_value);
+                }
+            }
+        }
         analysis.type_values.insert(member.name.into(), value);
         analysis
             .symbols
@@ -393,7 +404,7 @@ fn declare_module(analysis: &mut ScopeAnalysis, meta: &MetaInfo, cfg: &DukaAnaly
     // the table `io`, and `userdata io.File` reads the same table.
     analysis
         .type_values
-        .insert(meta.name.into(), tyval::tv(table.clone()));
+        .insert(meta.name.into(), typevalue::tv(table.clone()));
     declare(
         analysis,
         meta.name,

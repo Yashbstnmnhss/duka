@@ -64,6 +64,7 @@ pub mod catt {
     const_str!(DATA = "data");
     const_str!(FLAGS = "flags");
     const_str!(DECLARE = "declare");
+    const_str!(CONCEPT = "concept");
     const_str!(KEYWORDISH = "keywordish");
     const_str!(RETURNS = "returns");
     const_str!(RETURNS_RESULT = "result");
@@ -96,8 +97,17 @@ pub mod cpar {
         // SUPER = "super"
     );
 
+    const_str!(
+        [TYPE_PRESERVED; 2]
+        super::ctype::REQUIRE,
+        "Self"
+    );
+
     const_str!(PAT_QUAT_ALL = "forall");
+    const_str!(PAT_QUAT_ALL_SYMBOL = "∀");
     const_str!(PAT_QUAT_ANY = "exists");
+    const_str!(PAT_QUAT_ANY_SYMBOL = "∃");
+
     const_str!(PAT_LEN_ID = "len");
     const_str!(
         [TYPE_PATS; 16]

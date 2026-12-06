@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use duka_lib::duka_frontend::analyzer::DeclaredTypeParam;
 use duka_lib::duka_frontend::analyzer::{
-    EnumType, EnumVariantInfo, ObjectType, objects::ObjectMethod,
+    EnumType, EnumVariantInfo, ObjectType,
+    objects::ObjectMethod,
+    typevalue::{TypeLeaf, TypeValueExt},
 };
 use duka_lib::duka_frontend::lexer::token::TokenKind;
 use duka_lib::duka_shared::constants::{ccallish, cgen, cpar, csugar, ctype};
@@ -1473,6 +1475,10 @@ impl Backend {
             && let Some((class, objects)) = class_for_base(analysis, &base)
         {
             return Ok(Some(new_hover(analysis, text, token, class, objects)));
+        }
+
+        if let Some(hover) = type_module_member_hover(analysis, text, token, *span) {
+            return Ok(Some(hover));
         }
 
         if let Some(base) = member_base(analysis, *span) {
@@ -4214,6 +4220,68 @@ fn strip_receiver(ty: &Type) -> String {
     }
 }
 
+/// A member of a type-context module may be a userdata value such as
+/// `Units.Meter`. Its materialized `Type` is an exponent table, but the reader
+/// wants the userdata's own display (`<m>`), not that table.
+fn type_module_member_detail(
+    analysis: &compile::DocAnalysis,
+    base: &str,
+    member: &str,
+) -> Option<String> {
+    let qualified = format!("{base}.{member}");
+    let value = analysis.scope.type_values.get(qualified.as_str())?;
+    match &value.untag().kind {
+        TypeKind::Ext(TypeLeaf::UserData(data)) => Some(data.payload.display()),
+        _ => None,
+    }
+}
+
+/// The dotted name written at `span`, read off the tokens. A type expression
+/// such as `Units.Meter` has no `member_paths` entry -- that map is for value
+/// reads -- so the path has to be recovered from the source itself.
+fn qualified_name_at(analysis: &compile::DocAnalysis, span: Span) -> Option<String> {
+    let tokens = &analysis.tokens.tokens;
+    let mut index = tokens.iter().position(|(_, at)| *at == span)?;
+    let mut parts = vec![ident_name(&tokens[index].0)?.to_string()];
+    loop {
+        let mut j = index;
+        loop {
+            if j == 0 {
+                return None;
+            }
+            j -= 1;
+            if !tokens[j].0.is_terminator() {
+                break;
+            }
+        }
+        if !matches!(tokens[j].0, TokenKind::Dot) {
+            break;
+        }
+        let base = tokens[..j]
+            .iter()
+            .rposition(|(kind, _)| !kind.is_terminator())?;
+        parts.push(ident_name(&tokens[base].0)?.to_string());
+        index = base;
+    }
+    parts.reverse();
+    Some(parts.join("."))
+}
+
+/// The hover a type-context module member gets when its value is a userdata.
+/// This has to be answered before the `type_at_span` fallback, which only sees
+/// the materialized `Type` and would show the exponent table.
+fn type_module_member_hover(
+    analysis: &compile::DocAnalysis,
+    text: &str,
+    token: &duka_lib::duka_frontend::lexer::token::Token,
+    span: Span,
+) -> Option<Hover> {
+    let path = qualified_name_at(analysis, span)?;
+    let (base, member) = path.rsplit_once('.')?;
+    let detail = type_module_member_detail(analysis, base, member)?;
+    Some(convert::to_member_hover(text, token, base, &detail))
+}
+
 fn userdata_members(analysis: &compile::DocAnalysis, ty: &Type) -> Vec<(String, String)> {
     userdata_members_inner(analysis, ty, false)
 }
@@ -5854,6 +5922,40 @@ local g = curry(add, 1, 2)\n";
         let note = generic_binding_note(&a, token_of(src, &a, "f(1)").1).expect("a note");
         assert!(note.contains("`where C = int`"), "{note}");
         assert!(!note.contains("[int, [int]]"), "{note}");
+    }
+
+    #[test]
+    fn a_concept_output_is_hoverable_like_a_type_binding() {
+        let src = concat!(
+            "@concept type function Pair(T): [type, type]\n",
+            "    return T, T\n",
+            "end\n",
+            "function f<T>(x: T)\n",
+            "where match [A, B] = Pair(T)\n",
+            "return as.<A>(x)\n",
+            "end\n",
+            "return f(7)\n",
+        );
+        let markup = hover_markup(src, "A", "A");
+        assert!(markup.contains("type binding"), "{markup}");
+        assert!(markup.contains("match [A, B]"), "{markup}");
+    }
+
+    #[test]
+    fn a_call_reports_the_outputs_a_concept_bound() {
+        let src = concat!(
+            "@concept type function Pair(T): [type, type]\n",
+            "    return T, T\n",
+            "end\n",
+            "function f<T>(x: T)\n",
+            "where match [A, B] = Pair(T)\n",
+            "return as.<A>(x)\n",
+            "end\n",
+            "return f(7)\n",
+        );
+        let a = analyze(src);
+        let note = generic_binding_note(&a, token_of(src, &a, "f(7)").1).expect("a note");
+        assert!(note.contains("where A = int, B = int"), "{note}");
     }
 
     #[test]
@@ -8597,6 +8699,20 @@ return 1
         let src = "object Point\n    x: int = 0\nend\nfunction shift<T>(v: T): int\nwhere\n    T: Point\n    return 1\nend\nreturn 1\n";
         let markup = hover_markup(src, "shift", "shift<T>");
         assert!(markup.contains("where T: Point"), "{markup}");
+    }
+
+    #[test]
+    fn a_type_userdata_hovers_as_itself_not_its_materialized_table() {
+        let src = "type M = Units.Meter\nreturn 1\n";
+        let analysis = analyze(src);
+        let token = token_of(src, &analysis, "Meter");
+        let hover = type_module_member_hover(&analysis, src, token, token.1)
+            .expect("a hover for a type module member");
+        let HoverContents::Markup(markup) = hover.contents else {
+            panic!("expected markup")
+        };
+        assert!(markup.value.contains("<m>"), "{}", markup.value);
+        assert!(!markup.value.contains("m: 1"), "{}", markup.value);
     }
 
     #[test]

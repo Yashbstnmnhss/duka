@@ -490,7 +490,7 @@ impl BuiltinTypeDef {
                 match &spec.kind {
                     Some(kind) => quote! {
                         if let Some(__a) = __args.get(#idx)
-                            && let Err(__why) = crate::analyzer::tyval::kind_accepts(&(#kind), __a)
+                            && let Err(__why) = crate::analyzer::typevalue::kind_accepts(&(#kind), __a)
                         {
                             return Err(format!(
                                 "Expected {} for the type argument `{}`: {}",
@@ -506,8 +506,8 @@ impl BuiltinTypeDef {
                 quote! {
                     b = b.register(
                         #name_lit,
-                        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Closure(
-                            Box::new(crate::analyzer::tyval::TypeClosure::rust(
+                        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::typevalue::TypeLeaf::Closure(
+                            Box::new(crate::analyzer::typevalue::TypeClosure::rust(
                                 #name_lit,
                                 crate::analyzer::builtin::TypeFunctionBuiltin::Env(
                                     |__env, __args| {
@@ -526,8 +526,8 @@ impl BuiltinTypeDef {
                 quote! {
                     b = b.register(
                         #name_lit,
-                        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Closure(
-                            Box::new(crate::analyzer::tyval::TypeClosure::rust(
+                        ::duka_shared::dtype::DukaType::Ext(crate::analyzer::typevalue::TypeLeaf::Closure(
+                            Box::new(crate::analyzer::typevalue::TypeClosure::rust(
                                 #name_lit,
                                 crate::analyzer::builtin::TypeFunctionBuiltin::Plain(
                                     |__args| {
@@ -549,7 +549,7 @@ impl BuiltinTypeDef {
             let ident = &e.konst.ident;
             let name_lit = LitStr::new(&e.name, ident.span());
             quote! {
-                b = b.register(#name_lit, ::duka_shared::dtype::DukaType::Ext(crate::analyzer::tyval::TypeLeaf::Final(#ident)));
+                b = b.register(#name_lit, ::duka_shared::dtype::DukaType::Ext(crate::analyzer::typevalue::TypeLeaf::Final(#ident)));
             }
         });
 
@@ -638,7 +638,10 @@ impl BuiltinTypeDef {
                     name: #name_lit,
                     doc: #doc_lit,
                     example: None,
-                    info: ::duka_shared::docs::MetaItemInfo::Type { params: &[] },
+                    info: ::duka_shared::docs::MetaItemInfo::Constant {
+                        ty: ::duka_shared::docs::DocType::Base(::duka_shared::dtype::Type::Any),
+                        val: #doc_lit,
+                    },
                     flags: #flags,
                 }
             }
@@ -666,7 +669,7 @@ impl BuiltinTypeDef {
             )*
             #(#const_items)*
 
-            pub fn registry() -> ::duka_shared::builtin::Builtins<crate::analyzer::tyval::TypeValue> {
+            pub fn registry() -> ::duka_shared::builtin::Builtins<crate::analyzer::typevalue::TypeValue> {
                 let mut b = ::duka_shared::builtin::Builtins::new();
                 // Submodules first: a short name they share with a root builtin
                 // (`Has`, `Remove`, ...) must not shadow the bare root name.

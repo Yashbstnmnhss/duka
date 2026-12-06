@@ -25,9 +25,9 @@ use crate::analyzer::modules::{
     DukaSourceProvider, ExportedTypeKind, ModuleMap, ModuleType, resolve_module_type,
     sanitize_foreign,
 };
-use crate::analyzer::tcx::TypeLevelGate;
 use crate::analyzer::typechecker::{resolve_self_in_sig, substitute_back_edges, substitute_params};
-use crate::analyzer::tyval::{
+use crate::analyzer::typeexpr::TypeLevelGate;
+use crate::analyzer::typevalue::{
     TypeClosure, TypeLeaf, TypeValue, TypeValueExt, anon_closure_name, kind_accepts, lift,
     pred_value, tagged, tv,
 };
@@ -3792,26 +3792,29 @@ impl<'a> EvalCtx<'a> {
                     if !left_ok && !right_ok {
                         // Both sides are still parameters, so the call did not
                         // give this body the concrete operands it needs.
-                        self.err_at_call(fn_name, "neither operand is a concrete type");
+                        self.err_at_call(
+                            fn_name,
+                            format!("neither operand is a concrete type for `{op}`"),
+                        );
                         return ExprReturn::Value(tv!(Type::Any));
                     }
                     let (span, related, msg, note) = match (left_ok, right_ok) {
                         (false, true) => (
                             a.1,
                             b.1,
-                            "the left operand is not a concrete type",
+                            format!("the left operand is not a concrete type for `{op}`"),
                             "the right operand is written here",
                         ),
                         (true, false) => (
                             b.1,
                             a.1,
-                            "the right operand is not a concrete type",
+                            format!("the right operand is not a concrete type for `{op}`"),
                             "the left operand is written here",
                         ),
                         _ => (
                             a.1,
                             b.1,
-                            "neither operand is a concrete type",
+                            format!("neither operand is a concrete type for `{op}`"),
                             "the other operand is written here",
                         ),
                     };
@@ -3941,6 +3944,7 @@ impl<'a> EvalCtx<'a> {
         self.eval_path_to_type_inner(fn_name, path, args, span)
     }
 
+    #[inline]
     fn eval_path_to_type(&mut self, fn_name: &str, path: &Path, span: Span) -> Option<TypeValue> {
         self.eval_path_to_type_inner(fn_name, path, None, span)
     }

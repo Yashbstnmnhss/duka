@@ -11,12 +11,12 @@ use duka_backend::codegen::DefaultGenerator;
 use duka_backend::codegen::binary::{DukaBinary, Dump, Load};
 use duka_backend::optimizer::{OptimizeData, TypeEvidence};
 use duka_backend::value::DukaProto;
-use duka_frontend::analyzer::AdaptedData;
 use duka_frontend::analyzer::modules::{DukaSource, ModuleBuildCache};
+use duka_frontend::analyzer::postadapter::TypePostAdapter;
+use duka_frontend::analyzer::{AdaptedData, CheckerData};
 use duka_frontend::analyzer::{
-    Adapter, AnalyzerData, BasicAnalyzer, DukaTypeChecker, ScopeAnalyzer, TypeChecker,
-    TypeBuiltinsContext, build_module_types, build_module_types_cached,
-    modules::DukaSourceProvider,
+    Adapter, AnalyzerData, BasicAnalyzer, ScopeAnalyzer, TypeBuiltinsContext, TypeChecker,
+    build_module_types, build_module_types_cached, modules::DukaSourceProvider,
 };
 use duka_frontend::expander::BangExpanderRegistry;
 use duka_frontend::ir::IRGenerator;
@@ -30,7 +30,8 @@ use duka_shared::constants::{COMPILED_SUFFIX, SOURCE_SUFFIX};
 use duka_shared::errors::{DukaDiagnose, DukaSpannedError};
 use duka_shared::ir::DukaIR;
 use duka_shared::types::{
-    DukaAdapter, DukaAnalyzer, DukaGenerator, DukaLexer, SourceName, TokenStream,
+    DukaAdapter, DukaAnalyzer, DukaGenerator, DukaLexer, DukaPostAdapter, DukaTypeChecker,
+    SourceName, TokenStream,
 };
 
 use crate::harness::DukaError;
@@ -201,13 +202,16 @@ pub fn adapt_analyze_check_with_type_context(
         .chain(errs3)
         .collect();
     errors.extend(crate::prelude::inject(&mut data.1, &data.0, type_ctx));
-    let (data, errs) = TypeChecker::with_type_context(type_ctx.clone())
-        .check(chunk, data, Some(provider));
+    let (data, errs) =
+        TypeChecker::with_type_context(type_ctx.clone()).check(chunk, data, Some(provider));
+    let (_, errs2) = TypePostAdapter.adapt(chunk, data.1);
+
     errors.extend(errs);
+    errors.extend(errs2);
     // one list for the reader: the stages run in order, but what they find is
     // about places in the file, so it is read in the file's order
     errors.sort_by_key(|e| (e.span.start.at_char, e.span.end.at_char));
-    (data, errors.into_iter().map(DukaDiagnose::from).collect())
+    (data.0, errors.into_iter().map(DukaDiagnose::from).collect())
 }
 
 /// The same pipeline, with the choices named instead of positional.
@@ -994,7 +998,7 @@ name = "pkg2"
     #[test]
     fn a_host_type_builtin_reaches_the_whole_check() {
         use duka_frontend::analyzer::builtin::TypeFunctionBuiltin;
-        use duka_frontend::analyzer::tyval::TypeLeaf;
+        use duka_frontend::analyzer::typevalue::TypeLeaf;
         use duka_shared::dtype::DukaType;
 
         fn host_type(

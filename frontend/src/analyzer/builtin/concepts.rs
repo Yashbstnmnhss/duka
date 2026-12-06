@@ -12,7 +12,7 @@ use duka_shared::{
 };
 
 use super::{TypeNativeApi, TypeResult};
-use crate::analyzer::tyval::{TypeValue, TypeValueExt, concept_err, concept_ok};
+use crate::analyzer::typevalue::{TypeValue, TypeValueExt, concept_err, concept_ok};
 
 /// A concept failure. The reason is an internal evaluator value, not a payload.
 fn concept_failure(what: &str) -> TypeResult {

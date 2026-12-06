@@ -16,17 +16,18 @@ use duka_shared::{
     },
     effects::{EFFECT_ATOMS, Effect, EffectSet},
     errors::{DukaErrorKind, DukaErrorLevel, DukaSemanticError, DukaSpannedError, Span},
-    types::{BinOp, DukaAnalyzer, SourceInfo, UnOp},
+    types::{BinOp, SourceInfo, UnOp},
     utils::{SymbolTableViewer, SymbolType},
     value::{ConstValue, DukaFloat, DukaFloatWrapper, DukaInt},
 };
 
-use crate::analyzer::builtin::arg::units_of;
 use crate::analyzer::destructuring::Bind;
+use crate::analyzer::postadapter::RewriteItems;
 use crate::analyzer::prelude::inject_type_builtins;
-use crate::analyzer::tcx::{self, make_fn_decl};
+use crate::analyzer::typeexpr::{self, make_fn_decl};
 use crate::analyzer::{
-    BindingKind, BuiltinRules, GenericBinding, ModuleType, TypeBuiltinsContext, attributes, tyval,
+    BindingKind, BuiltinRules, CheckerData, GenericBinding, ModuleType, TypeBuiltinsContext,
+    attributes, typevalue,
 };
 
 use crate::parser::ast::TypeField;
@@ -37,7 +38,7 @@ use crate::{
         eval::{EvalCtx, EvalCtxInit},
         modules::DukaSourceProvider,
         objects::{self, MethodLink, ObjectMethod, ObjectType},
-        tyval::{ConceptAnswer, TypeLeaf, TypeValue, TypeValueExt, tv},
+        typevalue::{ConceptAnswer, TypeLeaf, TypeValue, TypeValueExt, tv},
     },
     parser::ast::{
         Attrs, Block, DestructingTerm, Destructuring, DukaChunk, Expr, Field, FuncBody,
@@ -73,21 +74,6 @@ impl TypeChecker {
     }
 }
 
-impl DukaAnalyzer for TypeChecker {
-    type InputType = DukaChunk;
-    type InputData = AnalyzerData;
-    type OutputData = AnalyzerData;
-
-    /// to provide a provider, use DukaChecker trait
-    fn analyze(
-        &self,
-        chunk: &Self::InputType,
-        data: Self::InputData,
-    ) -> (Self::OutputData, impl Iterator<Item = DukaSpannedError>) {
-        self.analyze_with_modules(chunk, data, None)
-    }
-}
-
 impl TypeChecker {
     /// Infers the value level shape of a module: the type of every `export`ed
     /// symbol plus the type `require` gives back to the importer
@@ -102,7 +88,7 @@ impl TypeChecker {
         mut data: AnalyzerData,
         provider: Option<&'a dyn DukaSourceProvider>,
         key: Option<&str>,
-    ) -> (AnalyzerData, Vec<DukaSpannedError>, ModuleValue) {
+    ) -> (CheckerData, Vec<DukaSpannedError>, ModuleValue) {
         inject_type_builtins(&mut data.1, &data.0, &self.type_ctx);
         let source = Arc::new(chunk.source_info.clone());
         let (inferred, inferred_closures, inferred_do_values, inferred_effects) =
@@ -149,7 +135,7 @@ impl TypeChecker {
 
         let value = ctx.module_value(tail);
 
-        let (errors, backfills) = ctx.finish();
+        let (errors, backfills, rewrites) = ctx.finish();
         data.1.module_value = value.clone();
         for (id, span, ty, value) in backfills {
             match id {
@@ -170,7 +156,7 @@ impl TypeChecker {
         data.1.links = links;
         data.1.generic_bindings = generic_bindings;
         data.1.type_at_span.extend(type_at_span);
-        (data, errors.collect(), value)
+        ((data, rewrites), errors.collect(), value)
     }
 
     fn infer_returns<'a>(
@@ -234,7 +220,7 @@ impl TypeChecker {
         chunk: &'a DukaChunk,
         mut data: AnalyzerData,
         provider: Option<&'a dyn DukaSourceProvider>,
-    ) -> (AnalyzerData, impl Iterator<Item = DukaSpannedError>) {
+    ) -> (CheckerData, impl Iterator<Item = DukaSpannedError>) {
         inject_type_builtins(&mut data.1, &data.0, &self.type_ctx);
         let source = Arc::new(chunk.source_info.clone());
         let (inferred, inferred_closures, inferred_do_values, inferred_effects) =
@@ -279,7 +265,7 @@ impl TypeChecker {
 
         let module_value = ctx.module_value(tail);
 
-        let (errors, backfills) = ctx.finish();
+        let (errors, backfills, rewrites) = ctx.finish();
         data.1.module_value = module_value;
         for (id, span, ty, value) in backfills {
             match id {
@@ -301,7 +287,7 @@ impl TypeChecker {
         data.1.generic_bindings = generic_bindings;
         data.1.type_at_span.extend(type_at_span);
 
-        (data, errors)
+        ((data, rewrites), errors)
     }
 }
 
@@ -834,6 +820,7 @@ struct TypeCheckerCtx<'a> {
     /// When a concept is re-evaluated at a call site, failures inside its
     /// expression point back at the call that bound the offending arguments.
     report_span: Option<Span>,
+    rewrites: RewriteItems,
 }
 
 /// Finds the type names hiding in a type-level expression, so they get the same
@@ -1017,14 +1004,14 @@ fn build_concept_err(node: &NodeKind, args: Option<&str>) -> DukaSemanticError {
     }
 }
 
-pub(crate) fn is_unit_descriptor(value: &TypeValue) -> bool {
-    match &(value.untag().to_type()).kind {
-        TypeKind::Record(_, Some(mt)) => {
-            matches!( &(*mt).kind, TypeKind::Record(fields, _) if fields.iter().any(|(k, _)| matches!(k, ConstValue::String(s) if s.as_ref() == b"__mul")))
-        }
-        _ => false,
-    }
-}
+// pub(crate) fn is_unit_descriptor(value: &TypeValue) -> bool {
+//     match &(value.untag().to_type()).kind {
+//         TypeKind::Record(_, Some(mt)) => {
+//             matches!( &(*mt).kind, TypeKind::Record(fields, _) if fields.iter().any(|(k, _)| matches!(k, ConstValue::String(s) if s.as_ref() == b"__mul")))
+//         }
+//         _ => false,
+//     }
+// }
 
 impl<'a> TypeCheckerCtx<'a> {
     fn new(
@@ -1064,6 +1051,7 @@ impl<'a> TypeCheckerCtx<'a> {
                 strict: data.0.strict.clone(),
                 effects: data.0.effects,
             },
+            rewrites: Default::default(),
             scopes: CtxScopes::default(),
             returns: CtxReturns::default(),
             joins: CtxJoins::default(),
@@ -1081,13 +1069,23 @@ impl<'a> TypeCheckerCtx<'a> {
     ) -> (
         impl Iterator<Item = DukaSpannedError> + use<>,
         Vec<(Option<usize>, Span, Box<str>, Option<Type>)>,
+        RewriteItems,
     ) {
         // one list for the reader: what the pass found is about places in the
         // file, so it is handed over in the file's order
         self.out
             .errors
             .sort_by_key(|e| (e.span.start.at_char, e.span.end.at_char));
-        (self.out.errors.into_iter(), self.tables.backfills)
+        (
+            self.out.errors.into_iter(),
+            self.tables.backfills,
+            self.rewrites,
+        )
+    }
+
+    #[inline]
+    fn rewrite(&mut self, who: &Node, with: NodeKind) {
+        self.rewrites.push(who, with);
     }
 
     #[inline]
@@ -1974,28 +1972,35 @@ impl<'a> TypeCheckerCtx<'a> {
     }
 
     fn run_where(&mut self, clauses: &[WhereClause], params: &[Box<str>]) {
+        // A name whose value is not known yet -- a type parameter, or an output
+        // a `match` bound to a placeholder -- makes any later clause that reads
+        // it undecidable. Reading it anyway would fail the declaration for a
+        // call's reasons, so the clause is deferred until the call.
+        let mut undecided: Vec<Box<str>> = params.to_vec();
         for clause in clauses {
             match clause {
                 WhereClause::Bound((_, _), bound, _) => {
                     self.check_type_names(bound);
                     self.resolve_type(&normalize_generic_names(
                         bound,
-                        &params.iter().map(|n| n.as_ref()).collect::<Vec<&str>>(),
+                        &undecided.iter().map(|n| n.as_ref()).collect::<Vec<&str>>(),
                     ));
                 }
                 WhereClause::Require(cond, span) => {
-                    if !self.concept_truth(cond, *span, params) {
+                    if !self.concept_truth(cond, *span, &undecided) {
                         self.err(build_concept_err(&cond.0, None), *span);
                     }
                 }
                 WhereClause::Match(names, cond, span) => {
-                    if type_expr_names_type_param(cond, params) {
+                    if type_expr_names_type_param(cond, &undecided) {
                         // The concept cannot be decided while its arguments are
                         // still type parameters. Keep the names as placeholders
                         // so the body can be read; the call re-evaluates this
-                        // clause with the solved arguments.
+                        // clause with the solved arguments. A later clause that
+                        // reads one of them is deferred the same way.
                         for name in destructuring::names(names) {
                             self.declare(&name.0, name.1, Type::Any);
+                            undecided.push(name.0.clone().into_boxed_str());
                         }
                         continue;
                     }
@@ -2172,11 +2177,9 @@ impl<'a> TypeCheckerCtx<'a> {
             .with_self_ty(self_ty);
         match &(ev.eval_type(td).without_tag()).kind {
             TypeKind::Ext(TypeLeaf::UserData(d)) => Some(d.payload.display()),
-            other if is_unit_descriptor(&DukaType::new(other.clone())) => {
-                units_of(&DukaType::new(other.clone()))
-                    .ok()
-                    .map(|units| format!("<{units}>"))
-            }
+            // other if is_unit_descriptor(&DukaType::new(other.clone())) => {
+            //     units_of(&DukaType::new(other.clone())).map(|units| format!("<{units}>"))
+            // }
             _ => None,
         }
     }
@@ -2223,7 +2226,7 @@ impl<'a> TypeCheckerCtx<'a> {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                let ret = tyval::closure_return(c)
+                let ret = typevalue::closure_return(c)
                     .into_iter()
                     .map(|t| t.to_string())
                     .collect::<Vec<_>>()
@@ -3141,13 +3144,6 @@ impl Visitor for SeedContextualParams<'_, '_> {
 }
 
 impl<'a> Visitor for TypeCheckerCtx<'a> {
-    /// Puts what a condition proves at the head of the block it guards.
-    ///
-    /// The block is walked before the condition is -- the condition is the field
-    /// after it -- so the facts have to be read here, while the block's frame is
-    /// the one on top. The reading costs a second inference of the condition,
-    /// whose diagnostics are dropped: the walk reaches the condition itself
-    /// afterwards and reports the same mistakes there.
     fn visit_if_clause_block(&mut self, clause: &IfClause, enter: bool) {
         if !enter {
             // the branch's frame is still on top; what it narrowed is one of
@@ -3180,11 +3176,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
         let saved = std::mem::take(&mut self.out.errors);
         self.infer_condition_calls(cond);
         self.out.errors = saved;
-        // The clauses above this one were false by the time it is read, so
-        // what failing them promised goes in first. The list on top belongs to
-        // this clause's own `if` when it holds this clause's condition; an
-        // inner `if` reads its first clause with the list of the `if` around
-        // it on top, and nothing there was false before that clause.
+
         if let Some(conds) = self.joins.clause_conds.last()
             && let Some(pos) = conds.iter().position(|c| c.1 == cond.1)
         {
@@ -3204,11 +3196,6 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
 
     /// Keeps the conditions of an `if` while the clauses after the first are
     /// walked, so a later clause can read the earlier ones as having failed.
-    ///
-    /// The first clause is a field of its own and the hook fires around the
-    /// rest, so a first clause enters with the list of the `if` around it --
-    /// or none -- on top, which is exactly what it needs: nothing above it has
-    /// been read yet.
     fn visit_if_clauses_block(&mut self, if_: &If, enter: bool) {
         if enter {
             self.joins.clause_conds.push(
@@ -3217,9 +3204,6 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                     .map(|clause| clause.1.clone())
                     .collect(),
             );
-            // the group has a frame of its own; a clause met one level above it
-            // is one of this `if`'s later clauses, and anything deeper is a
-            // nested `if` that starts a join of its own
             self.joins.if_windows.push(self.scopes.facts.len());
         } else {
             self.joins.if_windows.pop();
@@ -3228,10 +3212,6 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
     }
 
     /// Puts what failing the conditions proves at the head of the `else`.
-    ///
-    /// The conditions were all walked before the `else` is reached -- a
-    /// condition is the field after its block, and the `else` is the last
-    /// field of the `if` -- so their promises are already waiting.
     fn visit_if_else_block(&mut self, if_: &If, enter: bool) {
         if if_.2.is_none() {
             return;
@@ -3268,8 +3248,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             return;
         }
         let depth = self.scopes.facts.len().saturating_sub(1);
-        // one clause of an open `match` is read at the same height as the
-        // first; a nested `match` sits deeper and starts its own join
+
         let continuation = self
             .joins
             .match_joins
@@ -3295,9 +3274,6 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
     }
 
     /// Puts what a loop's condition proves at the head of its body.
-    ///
-    /// A loop reads its condition before its block, so by the time the body is
-    /// entered the promise is already waiting.
     fn visit_loop_stmt_block(&mut self, kind: &NodeKind, enter: bool) {
         if !enter {
             let Some((block, label)) = loop_parts(kind) else {
@@ -3383,9 +3359,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
         if let NodeKind::Match(_) = &stmt.0 {
             self.apply_match_join();
         }
-        // A statement-only node was never inferred. The arms below are the whole
-        // of what the checker has ever said about it, and `infer_expr` would now
-        // be handed forms it has never seen.
+
         if !stmt.0.is_stmt_only() {
             let outer = std::mem::replace(&mut self.mode.final_args, false);
             let inferred = self.infer_expr(stmt);
@@ -3700,19 +3674,17 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                                 None => break,
                             },
                         };
-                        // A generic return is only fully known at the call site,
-                        // but a concrete value that provably violates the
-                        // function's own constraints can be rejected right here.
-                        // Either way the ordinary check cannot judge a bare
-                        // parameter, so it is skipped.
+
                         if mentions_param(&expected) {
                             self.generic_return_rejected(&expected, &ty, stmt.1);
                             continue;
                         }
+
                         let checked = type_has_pattern(&expected)
                             .then(|| pattern_check_actual(items.get(idx), &ty))
                             .flatten()
                             .unwrap_or_else(|| ty.clone());
+
                         if !self.from_implicit_unknown(items.get(idx))
                             && !self.accepts_value(&expected, &checked, cv.as_ref())
                         {
@@ -3740,6 +3712,8 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                     });
                 }
                 if let Path::Base((name, span)) = path {
+                    self.scopes.types.push(HashMap::new());
+                    self.scopes.facts.push(HashMap::new());
                     for TypeParam((ty_par, par_span), ..) in body.1.iter() {
                         self.declare(
                             ty_par,
@@ -3755,6 +3729,23 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                             .map(|TypeParam((n, _), ..)| n.clone().into_boxed_str())
                             .collect::<Vec<_>>(),
                     );
+                    let bounds = body
+                        .1
+                        .iter()
+                        .map(|TypeParam((_, _), bound, ..)| {
+                            bound.as_ref().map(|b| self.resolve_type(b))
+                        })
+                        .collect::<Box<[_]>>();
+                    let binds = body
+                        .3
+                        .iter()
+                        .filter_map(|clause| match clause {
+                            WhereClause::Bind(names, value, _) => {
+                                Some((names.clone(), self.resolve_type(value)))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Box<[_]>>();
 
                     let ensure = Self::ensure_of(&body);
                     if !body.1.is_empty() || !body.3.is_empty() || ensure.is_some() {
@@ -3762,14 +3753,15 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                             name.clone().into_boxed_str(),
                             GenericDecl {
                                 params: body.1.clone(),
+                                bounds,
+                                binds,
                                 constraints: body.3.clone(),
                                 ensure,
                                 returns: body.2.clone(),
                             },
                         );
                     }
-                    // `Self` in a method signature names the object that owns
-                    // it, including while the signature is being re-read here.
+
                     let self_ctx = self
                         .env
                         .method_owner
@@ -3794,6 +3786,8 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         self.scopes.self_ctx_stack.pop();
                     }
                     self.merge_inferred_effects(&mut ty, body_span(&body));
+                    self.scopes.facts.pop();
+                    self.scopes.types.pop();
 
                     if attributes::has_declare(&attrs) && !body.4.0.is_empty() {
                         self.err(
@@ -3817,7 +3811,11 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             NodeKind::Expr(expr) => {
                 self.infer_expr(&expr);
             }
-            NodeKind::TypeAlias((_, span), ty) => {
+            NodeKind::TypeAlias((name, span), ty) => {
+                if let Some(frame) = self.scopes.types.last_mut() {
+                    frame.remove(name.0.0.as_str());
+                }
+
                 let resolved = self.resolve_type(&ty);
                 let display = self.resolve_userdata_display(&ty).unwrap_or_else(|| {
                     if resolved == Type::Any || resolved == Type::Function(None) {
@@ -3827,6 +3825,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         resolved.to_string()
                     }
                 });
+
                 if !self.returns.collect_mode {
                     let id = self.env.viewer.table().symbol_at_span(*span).map(|s| s.id);
                     self.tables.backfills.push((
@@ -3858,7 +3857,53 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 if !self.tables.pipe_operands.contains(&stmt.1)
                     && let Node(NodeKind::Access(path), span) = &**callee
                 {
+                    if !self.returns.collect_mode
+                        && let Path::Base((n, _)) = &**path
+                        && n == cpar::IS
+                    {
+                        self.rewrite(stmt, NodeKind::Literal(ConstValue::Bool(true)));
+                        return;
+                    }
+
+                    if !self.returns.collect_mode
+                        && let Path::Chain(base, PathSuffix::TypeArgs(targs, sp)) = &**path
+                        && let Path::Base((n, _)) = &**base
+                        && n == cpar::IS
+                    {
+                        if targs.len() != 1 {
+                            self.err(
+                                DukaSemanticError::InvalidUsage(
+                                    cpar::IS.into(),
+                                    format!("expected one type argument but got {}", targs.len()),
+                                ),
+                                *sp,
+                            );
+                            return;
+                        }
+
+                        if args.len() != 1 {
+                            self.err(
+                                DukaSemanticError::InvalidUsage(
+                                    cpar::IS.into(),
+                                    format!("expected one argument but got {}", args.len()),
+                                ),
+                                *sp,
+                            );
+                            return;
+                        }
+
+                        let target_ty = self.resolve_type(&targs[0]);
+                        let target = self.infer_expr(&args[0]);
+
+                        self.rewrite(
+                            stmt,
+                            NodeKind::Literal(ConstValue::Bool(target == target_ty)),
+                        );
+                        return;
+                    }
+
                     self.infer_call(&path, *span, &args);
+
                     if let Path::Base((name, _)) = path.as_ref()
                         && name == cpar::ASSERT
                         && let Some(cond) = args.first()
@@ -3989,20 +4034,29 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             }
 
             for clause in &block.3 {
-                if let WhereClause::Bind(names, value, _) = clause {
-                    let ty = self.resolve_type(value);
-                    for bind in destructuring::bind(names, &ty) {
-                        if let destructuring::Bind::Named(name, found) = bind {
-                            self.declare(&name.0, name.1, found.unwrap_or_else(|| ty.clone()));
+                match clause {
+                    WhereClause::Bind(names, value, _) => {
+                        let ty = self.resolve_type(value);
+                        for bind in destructuring::bind(names, &ty) {
+                            if let destructuring::Bind::Named(name, found) = bind {
+                                self.declare(&name.0, name.1, found.unwrap_or_else(|| ty.clone()));
+                            }
                         }
                     }
+                    // A concept's outputs are known only once the call solves
+                    // its arguments, so the body reads them as `any`. The call
+                    // re-evaluates the clause with the solved types; the name is
+                    // still in scope here so the body can be read at all.
+                    WhereClause::Match(names, ..) => {
+                        for name in destructuring::names(names) {
+                            self.declare(&name.0, name.1, Type::Any);
+                        }
+                    }
+                    WhereClause::Bound(..) | WhereClause::Require(..) => {}
                 }
             }
             let ret = block.2.as_ref().and_then(|r| {
                 let tys: Vec<Type> = if r.ensure.is_some() && r.tys.is_empty() {
-                    // The same `bool` the function's own type is built with.
-                    // A postcondition is a claim about the value returned, and a
-                    // claim about a value nobody returns is not a claim.
                     vec![Type::Bool]
                 } else {
                     r.tys.iter().map(|t| self.resolve_type(t)).collect()
@@ -4074,10 +4128,6 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
         }
     }
 
-    /// A `do` is worth what its `break` carries, and what the `break` reads is
-    /// declared inside the block -- so the reading belongs at the exit, where the
-    /// block has been walked, rather than at the expression reading that got
-    /// here first. A function collects its returns the same way.
     fn visit_do_stmt_block(&mut self, kind: &NodeKind, enter: bool) {
         if enter {
             return;
@@ -5927,8 +5977,9 @@ impl TypeCheckerCtx<'_> {
         constraints: &[WhereClause],
         solution: &solver::Solution,
         call_span: Span,
-    ) -> Vec<Box<str>> {
+    ) -> (Vec<Box<str>>, Vec<(Box<str>, Type)>) {
         let mut held = vec![];
+        let mut matched = vec![];
         for clause in constraints {
             match &(clause) {
                 WhereClause::Bound((name, _), bound, _) => {
@@ -6027,14 +6078,13 @@ impl TypeCheckerCtx<'_> {
                     };
                     for bind in destructuring::bind(names, &ty) {
                         if let destructuring::Bind::Named(name, found) = bind {
+                            let found = found.unwrap_or_else(|| ty.clone());
+                            matched.push((name.0.clone().into_boxed_str(), found.clone()));
                             self.scopes
                                 .types
                                 .last_mut()
                                 .expect("a call scope is open")
-                                .insert(
-                                    name.0.clone().into_boxed_str(),
-                                    found.unwrap_or_else(|| ty.clone()),
-                                );
+                                .insert(name.0.clone().into_boxed_str(), found);
                         }
                     }
                     for g in guarantees {
@@ -6058,7 +6108,7 @@ impl TypeCheckerCtx<'_> {
                 }
             }
         }
-        held
+        (held, matched)
     }
 
     fn check_generic_args(
@@ -6594,21 +6644,23 @@ impl TypeCheckerCtx<'_> {
         decl: &GenericDecl,
         solution: &solver::Solution,
         concepts: &[Box<str>],
+        matched: &[(Box<str>, Type)],
     ) {
         if !self.returns.collect_mode {
             let mut bindings: Vec<GenericBinding> = decl
                 .params
                 .iter()
-                .filter_map(|param| {
+                .enumerate()
+                .filter_map(|(i, param)| {
                     let name = param.0.0.as_str();
                     let value = solution.bindings.get(name)?;
                     // A bound is written in one of two places -- the list after
                     // folded into the list by the parser, so one place to read
-                    let bound = param
-                        .1
-                        .as_ref()
-                        .map(|b| self.resolve_type(b))
-                        .map(|b| solution.substitute(&b).to_string());
+                    let bound = decl
+                        .bounds
+                        .get(i)
+                        .and_then(|b| b.as_ref())
+                        .map(|b| solution.substitute(b).to_string());
                     Some(GenericBinding {
                         name: name.to_owned().into_boxed_str(),
                         value: value.to_string().into_boxed_str(),
@@ -6619,13 +6671,11 @@ impl TypeCheckerCtx<'_> {
                 })
                 .collect();
             // `where type C = E` names a type in the signature above, so it
-            // answers alongside the parameters.
-            for clause in &decl.constraints {
-                let WhereClause::Bind(names, value, _) = clause else {
-                    continue;
-                };
-                let resolved = self.resolve_type(value);
-                let substituted = solution.substitute(&resolved);
+            // answers alongside the parameters. The right-hand side was resolved
+            // while the declaration was in scope, so only the call's own types
+            // have to be substituted now.
+            for (names, resolved) in decl.binds.iter() {
+                let substituted = solution.substitute(resolved);
                 // each name is reported with what its own place holds, which for a
                 // pattern is not the whole value: `type [C, _] = [V, T]` says
                 // `C = V`, and `_` says nothing at all because it binds nothing
@@ -6643,6 +6693,17 @@ impl TypeCheckerCtx<'_> {
                     });
                 }
             }
+            // A concept output is a type the signature and the body read, so it
+            // belongs beside the `type` bindings the reader already sees.
+            for (name, ty) in matched {
+                bindings.push(GenericBinding {
+                    name: name.clone(),
+                    value: ty.to_string().into_boxed_str(),
+                    bound: None,
+                    kind: BindingKind::TypeBinding,
+                    value_type: Some(std::sync::Arc::new(ty.clone())),
+                });
+            }
             for name in concepts {
                 bindings.push(GenericBinding {
                     name: name.clone(),
@@ -6659,10 +6720,6 @@ impl TypeCheckerCtx<'_> {
     }
 
     /// Records what the type variables of a signature solved to.
-    ///
-    /// A function written in the language has a declaration beside its
-    /// signature, and that is where the `where` obligations live. A member or a
-    /// value only has the signature, so the variables are read from it.
     fn record_signature_bindings(
         &mut self,
         call_span: Span,
@@ -6784,12 +6841,6 @@ impl TypeCheckerCtx<'_> {
     }
 
     /// Answers a call to a signature that declares type parameters.
-    ///
-    /// The variables are the ones the signature carries, so this is the same
-    /// whether the function was written in a file or handed over by the
-    /// runtime, and whether it was called by name or reached through a member.
-    /// `given` are the type arguments written at the call site, which take
-    /// precedence over what the arguments imply.
     fn decl_of(&self, ft: &FunctionType) -> Option<GenericDecl> {
         let decl = ft.decl.as_ref()?;
         let params = decl
@@ -6798,8 +6849,12 @@ impl TypeCheckerCtx<'_> {
             .map(|p| {
                 TypeParam(
                     (p.name.0.to_string(), p.name.1),
-                    p.bound.as_ref().map(|b| tcx::type_expr_to_type_desc(b)),
-                    p.default.as_ref().map(|d| tcx::type_expr_to_type_desc(d)),
+                    p.bound
+                        .as_ref()
+                        .map(|b| typeexpr::type_expr_to_type_desc(b)),
+                    p.default
+                        .as_ref()
+                        .map(|d| typeexpr::type_expr_to_type_desc(d)),
                     TypeParamMode::from_type_var(p.mode),
                     TypeParamBehavior::from_type_var(p.behavior),
                 )
@@ -6811,27 +6866,51 @@ impl TypeCheckerCtx<'_> {
             .filter_map(|w| match w {
                 FnWhere::Bound(name, ty) => Some(WhereClause::Bound(
                     (name.to_string(), Span::EMPTY),
-                    Box::new(tcx::type_expr_to_type_desc(ty)),
+                    Box::new(typeexpr::type_expr_to_type_desc(ty)),
                     Span::EMPTY,
                 )),
                 FnWhere::Require(e) => Some(WhereClause::Require(
-                    Box::new(tcx::type_expr_to_expr(e)),
+                    Box::new(typeexpr::type_expr_to_expr(e)),
                     Span::EMPTY,
                 )),
                 FnWhere::Match(names, e) => Some(WhereClause::Match(
-                    tcx::type_destructuring_to_ast(names),
-                    Box::new(tcx::type_expr_to_expr(e)),
+                    typeexpr::type_destructuring_to_ast(names),
+                    Box::new(typeexpr::type_expr_to_expr(e)),
                     Span::EMPTY,
                 )),
                 FnWhere::Bind(..) => None,
             })
             .collect();
+        // A declaration reached through a module has no analysis of its own
+        // here, so its bounds are read back from the shared IR. A shape the IR
+        // cannot resolve to a concrete type stays `any`, which is a bound that
+        // constrains nothing rather than a reason to refuse the call.
+        let bounds = decl
+            .params
+            .iter()
+            .map(|p| {
+                p.bound
+                    .as_ref()
+                    .map(|b| typeexpr::type_expr_to_type_desc(b).as_type())
+            })
+            .collect::<Box<[_]>>();
+        let binds = decl
+            .wheres
+            .iter()
+            .filter_map(|w| match w {
+                FnWhere::Bind(names, ty) => Some((
+                    typeexpr::type_destructuring_to_ast(names),
+                    typeexpr::type_expr_to_type_desc(ty).as_type(),
+                )),
+                _ => None,
+            })
+            .collect::<Box<[_]>>();
         let ensure = decl
             .ensure
             .as_ref()
-            .map(|e| Box::new(tcx::type_expr_to_expr(e)));
+            .map(|e| Box::new(typeexpr::type_expr_to_expr(e)));
         let returns = decl.returns.as_ref().map(|r| ReturnAnnotation {
-            tys: r.tys.iter().map(tcx::type_expr_to_type_desc).collect(),
+            tys: r.tys.iter().map(typeexpr::type_expr_to_type_desc).collect(),
             var_arg: r.var_arg,
             var_arg_bind: r
                 .var_arg_bind
@@ -6841,11 +6920,13 @@ impl TypeCheckerCtx<'_> {
             ensure: r
                 .ensure
                 .as_ref()
-                .map(|e| (Box::new(tcx::type_expr_to_expr(e)), Span::EMPTY)),
+                .map(|e| (Box::new(typeexpr::type_expr_to_expr(e)), Span::EMPTY)),
             concept: r.concept,
         });
         Some(GenericDecl {
             params,
+            bounds,
+            binds,
             constraints,
             ensure,
             returns,
@@ -6887,8 +6968,8 @@ impl TypeCheckerCtx<'_> {
         // That is what lets a hover on `push` say what `T` was this time.
         self.record_signature_bindings(call_span, ft, solution);
         if let Some(decl) = self.decl_of(ft) {
-            let concepts = self.discharge_where(&decl.constraints, solution, call_span);
-            self.record_bindings(call_span, &decl, solution, &concepts);
+            let (concepts, matched) = self.discharge_where(&decl.constraints, solution, call_span);
+            self.record_bindings(call_span, &decl, solution, &concepts, &matched);
             self.apply_ensure(&decl, &ft.params, args, solution, call_span);
         }
         let mut multi = solution.returns_of(ft);
@@ -6953,15 +7034,11 @@ impl TypeCheckerCtx<'_> {
     }
 
     fn infer_call(&mut self, path: &Path, call_span: Span, args: &[Expr]) -> Option<Multi> {
-        if let Path::Base((name, _)) = path
-            && name.as_str() == cpar::REQUIRE
-        {
-            return Some((vec![self.require_value(args)], None));
-        }
-        // A metatable travels in the value's type, so these two are read
-        // here rather than left to a signature that cannot name it.
         if let Path::Base((name, span)) = path {
             match name.as_str() {
+                cpar::REQUIRE => {
+                    return Some((vec![self.require_value(args)], None));
+                }
                 cpar::SET_METATABLE => {
                     if let Some(set) = self.returns.eff_collect.last_mut()
                         && set.with(Effect::Mutable).is_err()
@@ -6977,17 +7054,12 @@ impl TypeCheckerCtx<'_> {
                 _ => {}
             }
         }
-        // `spawn`, `go` and `yield` are not functions: they are what the
-        // runtime does with a coroutine, and they are typed as themselves.
+
         if let Some(callish) = path.is_callish() {
             return Some(self.infer_callish(callish, args, call_span));
         }
+
         let (arg_types, args_var_arg) = self.infer_expr_list(args);
-        // What the bindings are recorded against is the name that was called,
-        // not the span of the call expression. A reader asks the question while
-        // pointing at `B`, and the span the expression carries is the whole
-        // `B(...)` -- which does contain the name, but the callee expression
-        // hands over only its own token, which is the one after the arguments.
         let call_span = call_span.cover(path.get_span());
         match &(path) {
             Path::Base((name, span)) => {
@@ -7082,7 +7154,8 @@ impl TypeCheckerCtx<'_> {
                             .expect("a scope was just pushed")
                             .insert(name.clone(), ty.clone());
                     }
-                    let concepts = self.discharge_where(&decl.constraints, solution, call_span);
+                    let (concepts, matched) =
+                        self.discharge_where(&decl.constraints, solution, call_span);
                     if let Some(r) = &decl.returns {
                         let tys = r
                             .tys
@@ -7117,7 +7190,7 @@ impl TypeCheckerCtx<'_> {
                         returns = (tys, var_arg);
                     }
                     self.scopes.types.pop();
-                    self.record_bindings(call_span, decl, solution, &concepts);
+                    self.record_bindings(call_span, decl, solution, &concepts, &matched);
                 } else {
                     // a signature on its own is checked as it is written: the
                     // parameters that name a variable are the solver's business
@@ -7223,9 +7296,9 @@ impl TypeCheckerCtx<'_> {
                             // the `where` is discharged first because a concept is one of the
                             // obligations the answer has to list, and reading it is the only
                             // way to know which of them this call actually discharged
-                            let concepts =
+                            let (concepts, matched) =
                                 self.discharge_where(&decl.constraints, solution, call_span);
-                            self.record_bindings(call_span, decl, solution, &concepts);
+                            self.record_bindings(call_span, decl, solution, &concepts, &matched);
                         } else {
                             // a signature on its own is checked as it is written: the
                             // parameters that name a variable are the solver's business
@@ -7507,6 +7580,13 @@ impl TypeCheckerCtx<'_> {
 #[derive(Debug, Clone)]
 struct GenericDecl {
     params: Box<[TypeParam]>,
+    /// The bounds as written, resolved while the parameters were in scope.
+    /// A call substitutes its solved types into these; resolving them again
+    /// there would need the parameters to have leaked into the caller's scope.
+    bounds: Box<[Option<Type>]>,
+    /// `where type` right-hand sides, resolved while the parameters were in
+    /// scope, so a call only has to substitute its own types into them.
+    binds: Box<[(Destructuring, Type)]>,
     constraints: Box<[WhereClause]>,
     ensure: Option<Box<Expr>>,
     returns: Option<ReturnAnnotation>,
@@ -9019,7 +9099,8 @@ mod tests {
         let (data, errors) = ScopeAnalyzer.analyze(&chunk, Default::default());
         let (data, errors2) =
             DukaTypeChecker::check(&TypeAnalyzer::new(registrations), &chunk, data, None);
-        let (_data, errors3) = DukaTypeChecker::check(&TypeChecker::default(), &chunk, data, None);
+        let (_data, errors3) =
+            DukaTypeChecker::check(&TypeChecker::default(), &chunk, data.0, None);
         errors.chain(errors2).chain(errors3).collect()
     }
 
@@ -9365,12 +9446,11 @@ end
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let pipeline = ScopeAnalyzer
-            .chain(crate::analyzer::BasicAnalyzer)
-            .chain(crate::analyzer::TypeEval)
-            .chain(TypeChecker::default());
-        let ((_, _), errors) = pipeline.analyze(&chunk, Default::default());
-        let errors: Vec<_> = errors.collect();
+        let pipeline = ScopeAnalyzer.chain(crate::analyzer::BasicAnalyzer);
+        let (data, errors) = pipeline.analyze(&chunk, Default::default());
+        let (_, errors2) = TypeChecker::default().check(&chunk, data, None);
+
+        let errors: Vec<_> = errors.chain(errors2).collect();
         assert!(
             errors.iter().any(|e| {
                 matches!(
@@ -9395,12 +9475,11 @@ end
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let pipeline = ScopeAnalyzer
-            .chain(crate::analyzer::BasicAnalyzer)
-            .chain(crate::analyzer::TypeEval)
-            .chain(TypeChecker::default());
-        let ((_, _), errors) = pipeline.analyze(&chunk, Default::default());
-        let errors: Vec<_> = errors.collect();
+        let pipeline = ScopeAnalyzer.chain(crate::analyzer::BasicAnalyzer);
+        let (data, errors) = pipeline.analyze(&chunk, Default::default());
+        let (_, errors2) = TypeChecker::default().check(&chunk, data, None);
+        let errors: Vec<_> = errors.chain(errors2).collect();
+
         assert!(
             !errors.iter().any(|e| matches!(
                 e.kind,
@@ -9431,9 +9510,8 @@ end
         .unwrap();
         let registrations: &[BuiltinInfo] = &[(MetaScope::Global, builtin.clone())];
         let (data, e1) = ScopeAnalyzer.analyze(&chunk, config);
-        let (_data, e2) =
-            DukaTypeChecker::check(&TypeAnalyzer::new(registrations), &chunk, data, None);
-        e1.chain(e2).collect()
+        let (_data, e2) = TypeAnalyzer::new(registrations).check(&chunk, data, None);
+        e1.chain(e2.into_iter()).collect()
     }
 
     /// A builtin that throws, and a module exporting it.
@@ -9568,7 +9646,7 @@ end
         let errors: Vec<_> = e1.chain(e2).collect();
         assert!(errors.is_empty(), "{errors:?}");
         let mut out = HashMap::new();
-        for scope in data.1.symbols.scopes() {
+        for scope in data.0.1.symbols.scopes() {
             for (name, syms) in scope.all_symbols() {
                 if let Some(last) = syms.last() {
                     out.insert(
@@ -9643,11 +9721,10 @@ end
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let pipeline = ScopeAnalyzer
-            .chain(BasicAnalyzer)
-            .chain(TypeChecker::default());
-        let (_, errors) = pipeline.analyze(&chunk, Default::default());
-        errors.collect()
+        let pipeline = ScopeAnalyzer.chain(BasicAnalyzer);
+        let (data, errors) = pipeline.analyze(&chunk, Default::default());
+        let (_, errors2) = TypeChecker::default().check(&chunk, data, None);
+        errors.chain(errors2.into_iter()).collect()
     }
 
     fn check(source: &str) -> Vec<DukaSpannedError> {
@@ -9660,13 +9737,10 @@ end
         let chunk =
             Parser::parse(stream, duka_shared::config::DukaParserConfig::default()).unwrap();
         dbg!(&chunk);
-        dbg!(
-            ScopeAnalyzer
-                .chain(TypeChecker::default())
-                .analyze(&chunk, Default::default())
-                .1
-                .collect()
-        )
+        let (data, errors) = ScopeAnalyzer.analyze(&chunk, Default::default());
+        let (_, errors2) = TypeChecker::default().check(&chunk, data, None);
+
+        dbg!(errors.chain(errors2.into_iter()).collect())
     }
 
     fn is_error(errors: &[DukaSpannedError]) -> bool {
@@ -10031,12 +10105,10 @@ return 0
         let stream = lexer.tokenize().unwrap();
         let chunk =
             Parser::parse(stream, duka_shared::config::DukaParserConfig::default()).unwrap();
-        ScopeAnalyzer
-            .chain(WithRules(rules))
-            .chain(TypeChecker::default())
-            .analyze(&chunk, Default::default())
-            .1
-            .collect()
+        let binding = ScopeAnalyzer.chain(WithRules(rules));
+        let (data, errors) = binding.analyze(&chunk, Default::default());
+        let (_, errors2) = TypeChecker::default().check(&chunk, data, None);
+        errors.chain(errors2.into_iter()).collect()
     }
 
     /// A `where` bound is an obligation the call has to meet, and it is met
@@ -10116,10 +10188,11 @@ return 0
         .unwrap();
         let pipeline = ScopeAnalyzer
             .chain(crate::analyzer::BasicAnalyzer)
-            .chain(crate::analyzer::TypeEval)
-            .chain(TypeChecker::default());
-        let ((_, analysis), errors) = pipeline.analyze(&chunk, Default::default());
-        let errors: Vec<_> = errors.collect();
+            .chain(crate::analyzer::TypeEval);
+        let (data, errors) = pipeline.analyze(&chunk, Default::default());
+        let (((_, analysis), _), errors2) = TypeChecker::default().check(&chunk, data, None);
+
+        let errors: Vec<_> = errors.chain(errors2.into_iter()).collect();
         assert!(errors.is_empty(), "{:?}", errors);
         let mut out = std::collections::HashMap::new();
         for scope in analysis.symbols.scopes() {
@@ -10149,10 +10222,12 @@ return 0
         .unwrap();
         let pipeline = ScopeAnalyzer
             .chain(crate::analyzer::BasicAnalyzer)
-            .chain(crate::analyzer::TypeEval)
-            .chain(TypeChecker::default());
-        let ((_, analysis), errors) = pipeline.analyze(&chunk, Default::default());
+            .chain(crate::analyzer::TypeEval);
+        let (data, errors) = pipeline.analyze(&chunk, Default::default());
+        let (((_, analysis), _), errors2) = TypeChecker::default().check(&chunk, data, None);
+
         let errors: Vec<_> = errors
+            .chain(errors2.into_iter())
             .filter(|e| e.level == DukaErrorLevel::Error)
             .collect();
         assert!(errors.is_empty(), "{:?}", errors);
@@ -10812,22 +10887,18 @@ return 0
             },
         )
         .unwrap();
-        dbg!(
-            ScopeAnalyzer
-                .chain(TypeChecker::default())
-                .analyze(
-                    &chunk,
-                    duka_shared::config::DukaAnalyzerConfig {
-                        strict: duka_shared::config::StrictConfig {
-                            nonnilable,
-                            ..duka_shared::config::StrictConfig::off()
-                        },
-                        ..Default::default()
-                    },
-                )
-                .1
-                .collect()
-        )
+        let (data, errors) = ScopeAnalyzer.analyze(
+            &chunk,
+            duka_shared::config::DukaAnalyzerConfig {
+                strict: duka_shared::config::StrictConfig {
+                    nonnilable,
+                    ..duka_shared::config::StrictConfig::off()
+                },
+                ..Default::default()
+            },
+        );
+        let (_, errors2) = TypeChecker::default().check(&chunk, data, None);
+        dbg!(errors.chain(errors2.into_iter()).collect())
     }
 
     #[test]
@@ -11757,9 +11828,10 @@ return 0
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let sa = ScopeAnalyzer.chain(TypeChecker::default());
+        let sa = ScopeAnalyzer;
         let (data, errors) = sa.analyze(&chunk, Default::default());
-        (errors.collect(), data.1)
+        let (data, errors2) = TypeChecker::default().check(&chunk, data, None);
+        (errors.chain(errors2.into_iter()).collect(), data.0.1)
     }
 
     #[test]
@@ -12261,12 +12333,10 @@ return 0
             duka_shared::config::DukaParserConfig::default(),
         )
         .unwrap();
-        let pipeline = ScopeAnalyzer
-            .chain(crate::analyzer::BasicAnalyzer)
-            .chain(crate::analyzer::TypeEval)
-            .chain(TypeChecker::default());
-        let (_data, errors) = pipeline.analyze(&chunk, Default::default());
-        errors.collect()
+        let pipeline = ScopeAnalyzer.chain(crate::analyzer::BasicAnalyzer);
+        let (data, errors) = pipeline.analyze(&chunk, Default::default());
+        let (_, errors2) = TypeChecker::default().check(&chunk, data, None);
+        errors.chain(errors2.into_iter()).collect()
     }
 
     fn message_contains(errors: &[DukaSpannedError], needle: &str) -> bool {

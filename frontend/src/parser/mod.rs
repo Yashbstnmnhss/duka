@@ -1106,7 +1106,7 @@ impl Parser<Token> {
             must opt(self.type_fn_params().map(|b| b.into_vec()))[vec![]]
             in LParen, RParen
         );
-        let body = self.function_body_tail(vec![], vec![], false, true)?;
+        let body = self.function_body_tail(vec![], vec![], false, true, false)?;
 
         self.typing_context = saved;
         Ok((params.into_boxed_slice(), body))
@@ -1114,7 +1114,11 @@ impl Parser<Token> {
 
     /// `type_function` for a caller whose `(params)` are read already, which
     /// `ty_def` reads before it knows whether the form is `= ty` or a block.
-    fn type_function_body(&mut self, declared: bool) -> Result<FuncBody, DukaSpannedError> {
+    fn type_function_body(
+        &mut self,
+        declared: bool,
+        is_concept: bool,
+    ) -> Result<FuncBody, DukaSpannedError> {
         let saved = self.typing_context;
         self.typing_context = true;
         if matches!(self.peek_token(0)?.0, TokenKind::Less) {
@@ -1123,7 +1127,7 @@ impl Parser<Token> {
                 expected: "a type function does not take type parameters, you can simply pass types like values via \"()\" in type-context".into(),
             }));
         }
-        let body = self.function_body_tail(vec![], vec![], declared, true)?;
+        let body = self.function_body_tail(vec![], vec![], declared, true, is_concept)?;
         self.typing_context = saved;
         Ok(body)
     }
@@ -1152,8 +1156,12 @@ impl Parser<Token> {
         let start = self.current_span;
         // `forall <pred>` / `exists <pred>` quantify over the base's elements.
         let quant = match &self.peek_token(0)?.0 {
-            TokenKind::Ident(n) if n == cpar::PAT_QUAT_ALL => Some(Quant::ForAll),
-            TokenKind::Ident(n) if n == cpar::PAT_QUAT_ANY => Some(Quant::Exists),
+            TokenKind::Ident(n) if n == cpar::PAT_QUAT_ALL || n == cpar::PAT_QUAT_ALL_SYMBOL => {
+                Some(Quant::ForAll)
+            }
+            TokenKind::Ident(n) if n == cpar::PAT_QUAT_ANY || n == cpar::PAT_QUAT_ANY_SYMBOL => {
+                Some(Quant::Exists)
+            }
             _ => None,
         };
         if let Some(q) = quant {
@@ -1291,10 +1299,44 @@ impl Parser<Token> {
         ))
     }
 
+    /// The right-hand side of `type A = ...`. Most of them are plain type
+    /// annotations, but type-level binary expressions are written without
+    /// parentheses too: if the annotation leaves an operator behind, read the
+    /// whole thing as an expression.
+    fn type_def_value(&mut self) -> Result<TypeDesc, DukaSpannedError> {
+        let saved_tokens = self.tokens.clone();
+        let saved_index = self.token_index;
+        let saved_span = self.current_span;
+        let saved_default = self.config.default_nonnilable;
+        self.config.default_nonnilable = true;
+        let parsed = self.parse_type_annotation();
+        self.config.default_nonnilable = saved_default;
+        let continuation = matches!(
+            self.peek_token(0),
+            Ok((tk, _))
+                if tk.is_binop() && !matches!(tk, TokenKind::BitOr | TokenKind::BitAnd)
+        );
+        match parsed {
+            Ok(ty) if !continuation => Ok(ty),
+            _ => {
+                self.tokens = saved_tokens;
+                self.token_index = saved_index;
+                self.current_span = saved_span;
+                self.config.default_nonnilable = true;
+                let parsed = self.concept_expr();
+                self.config.default_nonnilable = saved_default;
+                parsed.map(|expr| TypeDesc::Expr(Box::new(expr)))
+            }
+        }
+    }
+
     fn ty_def(&mut self, attrs: Option<Attrs>) -> Result<NodeKind, DukaSpannedError> {
         let is_declared = attrs
             .as_ref()
             .is_some_and(|attrs| has_attr(attrs, catt::DECLARE));
+        let is_concept = attrs
+            .as_ref()
+            .is_some_and(|attrs| has_attr(attrs, catt::CONCEPT));
         Ok(if self.then(TokenKind::Function)? {
             let (name, span) = self.must_type_name()?;
 
@@ -1313,23 +1355,17 @@ impl Parser<Token> {
             let attr_name: AttrName = (((name, span), attrs.unwrap_or_default()), span);
 
             if self.then(TokenKind::Assign)? {
-                let saved = self.config.default_nonnilable;
-                self.config.default_nonnilable = true;
-                let ty = self.parse_type_annotation()?;
-                self.config.default_nonnilable = saved;
+                let ty = self.type_def_value()?;
 
                 NodeKind::InlineTypeFunction(attr_name, params.into_boxed_slice(), Box::new(ty))
             } else {
-                let body = self.type_function_body(is_declared)?;
+                let body = self.type_function_body(is_declared, is_concept)?;
                 NodeKind::TypeFunction(attr_name, params.into_boxed_slice(), Box::new(body))
             }
         } else {
             let (name, name_span) = self.must_type_name()?;
             self.must_token(TokenKind::Assign)?;
-            let saved = self.config.default_nonnilable;
-            self.config.default_nonnilable = true;
-            let ty = self.parse_type_annotation()?;
-            self.config.default_nonnilable = saved;
+            let ty = self.type_def_value()?;
             NodeKind::TypeAlias(
                 (((name, name_span), attrs.unwrap_or_default()), name_span),
                 Box::new(ty),
@@ -3294,32 +3330,12 @@ impl Parser<Token> {
         let ret = if self.config.type_annotations && self.then(TokenKind::Colon)? {
             let start = self.current_span;
 
-            let is_concept = self.then(TokenKind::Concept)?;
-
             let saved_kind = self.kinding_context;
             self.kinding_context = true;
 
-            let read = if is_concept {
-                // `concept` allows the return annotation to be omitted; the
-                // body starts with a statement in that case.
-                let body_start = matches!(
-                    self.peek_token(0)?.0,
-                    TokenKind::If
-                        | TokenKind::Assign
-                        | TokenKind::Do
-                        | TokenKind::Local
-                        | TokenKind::Return
-                        | TokenKind::LBrace
-                );
-                if body_start {
-                    None
-                } else {
-                    Some(must!(self.parse_fn_returns())?)
-                }
-            } else {
-                // A plain `:` always owes a type annotation.
-                Some(must!(self.parse_fn_returns())?)
-            };
+            // An expression type function has no declaration attributes, so
+            // its `:` always owes a type annotation.
+            let read = Some(must!(self.parse_fn_returns())?);
 
             self.kinding_context = saved_kind;
             let (tys, var_arg, ensure, var_arg_bind) = match read {
@@ -3333,7 +3349,7 @@ impl Parser<Token> {
                 var_arg_bind,
                 span: start + self.current_span,
                 ensure,
-                concept: is_concept,
+                concept: false,
             })
         } else {
             None
@@ -3531,7 +3547,7 @@ impl Parser<Token> {
             must opt(self.par_list(true, false))[vec![]]
             in LParen, RParen
         );
-        self.function_body_tail(generics, params, declared, false)
+        self.function_body_tail(generics, params, declared, false, false)
     }
 
     fn function_body_tail(
@@ -3540,11 +3556,10 @@ impl Parser<Token> {
         params: Vec<Param>,
         declared: bool,
         kind_returns: bool,
+        is_concept: bool,
     ) -> Result<FuncBody, DukaSpannedError> {
         let ret = if self.config.type_annotations && self.then(TokenKind::Colon)? {
             let start = self.current_span;
-
-            let is_concept = kind_returns && self.then(TokenKind::Concept)?;
 
             let saved_kind = self.kinding_context;
             if kind_returns {

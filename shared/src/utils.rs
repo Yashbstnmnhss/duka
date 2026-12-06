@@ -1558,7 +1558,11 @@ pub const fn is_valid_ident(b: u8, head: bool) -> bool {
     b.is_ascii_alphabetic() || (b.is_ascii_digit() && !head) || b > 127 || b == b'_'
 }
 
+pub const SUPPORTED_SYMBOLS: &[char] = &['_', '∃', '∀'];
 /// ensure that ident is not empty, return `Ok` or `Err` with the invalid character
+///
+/// # Panic
+/// When ident is empty
 #[inline(always)]
 pub fn check_identifier(ident: &str) -> Result<(), char> {
     let mut chars = ident.chars();
@@ -1566,7 +1570,11 @@ pub fn check_identifier(ident: &str) -> Result<(), char> {
     let head = chars.next().unwrap();
 
     // ATTENTION: XID_START DOESNT CONTAIN "_"
-    (is_xid_start(head) || head == '_')
-        .then_some(chars.find(|c| !is_xid_continue(*c)).map_or(Ok(()), Err))
+    (is_xid_start(head) || SUPPORTED_SYMBOLS.contains(&head))
+        .then_some(
+            chars
+                .find(|c| !is_xid_continue(*c) && !SUPPORTED_SYMBOLS.contains(c))
+                .map_or(Ok(()), Err),
+        )
         .unwrap_or(Err(head))
 }

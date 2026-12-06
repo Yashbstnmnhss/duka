@@ -12,6 +12,7 @@ let extensionContext
 let deactivating = false
 let restartTimer
 let restartDelay = 1000
+let exeWatcher
 
 const EXE = process.platform === 'win32' ? 'duka-lsp.exe' : 'duka-lsp'
 
@@ -117,6 +118,30 @@ function findServer() {
     return null
 }
 
+/**
+ * A rebuilt server does not reach a window that is already running -- the
+ * client only restarts on config and document events. Watch the executable so
+ * `cargo build -p duka-lsp` takes effect without a manual Reload Window.
+ */
+function watchServer(exe) {
+    if (exeWatcher) {
+        exeWatcher.close()
+        exeWatcher = undefined
+    }
+    const dir = path.dirname(exe)
+    const name = path.basename(exe)
+    try {
+        exeWatcher = fs.watch(dir, (event, filename) => {
+            if (!deactivating && filename && path.basename(filename.toString()) === name) {
+                log(`server binary changed (${event}), restarting`)
+                scheduleRestart('server binary changed')
+            }
+        })
+    } catch (err) {
+        log(`cannot watch server binary: ${err && err.message ? err.message : err}`)
+    }
+}
+
 function stopClient() {
     if (restartTimer) {
         clearTimeout(restartTimer)
@@ -160,6 +185,7 @@ async function startClient() {
         )
         return
     }
+    watchServer(serverPath)
 
     const serverOptions = {
         run: { command: serverPath },
@@ -237,6 +263,10 @@ function activate(context) {
 
 function deactivate() {
     deactivating = true
+    if (exeWatcher) {
+        exeWatcher.close()
+        exeWatcher = undefined
+    }
     return stopClient()
 }
 

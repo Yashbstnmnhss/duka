@@ -481,12 +481,12 @@ fn declare_module_types(types: &mut Writer, metas: &[MetaInfo]) {
             continue;
         }
         types.doc(&format!("The types the `{}` module provides.", module.name));
-        for user in &users {
-            types.raw(&format!("type {user} = userdata"));
-        }
+        // for user in &users {
+        //     types.raw(&format!("type {user} = userdata"));
+        // }
         let fields = users
             .iter()
-            .map(|u| format!("{u}: {u}"))
+            .map(|u| format!("{u}: userdata"))
             .collect::<Vec<_>>()
             .join(", ");
         types.raw(&format!("type {} = {{ {fields} }}", module.name));
@@ -640,7 +640,7 @@ mod tests {
         let files = generated();
         let types = files.iter().find(|f| f.name == "type.duka").unwrap();
         assert!(types.text.contains("type io = {"), "{}", types.text);
-        assert!(types.text.contains("File: File"), "{}", types.text);
+        assert!(types.text.contains("File: userdata"), "{}", types.text);
     }
 
     #[test]

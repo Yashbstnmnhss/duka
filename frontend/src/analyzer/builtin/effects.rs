@@ -8,7 +8,7 @@ use duka_shared::{
 use crate::analyzer::{
     TypeValue,
     builtin::arg::{TypeResult, plain, string_arg},
-    tyval::TypeValueExt,
+    typevalue::TypeValueExt,
 };
 
 fn effect_atom(name: &str) -> Result<Effect, String> {

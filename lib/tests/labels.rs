@@ -44,6 +44,19 @@ return 1
 }
 
 #[test]
+fn unit_binaries_do_not_need_parentheses() {
+    simple_run_results(
+        r#"
+type SSS = Units.Meter * Units.Meter / Units.Meter
+type V = SSS / Units.Second * SSS
+type V2 = V * V
+return as.<V2>(1)
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
 fn a_standalone_nominal_userdata_is_its_name() {
     simple_run_results(
         r#"
