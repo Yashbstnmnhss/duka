@@ -1,6 +1,7 @@
 use super::AnalyzerData;
 use crate::analyzer::objects::is_metamethod_name;
-use crate::analyzer::{VisitMut, Visitor, VisitorMut};
+use crate::analyzer::{VisitMut, Visitor, VisitorMut, destructuring};
+use crate::lexer::span_mut::SpanMut;
 use crate::parser::ast::{
     AttrData, AttrTypedName, BangDoNode, Block, DestructingTableTerm, DestructingTerm,
     Destructuring, DukaChunk, EnumDef, EnumVariant, Expr, Field, FuncBody, If, IfClause, Linq,
@@ -496,15 +497,14 @@ transformer! {
             NodeKind::Binary(l, r, op @ BinOp::Pipeline(_) | op @ BinOp::PipelineL) => {
                 if let BinOp::Pipeline(pl) = op {
                     // `data |> f(args)` -> `f(data, args)`：数据前插
-                    let NodeKind::Call(func, params) = &mut r.0 else {
-                        let r = adapting!(<- r);
-                        let l = adapting!(<- l);
-                        expr.0 = NodeKind::Call(r, [*l].into());
-                        return;
+                    let (func, mut params) = match &mut **r {
+                        Node(NodeKind::Call(func, params), _) => {
+                            (*adapting!(<- func), adapting!(<- params).to_vec())
+                        }
+                        node => (adapting!(<- node), vec![])
                     };
+
                     let l = adapting!(<- l);
-                    let func = adapting!(<- func);
-                    let mut params = adapting!(<- params).into_vec();
                     let at = match pl {
                         Pipeline::At(a) => *a,
                         Pipeline::Tail => params.len()
@@ -523,7 +523,7 @@ transformer! {
                             params.push(*l);
                         }
                     };
-                    expr.0 = NodeKind::Call(func, params.into());
+                    expr.0 = NodeKind::Call(Box::new(func), params.into());
                 } else {
                     // `f(args) <| data` -> `f(args, data)`：数据后追加
                     let NodeKind::Call(func, params) = &mut l.0 else {
@@ -2030,7 +2030,7 @@ impl DesugarTransformer {
                         );
                         continue;
                     }
-                    if repr.is_some() {
+                    if let Some(repr) = &repr {
                         if let Some(AttrData(related, _)) = flags_attr
                             && value.is_some()
                         {
@@ -2047,14 +2047,31 @@ impl DesugarTransformer {
                             );
                             continue;
                         }
-                        let value = value.map(|v| *v).unwrap_or_else(|| {
+
+                        let value = if let Some(v) = value {
+                            *v
+                        } else {
                             let n = if flags_attr.is_some() {
                                 1 << (idx as DukaInt)
-                            } else {
+                            } else if matches!(&repr, TypeDesc::Pure(t) if t.is_numeric()) {
                                 idx as DukaInt
+                            } else {
+                                self.error(
+                                    DukaSemanticError::InvalidEnumVariant(
+                                        vname.0.clone().into_boxed_str(),
+                                        format!(
+                                            "Enum with repr {repr} must have explicit value given"
+                                        ),
+                                    ),
+                                    span,
+                                    [("In this enum".into(), span)],
+                                );
+
+                                0
                             };
                             span * NodeKind::Literal(ConstValue::Int(n))
-                        });
+                        };
+
                         let cast = self.as_enum(&name, &type_params, value, span);
                         stmts.push(assign!(
                             { Path::Base(table_path.clone()) + PathSuffix::Dot(vname) } = { cast },
@@ -2900,15 +2917,11 @@ impl DesugarTransformer {
                 Bind(name, ty) => {
                     // `_` reads a place and drops it. A name pushed here becomes
                     // a `local`, so an unguarded one leaves a `_` in scope.
-                    if !crate::analyzer::destructuring::binds(&name.0) {
+                    if !destructuring::binds(&name.0) {
                         return Node(NodeKind::Literal(ConstValue::Bool(true)), span);
                     }
-                    binds.push((name, target.clone()));
+                    binds.push((name, target.clone())); // FIXME `local c if c > 0 -> print(c);`
                     if let Some(ty) = ty {
-                        // `Self` is resolved by the checker against the method
-                        // that encloses it; the desugarer does not know that
-                        // type, and a marker with no binder would be a check
-                        // against a type nothing can be.
                         let base = match ty {
                             TypeDesc::SelfType(_) => None,
                             ty => ty.base_type(),
@@ -3198,6 +3211,40 @@ impl DesugarTransformer {
             .map(|term| {
                 let mut binds = vec![];
                 let cond = self.desugar_term(target.clone(), term.clone(), &mut binds);
+                // A guard reads the names the pattern binds, but the body's
+                // bindings are written inside the branch, after the condition
+                // has been read. So the guard is answered in a `do` that binds
+                // the same names first: the condition stays one expression (a
+                // failed guard has to fall through to the next clause), and the
+                // names it reads are the ones the pattern just matched.
+                let guard_cond = guard.as_ref().map(|guard| {
+                    if binds.is_empty() {
+                        return *guard.clone();
+                    }
+                    let mut stmts: Vec<Stmt> = binds
+                        .iter()
+                        .map(|(name, value)| {
+                            let span = name.1;
+                            Node(
+                                NodeKind::Define(
+                                    [attrname!(name.0, span)].into(),
+                                    [value.clone()].into(),
+                                    false,
+                                    false,
+                                ),
+                                span,
+                            )
+                        })
+                        .collect();
+                    stmts.push(Node(
+                        NodeKind::Break(None, [*guard.clone()].into(), false),
+                        target.1,
+                    ));
+                    Node(
+                        NodeKind::Do(Box::new(Block(stmts.into())), false, None),
+                        target.1,
+                    )
+                });
                 let mut type_checks: Vec<Stmt> = vec![];
                 if let PatternTerm::Variant(path, targs, _) = &term
                     && !targs.is_empty()
@@ -3251,16 +3298,107 @@ impl DesugarTransformer {
                 };
                 IfClause(
                     if_block,
-                    Box::new(if let Some(guard) = &guard {
-                        cond & *guard.clone()
-                    } else {
-                        cond
+                    Box::new(match guard_cond {
+                        Some(guard) => cond & guard,
+                        None => cond,
                     }),
                 )
             })
             .collect()
     }
-    fn desugar_match(&self, r#match: Match, for_expr: bool) -> AdaptedIf {
+    /// Reports a `match` over an enum that leaves variants out, and clauses
+    /// that can never be reached.
+    ///
+    /// Only the enum case is decided here: the variants are known from the
+    /// declaration and the patterns name them, so nothing has to be inferred.
+    /// A match that mixes kinds of patterns is left alone rather than guessed
+    /// at -- an `int` pattern says nothing about which enum variant is left.
+    fn check_match(&mut self, m: &Match) {
+        let Match(target, clauses, else_block) = m;
+        // The enum the match is about: the prefix of a variant pattern, or the
+        // enum named in the target when the patterns leave it out.
+        let named_enums: Vec<String> = expr_segments(target)
+            .into_iter()
+            .filter(|seg| self.enums.iter().any(|e| e.name.0 == *seg))
+            .collect();
+        let mut about: Option<Box<str>> = named_enums.first().map(|n| n.clone().into_boxed_str());
+        // A catch-all clause covers the rest. The `else` is written after the
+        // clauses, so it only closes the match at the end.
+        let mut open = false;
+        let mut covered: Vec<Box<str>> = vec![];
+        for MatchClause((term, guard), _) in clauses.iter() {
+            let clause_span = pattern_span(term);
+            if open {
+                self.error(DukaSemanticError::UnreachableMatchClause, clause_span, []);
+                continue;
+            }
+            let mut catch_all = false;
+            let mut variants: Vec<Box<str>> = vec![];
+            for alt in split_or(term) {
+                match &alt {
+                    // A binding matches whatever came, so it covers the rest.
+                    PatternTerm::Bind(..) => catch_all = true,
+                    PatternTerm::Variant(path, _, _) => {
+                        let segs = path_segments(path);
+                        let (en, v) = match segs.as_slice() {
+                            [.., en, v] => (Some(en.clone()), v.clone()),
+                            [v] => (named_enums.first().cloned(), v.clone()),
+                            _ => continue,
+                        };
+                        let Some(en) = en else { continue };
+                        match &about {
+                            None => about = Some(en.clone().into_boxed_str()),
+                            Some(n) if n.as_ref() == en.as_str() => {}
+                            // Two enums in one match: not something this decides.
+                            Some(_) => return,
+                        }
+                        variants.push(v.into_boxed_str());
+                    }
+                    // Types, constants and shapes cover only some values; they
+                    // neither close the match nor name a variant.
+                    _ => {}
+                }
+            }
+            if guard.is_some() {
+                // A guard may fail, so it proves nothing about what is covered.
+                continue;
+            }
+            if catch_all {
+                open = true;
+            }
+            for v in variants {
+                if covered.contains(&v) {
+                    self.error(DukaSemanticError::UnreachableMatchClause, clause_span, []);
+                } else {
+                    covered.push(v);
+                }
+            }
+        }
+        if open || else_block.is_some() {
+            return;
+        }
+        let Some(name) = about else { return };
+        let Some(def) = self.enums.iter().find(|e| e.name.0.as_str() == &*name) else {
+            return;
+        };
+        let missing: Vec<String> = def
+            .variants
+            .iter()
+            .filter_map(variant_name)
+            .filter(|v| !covered.iter().any(|c| &**c == *v))
+            .map(|v| v.to_string())
+            .collect();
+        if !missing.is_empty() {
+            self.error(
+                DukaSemanticError::NonExhaustiveMatch(missing.join(", ").into_boxed_str()),
+                target.1,
+                [],
+            );
+        }
+    }
+
+    fn desugar_match(&mut self, r#match: Match, for_expr: bool) -> AdaptedIf {
+        self.check_match(&r#match);
         let Match(target, clauses, else_block) = r#match;
         let else_block = else_block.or_else(|| {
             for_expr.then(|| {
@@ -3316,6 +3454,50 @@ impl DesugarTransformer {
 ///
 /// Only the top level is split: an `or` nested inside `and`, `not`, an array
 /// or a table keeps its shape and is lowered as one condition.
+/// The names a path is written with, in order: `a.b.c` is `["a", "b", "c"]`.
+fn path_segments(path: &Path) -> Vec<String> {
+    match path {
+        Path::Base((n, _)) => vec![n.clone()],
+        Path::Chain(base, PathSuffix::Dot((n, _))) => {
+            let mut segments = path_segments(base);
+            segments.push(n.clone());
+            segments
+        }
+        Path::Chain(base, _) => path_segments(base),
+        Path::Expr(_) => vec![],
+    }
+}
+
+fn expr_segments(expr: &Expr) -> Vec<String> {
+    match &expr.0 {
+        NodeKind::Access(p) => path_segments(p),
+        NodeKind::Call(callee, _) => expr_segments(callee),
+        _ => vec![],
+    }
+}
+
+fn variant_name(v: &EnumVariant) -> Option<&str> {
+    match v {
+        EnumVariant::Field(n, _) | EnumVariant::Function(n, ..) | EnumVariant::Value(n, _) => {
+            Some(n.0.as_str())
+        }
+    }
+}
+
+/// The span a pattern covers, read from its own parts.
+fn pattern_span(term: &PatternTerm) -> Span {
+    let mut copy = term.clone();
+    let mut found = Span::EMPTY;
+    copy.span_mut(&mut |s| {
+        found = if found == Span::EMPTY {
+            *s
+        } else {
+            found.cover(*s)
+        };
+    });
+    found
+}
+
 fn split_or(term: &PatternTerm) -> Vec<PatternTerm> {
     match term {
         PatternTerm::Compound(left, right, PatternOp::Or) => {

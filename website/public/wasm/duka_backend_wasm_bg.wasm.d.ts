@@ -6,6 +6,7 @@ export const dukaruntime_add_module: (a: number, b: number, c: number, d: number
 export const dukaruntime_clear_modules: (a: number) => void;
 export const dukaruntime_compile: (a: number, b: number, c: number) => [number, number, number];
 export const dukaruntime_dump_ast: (a: number, b: number, c: number) => [number, number, number];
+export const dukaruntime_dump_debug: (a: number, b: number, c: number) => [number, number, number];
 export const dukaruntime_dump_ir: (a: number, b: number, c: number) => [number, number, number];
 export const dukaruntime_format_version: (a: number) => number;
 export const dukaruntime_new: () => number;

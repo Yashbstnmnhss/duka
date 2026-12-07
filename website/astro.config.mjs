@@ -72,6 +72,7 @@ export default defineConfig({
                         { label: 'Expressions', slug: 'language/expressions' },
                         { label: 'Functions', slug: 'language/functions' },
                         { label: 'Types', slug: 'language/types', badge: 'type' },
+                        { label: 'Static reflection', slug: 'language/reflection' },
                         { label: 'Type context', slug: 'language/type-context', badge: 'type' },
                         { label: 'Objects', slug: 'language/objects' },
                         { label: 'Enums', slug: 'language/enums' },

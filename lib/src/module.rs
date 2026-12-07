@@ -204,14 +204,14 @@ pub fn adapt_analyze_check_with_type_context(
     errors.extend(crate::prelude::inject(&mut data.1, &data.0, type_ctx));
     let (data, errs) =
         TypeChecker::with_type_context(type_ctx.clone()).check(chunk, data, Some(provider));
-    let (_, errs2) = TypePostAdapter.adapt(chunk, data.1);
+    let ((data, _), errs2) = TypePostAdapter.adapt(chunk, data);
 
     errors.extend(errs);
     errors.extend(errs2);
     // one list for the reader: the stages run in order, but what they find is
     // about places in the file, so it is read in the file's order
     errors.sort_by_key(|e| (e.span.start.at_char, e.span.end.at_char));
-    (data.0, errors.into_iter().map(DukaDiagnose::from).collect())
+    (data, errors.into_iter().map(DukaDiagnose::from).collect())
 }
 
 /// The same pipeline, with the choices named instead of positional.

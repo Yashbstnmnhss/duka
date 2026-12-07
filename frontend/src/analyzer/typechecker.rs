@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use duka_shared::attributes::Attributes;
 use duka_shared::constants::{MetaMethod, catt, ccallish, cpar, ctype};
+use duka_shared::features::FeatureSet;
 use duka_shared::utils::Symbol;
 use duka_shared::{
     config::StrictConfig,
@@ -636,17 +637,10 @@ struct CtxEnv<'a> {
     /// through a `require` says which file's table its id indexes.
     module: Option<Box<str>>,
     provider: Option<&'a dyn DukaSourceProvider>,
-    /// Whether a declaration with no `?`/`!` written on it is non-nil.
-    ///
-    /// The parser has already read written annotations under this, so what is
-    /// left for the checker is the type it inferred: in the relaxed mode a name
-    /// that starts out holding a value may be given `nil` later, and a value it
-    /// started with is not a promise that it never will be.
+
     strict: StrictConfig,
-    /// The effects this project supports, from the analyzer config. `None`
-    /// leaves the file unconstrained; `Some` is a contract the whole file --
-    /// top-level statements, functions and closures alike -- has to meet.
     effects: Option<EffectSet>,
+    features: Option<FeatureSet>,
 }
 
 #[derive(Debug)]
@@ -772,6 +766,15 @@ struct CtxTables {
     /// declaration already said so; a later use that complains about the
     /// `unknown` would say the same thing twice, so those are dropped.
     implicit_unknown: std::collections::HashSet<Box<str>>,
+    /// The reified type parameters in scope, innermost function last. A
+    /// `reflect.of.<T>()` inside one of them reads the dictionary the call
+    /// carries instead of asking about an erased parameter.
+    reified_frames: Vec<Vec<Box<str>>>,
+    /// What each call has to append for the reified parameters of its callee,
+    /// keyed by the span of the callee path: how many written parameters were
+    /// left out (their defaults need the slot) and one dictionary per reified
+    /// parameter.
+    reified_calls: Vec<(Span, usize, Box<[Type]>)>,
 }
 
 #[derive(Debug, Default)]
@@ -1051,6 +1054,7 @@ impl<'a> TypeCheckerCtx<'a> {
                 provider,
                 strict: data.0.strict.clone(),
                 effects: data.0.effects,
+                features: data.0.features.clone(),
             },
             rewrites: Default::default(),
             scopes: CtxScopes::default(),
@@ -2252,6 +2256,75 @@ impl<'a> TypeCheckerCtx<'a> {
         overlap_types(a, b)
     }
 
+    /// The hidden parameter a reified type is carried in, when `ty` names one
+    /// of the reified parameters in scope.
+    fn reified_name(&self, ty: &TypeDesc) -> Option<Box<str>> {
+        let name = match ty {
+            TypeDesc::Named(name, _) => name,
+            TypeDesc::Pure(DukaType {
+                kind: TypeKind::Param(name),
+                ..
+            }) => name,
+            _ => return None,
+        };
+        self.tables
+            .reified_frames
+            .iter()
+            .rev()
+            .any(|frame| frame.iter().any(|n| n == name))
+            .then(|| format!("{REIFIED_PARAM_PREFIX}{name}").into_boxed_str())
+    }
+
+    /// Records the dictionaries a call has to append: one per reified parameter
+    /// of the callee, solved by this call.
+    ///
+    /// The signature says which parameters are reified, so this works for a
+    /// method or for a call written before the declaration as well as for a
+    /// plain function. `supplied` is how many arguments the call wrote: the
+    /// slots of omitted defaults have to be filled before the dictionaries,
+    /// because they are appended and a default reads a missing argument as nil.
+    fn record_reified_call(
+        &mut self,
+        span: Span,
+        supplied: usize,
+        spread: bool,
+        ft: &FunctionType,
+        solution: &solver::Solution,
+    ) {
+        let reified: Vec<&TypeVar> = ft
+            .type_vars
+            .iter()
+            .filter(|v| v.behavior == TypeVarBehavior::Reified)
+            .collect();
+        if reified.is_empty() {
+            return;
+        }
+        if spread {
+            // The dictionaries go after the arguments, and a spread is
+            // multi-valued only as the last one.
+            self.err(
+                DukaSemanticError::InvalidUsage(
+                    cpar::REIFIED.into(),
+                    "a call carrying a reified type cannot spread its last argument".to_owned(),
+                ),
+                span,
+            );
+            return;
+        }
+        let types: Vec<Type> = reified
+            .iter()
+            .map(|v| {
+                solution
+                    .bindings
+                    .get(v.name.as_ref())
+                    .cloned()
+                    .unwrap_or(Type::Any)
+            })
+            .collect();
+        let pad = ft.params.len().saturating_sub(supplied);
+        self.tables.reified_calls.push((span, pad, types.into()));
+    }
+
     /// The fact `is.<T>(x)` contributes to the branch it guards: `x` is the
     /// part of what it was that is a `T`.
     fn narrow_is(&mut self, target: &Expr, want: &Type) {
@@ -2284,6 +2357,9 @@ impl<'a> TypeCheckerCtx<'a> {
     fn concept_truth(&mut self, cond: &Expr, _span: Span, params: &[Box<str>]) -> bool {
         if type_expr_names_type_param(cond, params) {
             return true;
+        }
+        if std::env::var("DUKA_DEBUG_CONCEPT").is_ok() {
+            eprintln!("DBGCONCEPT cond={cond:?} params={params:?}");
         }
         let value = self.resolve_type_value(&TypeDesc::Expr(Box::new(cond.clone())));
         matches!(
@@ -4030,6 +4106,24 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                     }
                     self.declare(&name, *span, ty);
                 }
+                // A reified parameter is available at runtime through a hidden
+                // parameter, whatever the function is -- a method or a variant
+                // constructor as much as a plain one.
+                if !self.returns.collect_mode && !body.has_var_arg() {
+                    let names: Vec<Box<str>> = body
+                        .1
+                        .iter()
+                        .filter(|TypeParam(_, _, _, mode, behavior)| {
+                            *behavior == TypeParamBehavior::Reified && *mode == TypeParamMode::Fixed
+                        })
+                        .map(|TypeParam((n, _), ..)| {
+                            format!("{REIFIED_PARAM_PREFIX}{n}").into_boxed_str()
+                        })
+                        .collect();
+                    if !names.is_empty() {
+                        self.rewrites.push_reified_params(stmt, names.into());
+                    }
+                }
                 if self.returns.collect_mode
                     && let Some(returns) = self.returns.finished_returns.pop()
                     && let Path::Base((name, _)) = path
@@ -4104,7 +4198,55 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         return;
                     }
 
+                    if !self.returns.collect_mode
+                        && let Some((targ, _)) = reflect_of_parts(path)
+                    {
+                        if let Some(hidden) = self.reified_name(targ) {
+                            // A reified parameter is carried by the call as a
+                            // dictionary, so the reflection reads that instead
+                            // of describing an erased parameter. A call that
+                            // did not carry one (a method call today) reads
+                            // `nil`, and falls back to the description of
+                            // `any` rather than crashing on a nil table.
+                            let fallback = reflect_desc(&Type::Any);
+                            self.rewrite(
+                                stmt,
+                                NodeKind::Binary(
+                                    Box::new(Node(
+                                        NodeKind::Access(Box::new(Path::Base((
+                                            hidden.to_string(),
+                                            stmt.1,
+                                        )))),
+                                        stmt.1,
+                                    )),
+                                    Box::new(Node(fallback, stmt.1)),
+                                    BinOp::Or,
+                                ),
+                            );
+                        } else {
+                            // The answer is deferred: the post-adapter computes
+                            // it after every scope and type has been analysed.
+                            let ty = self.resolve_type(targ);
+                            self.rewrites.push_reflect(stmt, ty);
+                        }
+                        return;
+                    }
+
                     self.infer_call(&path, *span, &args);
+
+                    if !self.returns.collect_mode
+                        && let Some((pad, types)) = self
+                            .tables
+                            .reified_calls
+                            .iter()
+                            .find(|(at, _, _)| *at == span.cover(path.get_span()))
+                            .map(|(_, pad, types)| (*pad, types.clone()))
+                    {
+                        // The callee declared reified parameters: what this call
+                        // solved them to is appended as dictionaries once the
+                        // whole analysis is done.
+                        self.rewrites.push_reified_args(stmt, pad, types);
+                    }
 
                     if let Path::Base((name, _)) = path.as_ref()
                         && name == cpar::ASSERT
@@ -4225,7 +4367,8 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             {
                 self.declare(&name, name_span, ty);
             }
-            for TypeParam((name, span), bound, ..) in block.1.iter() {
+            let mut reified = vec![];
+            for TypeParam((name, span), bound, _, mode, behavior) in block.1.iter() {
                 self.declare(name, *span, Type::Param(name.clone().into_boxed_str()));
                 // The bound goes into the parameter's own frame, under a name nothing can
                 // collide with. The frame is what scopes it.
@@ -4233,7 +4376,32 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                     let bound = self.resolve_type(bound);
                     self.declare(&bound_key(name), *span, bound);
                 }
+                if *behavior == TypeParamBehavior::Reified {
+                    if *mode == TypeParamMode::Pack {
+                        self.err(
+                            DukaSemanticError::InvalidUsage(
+                                cpar::REIFIED.into(),
+                                "a reified parameter takes one type, not a pack".to_owned(),
+                            ),
+                            *span,
+                        );
+                    } else if block.has_var_arg() {
+                        // The dictionary is appended after the arguments, so a
+                        // vararg would collect it as one of its own values.
+                        self.err(
+                            DukaSemanticError::InvalidUsage(
+                                cpar::REIFIED.into(),
+                                "a reified parameter cannot be combined with a vararg parameter"
+                                    .to_owned(),
+                            ),
+                            *span,
+                        );
+                    } else {
+                        reified.push(name.clone().into_boxed_str());
+                    }
+                }
             }
+            self.tables.reified_frames.push(reified);
 
             for clause in &block.3 {
                 match clause {
@@ -4315,6 +4483,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             self.scopes.ret_stack.pop();
             self.scopes.where_stack.pop();
             self.scopes.self_ctx_stack.pop();
+            self.tables.reified_frames.pop();
         }
     }
 
@@ -4345,6 +4514,14 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
 }
 
 impl TypeCheckerCtx<'_> {
+    #[inline(always)]
+    fn feature_enabled(&self, name: &str) -> bool {
+        self.env
+            .features
+            .as_ref()
+            .is_none_or(|f| f.is_enabled(name))
+    }
+
     #[inline(always)]
     fn infer_expr(&mut self, Node(kind, span): &Expr) -> Type {
         self.infer_expr_kind(kind, *span)
@@ -7179,6 +7356,7 @@ impl TypeCheckerCtx<'_> {
         let mut multi = solved.returns_of(&fresh);
         let mut solution = solved.clone();
         solution.rename_back(&back);
+        self.record_reified_call(call_span, args.len(), args_var_arg.is_some(), ft, &solution);
         self.report_solution(&solution);
         self.check_generic_args(&ft.params, &actuals, args, &solution);
         // A member reached through a value has no declaration beside its
@@ -7279,11 +7457,16 @@ impl TypeCheckerCtx<'_> {
         // `reify.<T>()` is the value T names, or a validator for the set it
         // describes. The rewrite replaces the call after checking, so the type
         // has to be the one the replacement will have.
-        if args.is_empty()
+        if self.feature_enabled("reify-type")
+            && args.is_empty()
             && let Some((targ, _)) = reify_parts(path)
         {
             let ty = self.resolve_type(targ);
             return Some((vec![reified_type(&ty)], None));
+        }
+
+        if args.is_empty() && reflect_of_parts(path).is_some() {
+            return Some((vec![Type::Any], None));
         }
 
         // `is.<T>(x)` answers whether x is a T. What it *narrows* is the
@@ -7380,6 +7563,13 @@ impl TypeCheckerCtx<'_> {
                 let mut returns = solved.returns_of(&fresh);
                 let mut solution = solved.clone();
                 solution.rename_back(&back);
+                self.record_reified_call(
+                    call_span,
+                    args.len(),
+                    args_var_arg.is_some(),
+                    &ft,
+                    &solution,
+                );
 
                 self.report_solution(&solution);
                 if let Some(decl) = &decl {
@@ -7541,6 +7731,13 @@ impl TypeCheckerCtx<'_> {
                         let returns_from_sig = solved.returns_of(&fresh);
                         let mut solution = solved.clone();
                         solution.rename_back(&back);
+                        self.record_reified_call(
+                            call_span,
+                            args.len(),
+                            args_var_arg.is_some(),
+                            &ft,
+                            &solution,
+                        );
                         self.report_solution(&solution);
                         if let Some(decl) = &decl {
                             // a declaration beside the signature is checked against
@@ -7865,6 +8062,10 @@ fn bound_key(param: &str) -> String {
 }
 
 const BOUND_PARAM_PREFIX: &str = "\u{1}bound\u{1}";
+
+/// The hidden parameter a reified type travels in. Unspellable, like the bound
+/// key, so no declaration can name it and no hover has to hide a user name.
+const REIFIED_PARAM_PREFIX: &str = "\u{1}reified\u{1}";
 
 /// The first type parameter a concept expression constrains, if one is named.
 fn type_param_of_expr(expr: &Expr) -> Option<Box<str>> {
@@ -8788,13 +8989,35 @@ fn is_parts<'p, 'a>(path: &'p Path, args: &'a [Expr]) -> Option<(&'p TypeDesc, &
 
 /// The type argument of `reify.<T>`, with the span of the name.
 fn reify_parts(path: &Path) -> Option<(&TypeDesc, Span)> {
+    generic_parts(path, cpar::REIFY)
+}
+
+/// The type argument of `reflect.of.<T>()`. The pseudo function lives in the
+/// `reflect` module, so the call is a member of it rather than a keyword.
+fn reflect_of_parts(path: &Path) -> Option<(&TypeDesc, Span)> {
+    let Path::Chain(head, PathSuffix::TypeArgs(targs, sp)) = path else {
+        return None;
+    };
+    let Path::Chain(base, PathSuffix::Dot((name, _))) = head.as_ref() else {
+        return None;
+    };
+    if name != "of" || !matches!(base.as_ref(), Path::Base((n, _)) if n == cpar::REFLECT) {
+        return None;
+    }
+    match &targs[..] {
+        [targ] => Some((targ, *sp)),
+        _ => None,
+    }
+}
+
+fn generic_parts<'p>(path: &'p Path, name: &str) -> Option<(&'p TypeDesc, Span)> {
     let Path::Chain(base, PathSuffix::TypeArgs(targs, sp)) = path else {
         return None;
     };
-    let Path::Base((name, _)) = base.as_ref() else {
+    let Path::Base((n, _)) = base.as_ref() else {
         return None;
     };
-    if name != cpar::REIFY {
+    if n != name {
         return None;
     }
     match &targs[..] {
@@ -8822,6 +9045,140 @@ fn reified_type(ty: &Type) -> Type {
             }))
         }
     }
+}
+
+pub(crate) fn reflect_const(ty: &Type) -> ConstValue {
+    reflect_const_at(ty, 0)
+}
+
+fn reflect_const_at(ty: &Type, depth: usize) -> ConstValue {
+    // Past this depth a type is named but not walked, so a recursive type
+    // describes itself once instead of forever.
+    const MAX_DEPTH: usize = 8;
+    let key = |name: &str| ConstValue::String(name.as_bytes().to_vec().into_boxed_slice());
+
+    let nilable = ty.is_nilable();
+    let immutable = ty.is_readonly().is_some();
+    let (core, _) = ty.strip_nilability();
+    let mut args: Vec<ConstValue> = vec![];
+    let mut fields: Vec<(ConstValue, ConstValue)> = vec![];
+    let mut variants: Vec<ConstValue> = vec![];
+    let mut marks: Vec<ConstValue> = vec![];
+    let mut value = ConstValue::Nil;
+
+    if depth <= MAX_DEPTH {
+        match &core.kind {
+            TypeKind::Literal(cv) => value = cv.clone(),
+            TypeKind::Union(items) => {
+                args = items
+                    .iter()
+                    .map(|t| reflect_const_at(t, depth + 1))
+                    .collect();
+            }
+            TypeKind::Array(inner) => {
+                args = inner
+                    .as_deref()
+                    .map(|t| vec![reflect_const_at(t, depth + 1)])
+                    .unwrap_or_default();
+            }
+            TypeKind::Table(k, v, _) => {
+                for t in [k.as_deref(), v.as_deref()].into_iter().flatten() {
+                    args.push(reflect_const_at(t, depth + 1));
+                }
+            }
+            TypeKind::Tuple(items, rest) => {
+                args = items
+                    .iter()
+                    .map(|t| reflect_const_at(t, depth + 1))
+                    .chain(rest.iter().map(|t| reflect_const_at(t, depth + 1)))
+                    .collect();
+            }
+            TypeKind::Record(fs, _) => {
+                fields = fs
+                    .iter()
+                    .map(|(name, t)| (name.clone(), reflect_const_at(t, depth + 1)))
+                    .collect();
+            }
+            TypeKind::Object { args: ta, .. } | TypeKind::Enum { args: ta, .. } => {
+                args = ta.iter().map(|t| reflect_const_at(t, depth + 1)).collect();
+                if let TypeKind::Enum {
+                    variant: Some(v), ..
+                } = &core.kind
+                {
+                    variants = vec![ConstValue::String(v.as_bytes().to_vec().into())];
+                }
+            }
+            TypeKind::Function(Some(ft)) => {
+                for t in ft.params.iter().chain(ft.returns.iter()) {
+                    args.push(reflect_const_at(t, depth + 1));
+                }
+            }
+            TypeKind::Recursive(inner) => {
+                args = vec![reflect_const_at(inner, depth + 1)];
+            }
+            _ => {}
+        }
+    }
+    for mark in core.modifiers.marks() {
+        let text = match mark {
+            TypeMark::Label(Label::Unit(u)) => u.to_string(),
+            TypeMark::Label(Label::Nominal(n)) => n.0.to_string(),
+            TypeMark::Pattern(p) => p.to_string(),
+        };
+        marks.push(ConstValue::String(text.into_bytes().into_boxed_slice()));
+    }
+    let kind = reflect_kind(ty);
+    ConstValue::Table(
+        vec![
+            (
+                key("kind"),
+                ConstValue::String(String::from(kind).into_bytes().into_boxed_slice()),
+            ),
+            (key("nilable"), ConstValue::Bool(nilable)),
+            (key("immutable"), ConstValue::Bool(immutable)),
+            (key("args"), ConstValue::Array(args.into())),
+            (key("fields"), ConstValue::Table(fields.into())),
+            (key("variants"), ConstValue::Array(variants.into())),
+            (key("marks"), ConstValue::Array(marks.into())),
+            (key("value"), value),
+        ]
+        .into(),
+    )
+}
+
+/// The description as an AST value, for the post-adapter that writes it back
+/// into the program.
+pub(crate) fn reflect_desc(ty: &Type) -> NodeKind {
+    NodeKind::Literal(reflect_const(ty))
+}
+
+fn reflect_kind(ty: &Type) -> Box<str> {
+    match &ty.kind {
+        TypeKind::Nil => "nil",
+        TypeKind::Bool => "bool",
+        TypeKind::Int => "int",
+        TypeKind::Float => "float",
+        TypeKind::String => "string",
+        TypeKind::Array(_) => "array",
+        TypeKind::Table(..) => "table",
+        TypeKind::Object { .. } => "object",
+        TypeKind::Enum { .. } => "enum",
+        TypeKind::Function(_) => "function",
+        TypeKind::Coroutine => "coroutine",
+        TypeKind::UserData { .. } => "userdata",
+        TypeKind::Param(_) => "param",
+        TypeKind::Var(_) => "var",
+        TypeKind::Literal(_) => "literal",
+        TypeKind::Tuple(..) => "tuple",
+        TypeKind::Record(..) => "record",
+        TypeKind::Recursive(_) => "recursive",
+        TypeKind::Union(_) => "union",
+        TypeKind::Any => "any",
+        TypeKind::Unknown => "unknown",
+        TypeKind::Never => "never",
+        TypeKind::Ext(_) => "ext",
+    }
+    .into()
 }
 
 /// `function(x) return <check> end`, the value a reified set becomes.

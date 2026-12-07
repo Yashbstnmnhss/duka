@@ -1445,6 +1445,30 @@ impl Parser<Token> {
         ))
     }
 
+    /// Turns `Expr(TypeLit(Named(n)))` back into `Base(n)` at the head of a type
+    /// context call, leaving suffixes that were written after the dot intact.
+    fn lift_type_literal_path(expr: Expr) -> Expr {
+        let Node(kind, span) = expr;
+        let NodeKind::Access(path) = kind else {
+            return Node(kind, span);
+        };
+        fn lift(path: Path) -> Path {
+            match path {
+                Path::Chain(base, suffix) => match &*base {
+                    Path::Expr(expr) => match &expr.0 {
+                        NodeKind::TypeLit(TypeDesc::Named(name, s)) => {
+                            Path::Chain(Box::new(Path::Base((name.to_string(), *s))), suffix)
+                        }
+                        _ => Path::Chain(base, suffix),
+                    },
+                    _ => Path::Chain(base, suffix),
+                },
+                other => other,
+            }
+        }
+        Node(NodeKind::Access(Box::new(lift(*path))), span)
+    }
+
     /// The right-hand side of `type A = ...`. Most of them are plain type
     /// annotations, but type-level binary expressions are written without
     /// parentheses too: if the annotation leaves an operator behind, read the
@@ -3277,7 +3301,16 @@ impl Parser<Token> {
                     }
                     self.expr_end(NodeKind::Call(Box::new(func), args.into()), start_span)
                 } else if let Some(args) = self.args()? {
-                    self.expr_end(NodeKind::Call(Box::new(res), args.into()), start_span)
+                    // In a type context a bare name is a type literal, so a
+                    // qualified builtin would parse as `(TypeLit "Patterns").GePat`.
+                    // For a call the head has to remain a path: `Patterns.GePat`
+                    // is a name the type module registered, not a member read
+                    // off a type value.
+                    // A qualified type function is a path, not a member read
+                    // off a type literal, whichever context the call was
+                    // written in -- a `where` concept is one of those.
+                    let callee = Self::lift_type_literal_path(res);
+                    self.expr_end(NodeKind::Call(Box::new(callee), args.into()), start_span)
                 } else {
                     break
                 }
@@ -3655,6 +3688,8 @@ impl Parser<Token> {
                     TypeParamBehavior::In
                 } else if self.then_keyword("out")? {
                     TypeParamBehavior::Out
+                } else if self.then_keyword("reified")? {
+                    TypeParamBehavior::Reified
                 } else {
                     TypeParamBehavior::Default
                 })

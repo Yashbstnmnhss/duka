@@ -157,7 +157,8 @@ fn variance_accepts(
     match behavior {
         Some(TypeVarBehavior::In) => accepts(actual, expected, objects, fn_types),
         Some(TypeVarBehavior::Out) => accepts(expected, actual, objects, fn_types),
-        Some(TypeVarBehavior::Const | TypeVarBehavior::Default) | None => expected == actual,
+        Some(TypeVarBehavior::Const | TypeVarBehavior::Default | TypeVarBehavior::Reified)
+        | None => expected == actual,
     }
 }
 

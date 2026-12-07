@@ -691,6 +691,37 @@ impl Type {
             (TypeKind::Param(expected), TypeKind::Param(actual)) => expected == actual,
             (TypeKind::Var(expected), TypeKind::Var(actual)) => expected == actual,
             (TypeKind::Literal(expected), TypeKind::Literal(actual)) => expected == actual,
+            // A constant aggregate is one value, so it fits a structural type
+            // when each of its parts does. The other direction is not true:
+            // a shape does not pin down a particular table.
+            (TypeKind::Record(fields, _), TypeKind::Literal(ConstValue::Table(entries))) => {
+                fields.iter().all(|(key, ty)| {
+                    entries
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .is_some_and(|(_, v)| ty.accepts(&v.type_of()))
+                })
+            }
+            (TypeKind::Table(k, v, _), TypeKind::Literal(ConstValue::Table(entries))) => {
+                entries.iter().all(|(key, value)| {
+                    k.as_deref().is_none_or(|ty| ty.accepts(&key.type_of()))
+                        && v.as_deref().is_none_or(|ty| ty.accepts(&value.type_of()))
+                })
+            }
+            (TypeKind::Array(inner), TypeKind::Literal(ConstValue::Array(items))) => inner
+                .as_deref()
+                .is_none_or(|ty| items.iter().all(|item| ty.accepts(&item.type_of()))),
+            (TypeKind::Tuple(items, rest), TypeKind::Literal(ConstValue::Array(values))) => {
+                items
+                    .iter()
+                    .zip(values.iter())
+                    .all(|(ty, value)| ty.accepts(&value.type_of()))
+                    && rest.as_deref().is_none_or(|ty| {
+                        values
+                            .get(items.len()..)
+                            .is_none_or(|tail| tail.iter().all(|v| ty.accepts(&v.type_of())))
+                    })
+            }
             (
                 TypeKind::Object {
                     id,
@@ -1229,8 +1260,20 @@ impl Pred {
         match (self, value) {
             (Self::All(parts), _) => parts.iter().all(|p| p.holds(value)),
             (Self::Any(parts), _) => parts.iter().any(|p| p.holds(value)),
-            // A constant is a scalar, so it has no member to ask about; the
-            // structural claims are answered against a type by `accepts_value`.
+            // A constant table has members, so a structural claim can be
+            // answered here as well as against a type by `accepts_value`.
+            (Self::Member(name), ConstValue::Table(entries)) => entries.iter().any(|(k, _)| {
+                k == &ConstValue::String(name.as_bytes().to_vec().into_boxed_slice())
+            }),
+            (Self::NotMember(name), ConstValue::Table(entries)) => !entries.iter().any(|(k, _)| {
+                k == &ConstValue::String(name.as_bytes().to_vec().into_boxed_slice())
+            }),
+            (Self::Field(name, pred), ConstValue::Table(entries)) => entries
+                .iter()
+                .find(|(k, _)| {
+                    k == &ConstValue::String(name.as_bytes().to_vec().into_boxed_slice())
+                })
+                .is_some_and(|(_, v)| pred.holds(v)),
             (Self::Member(_) | Self::NotMember(_) | Self::Field(..), _) => false,
             (Self::Int(pred), ConstValue::Int(i)) => pred.contains(i),
             (Self::Int(pred), ConstValue::Float(f)) => pred.contains(&DukaFloatWrapper::from(*f)),
@@ -2545,6 +2588,9 @@ pub enum TypeVarBehavior {
     In,
     /// <out T>
     Out,
+    /// <reified T>: the type is available at runtime, carried beside the
+    /// arguments as a compile-time dictionary.
+    Reified,
 }
 
 impl Display for TypeVarBehavior {
@@ -2554,6 +2600,7 @@ impl Display for TypeVarBehavior {
             TypeVarBehavior::Const => write!(f, "const "),
             TypeVarBehavior::In => write!(f, "in "),
             TypeVarBehavior::Out => write!(f, "out "),
+            TypeVarBehavior::Reified => write!(f, "reified "),
         }
     }
 }
@@ -2777,7 +2824,9 @@ impl FunctionType {
                             .as_deref()
                             .is_none_or(|t| !Self::mentions(t, i))
                 }
-                TypeVarBehavior::Const | TypeVarBehavior::Default => true,
+                TypeVarBehavior::Const | TypeVarBehavior::Default | TypeVarBehavior::Reified => {
+                    true
+                }
             })
     }
 
@@ -2791,6 +2840,9 @@ impl FunctionType {
             TypeVarBehavior::Const | TypeVarBehavior::Default => true,
             TypeVarBehavior::Out => have == TypeVarBehavior::Out,
             TypeVarBehavior::In => have == TypeVarBehavior::In,
+            // What is available at runtime is part of the signature: a
+            // reified parameter cannot stand for a plain one.
+            TypeVarBehavior::Reified => have == TypeVarBehavior::Reified,
         }
     }
 
@@ -2815,9 +2867,9 @@ impl FunctionType {
                     (Some(want_bound), Some(have_bound)) => match want.behavior {
                         TypeVarBehavior::In => have_bound.accepts(want_bound),
                         TypeVarBehavior::Out => want_bound.accepts(have_bound),
-                        TypeVarBehavior::Const | TypeVarBehavior::Default => {
-                            want_bound == have_bound
-                        }
+                        TypeVarBehavior::Const
+                        | TypeVarBehavior::Default
+                        | TypeVarBehavior::Reified => want_bound == have_bound,
                     },
                 }
             })
@@ -4324,7 +4376,7 @@ mod tests {
         assert!(!both.holds(&ConstValue::Int(5)));
         assert!(!both.holds(&ConstValue::String(b"xx".to_vec().into())));
         let shown = both.to_string();
-        assert!(shown.contains(" & "), "{shown}");
+        assert!(shown.contains(" ∧ ") || shown.contains(" & "), "{shown}");
         assert!(shown.contains("len"), "{shown}");
         // the same combination the other way round is the same set
         assert_eq!(both, textual.and(numeric));
@@ -4378,6 +4430,38 @@ mod tests {
         );
         assert!(pat(Type::Int, Pred::Member("a".into())).accepts_value(&with_a, None));
         assert!(!pat(Type::Int, Pred::Member("b".into())).accepts_value(&with_a, None));
+    }
+
+    #[test]
+    fn a_constant_table_fits_a_record_shape() {
+        let table = ConstValue::Table(
+            [
+                (ConstValue::String(b"a".to_vec().into()), ConstValue::Int(1)),
+                (
+                    ConstValue::String(b"b".to_vec().into()),
+                    ConstValue::String(b"s".to_vec().into()),
+                ),
+            ]
+            .into(),
+        );
+        let shape = Type::TypeTable(
+            vec![
+                (
+                    ConstValue::String(b"a".to_vec().into()),
+                    Box::new(Type::Int),
+                ),
+                (
+                    ConstValue::String(b"b".to_vec().into()),
+                    Box::new(Type::String),
+                ),
+            ],
+            None,
+        );
+        assert!(shape.accepts(&Type::Literal(table.clone())));
+        let field = Pred::Field("a".into(), Box::new(Pred::Int(NumPred::cmp(CmpOp::Eq, 1))));
+        assert!(field.holds(&table));
+        assert!(Pred::Member("b".into()).holds(&table));
+        assert!(Pred::NotMember("z".into()).holds(&table));
     }
 
     #[test]

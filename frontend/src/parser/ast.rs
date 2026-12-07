@@ -896,6 +896,8 @@ pub enum TypeParamBehavior {
     In,
     /// <out T>
     Out,
+    /// <reified T>: carried to the runtime as a compile-time dictionary.
+    Reified,
 }
 
 impl TypeParamBehavior {
@@ -905,6 +907,7 @@ impl TypeParamBehavior {
             TypeParamBehavior::Const => TypeVarBehavior::Const,
             TypeParamBehavior::In => TypeVarBehavior::In,
             TypeParamBehavior::Out => TypeVarBehavior::Out,
+            TypeParamBehavior::Reified => TypeVarBehavior::Reified,
         }
     }
 
@@ -914,6 +917,7 @@ impl TypeParamBehavior {
             TypeVarBehavior::Const => TypeParamBehavior::Const,
             TypeVarBehavior::In => TypeParamBehavior::In,
             TypeVarBehavior::Out => TypeParamBehavior::Out,
+            TypeVarBehavior::Reified => TypeParamBehavior::Reified,
         }
     }
 }
@@ -1115,7 +1119,15 @@ impl Path {
     }
     #[inline]
     pub fn is_fake_call(&self) -> bool {
-        matches!(self, Path::Base((n, _)) if ccallish::FAKES.contains(&n.as_str()))
+        fn last(path: &Path) -> Option<&str> {
+            match path {
+                Path::Base((name, _)) => Some(name),
+                Path::Chain(_, PathSuffix::Dot((name, _))) => Some(name),
+                Path::Chain(base, PathSuffix::TypeArgs(..)) => last(base),
+                _ => None,
+            }
+        }
+        last(self).is_some_and(|n| ccallish::FAKES.contains(&n))
     }
     #[inline]
     pub fn is_callish(&self) -> Option<&'static str> {

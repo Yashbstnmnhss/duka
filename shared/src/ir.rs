@@ -251,6 +251,9 @@ impl Constants {
     pub fn into_vec(self) -> Vec<ConstValue> {
         self.0.into_vec()
     }
+    pub fn get(&self, idx: usize) -> Option<&ConstValue> {
+        self.0.get(idx)
+    }
     pub const fn len(&self) -> usize {
         self.0.len()
     }

@@ -83,9 +83,55 @@ use duka_shared::{
     dtype::{FunctionType, Type, TypeVar, TypeVarMode},
     errors::{DukaErrorKind, DukaSemanticError, DukaSpannedError, Span},
     types::{DukaAdapter, DukaAnalyzer, DukaTypeChecker, SourceInfo},
-    utils::{ScopeType, SymbolTable},
+    utils::{ScopeType, SymbolTable, SymbolType},
+    value::ConstValue,
 };
 use std::collections::{HashMap, HashSet};
+
+use crate::parser::ast::Field;
+
+/// Reads an expression that is made entirely of constants. Table and array
+/// literals qualify, so `@const local Schema = { ... }` is a compile-time
+/// value rather than a table built at runtime.
+/// The same read with a name resolver, so a constant can refer to an earlier
+/// constant declaration (`@const local A = 1; @const local B = { a = A }`).
+pub(crate) fn const_value_in(
+    expr: &Node,
+    resolve: &mut dyn FnMut(&str) -> Option<ConstValue>,
+) -> Option<ConstValue> {
+    match &expr.0 {
+        NodeKind::Literal(cv) => Some(cv.clone()),
+        NodeKind::Access(path) => match &**path {
+            Path::Base((name, _)) => resolve(name),
+            _ => None,
+        },
+        NodeKind::Array(items) => Some(ConstValue::Array(
+            items
+                .iter()
+                .map(|item| const_value_in(item, resolve))
+                .collect::<Option<Box<[_]>>>()?,
+        )),
+        NodeKind::Table(fields) => {
+            let mut entries = vec![];
+            for field in fields.iter() {
+                let (key, value) = match field {
+                    Field::NameValue((name, _), value, _) => (
+                        ConstValue::String(name.as_bytes().to_vec().into_boxed_slice()),
+                        const_value_in(value, resolve)?,
+                    ),
+                    Field::KeyValue(key, value, _) => (
+                        const_value_in(key, resolve)?,
+                        const_value_in(value, resolve)?,
+                    ),
+                    Field::Value(_) => return None,
+                };
+                entries.push((key, value));
+            }
+            Some(ConstValue::Table(entries.into()))
+        }
+        _ => None,
+    }
+}
 use std::sync::{Arc, Mutex};
 
 pub use builtin::TypeBuiltinsContext;
@@ -715,8 +761,16 @@ impl DukaAnalyzer for ScopeAnalyzer {
                             self.check_name(key, *span, false);
                             let id = if !global
                                 && has_attr(attrs, catt::CONST)
-                                && let Some(Node(NodeKind::Literal(cv), _)) = exprs.get(idx)
-                            {
+                                && let Some(cv) = exprs.get(idx).and_then(|expr| {
+                                    const_value_in(expr, &mut |name| {
+                                        self.0.symbols.lookup_anywhere(name).and_then(|symbol| {
+                                            match &symbol.symbol_type {
+                                                SymbolType::Constant(cv) => Some(cv.clone()),
+                                                _ => None,
+                                            }
+                                        })
+                                    })
+                                }) {
                                 self.0
                                     .symbols
                                     .declare_constant(key.as_str(), *span, cv.clone())

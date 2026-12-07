@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use duka_shared::effects::EffectSet;
+use duka_shared::features::FeatureSet;
 use duka_shared::{config::DukaParsingConfig, constants::SOURCE_SUFFIX};
 use serde::{Deserialize, Serialize};
 
@@ -332,7 +333,11 @@ pub fn collect_sources(
 pub fn project_config(manifest: &KaoManifest) -> DukaParsingConfig {
     let mut config = manifest.build.config.clone().unwrap_or_default();
     config.analyzer.edition = manifest.meta.edition.clone();
-    config.analyzer.features = manifest.build.features.clone();
+    config.analyzer.features = manifest
+        .build
+        .features
+        .clone()
+        .map(|i| FeatureSet::new(i.into_iter()));
     config.analyzer.effects = manifest.build.effects;
     config
 }

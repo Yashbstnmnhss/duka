@@ -314,6 +314,10 @@ pub enum DukaSemanticError {
     MustUseDiscarded(MustUseLint),
     #[error("\"{}\" is invalid for this enum: \"{}\"")]
     InvalidEnumVariant(Box<str>, String),
+    #[error("this match leaves out: {}")]
+    NonExhaustiveMatch(Box<str>),
+    #[error("this match clause can never be reached")]
+    UnreachableMatchClause,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -504,6 +508,13 @@ impl DukaSemanticError {
                 }
                 help
             }
+            DukaSemanticError::NonExhaustiveMatch(missing) => format!(
+                "Add a clause for {missing}, or an `else` clause that covers the rest"
+            ),
+            DukaSemanticError::UnreachableMatchClause => "An earlier clause already \
+                 matches everything this one could: remove this one, narrow the \
+                 earlier one, or add a guard"
+                .to_string(),
             DukaSemanticError::MustUseDiscarded(lint) => {
                 let mut help = format!(
                     "Assign the result to a local, or write `local _ = {}(...)` to ignore it",

@@ -643,19 +643,25 @@ impl RuntimeValue {
             ConstValue::Bool(b) => RuntimeValue::Bool(b),
             ConstValue::Int(i) => RuntimeValue::Int(i),
             ConstValue::Float(f) => RuntimeValue::Float(f),
-            // ConstValue::ConstTable(t) => {
-            //     // convert compile-time table into a runtime table
-            //     let mut rt = RuntimeDukaTable::new(t.inner.len());
-            //     // for v in &t.array {
-            //     //     rt.array.push(RuntimeValue::from_const(heap, v.clone()));
-            //     // }
-            //     for (k, v) in &t.inner {
-            //         let rk = RuntimeValue::from_const(heap, k.clone());
-            //         let rv = RuntimeValue::from_const(heap, v.clone());
-            //         rt.inner.insert(rk, rv);
-            //     }
-            //     RuntimeValue::Table(heap.alloc(GcCell::new(rt)))
-            // }
+            ConstValue::Table(entries) => {
+                let mut table = RuntimeDukaTable::new(entries.len());
+                for (key, value) in entries.iter() {
+                    table.set(
+                        RuntimeValue::from_const(heap, key.clone()),
+                        RuntimeValue::from_const(heap, value.clone()),
+                    );
+                }
+                RuntimeValue::Table(heap.alloc(GcCell::new(table)))
+            }
+            ConstValue::Array(items) => {
+                let mut array = RuntimeDukaArray::new(items.len());
+                for item in items.iter() {
+                    array
+                        .items
+                        .push(RuntimeValue::from_const(heap, item.clone()));
+                }
+                RuntimeValue::Array(heap.alloc(GcCell::new(array)))
+            }
             ConstValue::String(s) => {
                 let len = s.len();
                 match len {

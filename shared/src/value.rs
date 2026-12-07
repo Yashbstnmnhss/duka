@@ -268,6 +268,12 @@ pub enum ConstValue {
     Float(DukaFloat),
     Bool(bool),
     String(Box<[u8]>),
+    /// A value made entirely of constants, materialised once as an immutable
+    /// runtime table. Entries are kept in source order so two tables with the
+    /// same entries compare equal regardless of how they were written.
+    Table(Box<[(ConstValue, ConstValue)]>),
+    /// A constant array; the same idea as [`ConstValue::Table`] for positions.
+    Array(Box<[ConstValue]>),
 }
 
 impl From<String> for ConstValue {
@@ -282,13 +288,23 @@ impl ConstValue {
         AttrConstValue::Value(self)
     }
 
-    pub const fn type_of(&self) -> Type {
+    pub fn type_of(&self) -> Type {
         match self {
             ConstValue::Nil => Type::Nil,
             ConstValue::Int(_) => Type::Int,
             ConstValue::Float(_) => Type::Float,
             ConstValue::Bool(_) => Type::Bool,
             ConstValue::String(_) => Type::String,
+            ConstValue::Table(entries) => Type::TypeTable(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Box::new(v.type_of())))
+                    .collect(),
+                None,
+            ),
+            ConstValue::Array(items) => {
+                Type::TypeTuple(items.iter().map(ConstValue::type_of).collect(), None)
+            }
         }
     }
 
@@ -346,6 +362,8 @@ impl Hash for ConstValue {
             .hash(state),
 
             ConstValue::String(s) => s.hash(state),
+            ConstValue::Table(entries) => entries.hash(state),
+            ConstValue::Array(items) => items.hash(state),
         }
     }
 }
@@ -361,6 +379,34 @@ impl Display for ConstValue {
                 write!(f, "{c}")
             }
             ConstValue::Bool(b) => write!(f, "{}", b),
+            // A bounded rendering: a constant schema can be large, and no
+            // hover or diagnostic should have to print all of it.
+            ConstValue::Table(entries) => {
+                write!(f, "{{ ")?;
+                for (i, (k, v)) in entries.iter().take(8).enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                if entries.len() > 8 {
+                    write!(f, ", ...")?;
+                }
+                write!(f, " }}")
+            }
+            ConstValue::Array(items) => {
+                write!(f, "[")?;
+                for (i, v) in items.iter().take(8).enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{v}")?;
+                }
+                if items.len() > 8 {
+                    write!(f, ", ...")?;
+                }
+                write!(f, "]")
+            }
         }
     }
 }

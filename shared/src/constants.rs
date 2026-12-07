@@ -7,16 +7,16 @@ macro_rules! const_str {
         pub const $n: &'static str = $c;
     };
     (sugar $n: ident = $c: literal) => {
-        pub const $n: &'static str = concat!("$_s_", $c);
+        pub const $n: &'static str = concat!("$\u{1}_s_", $c);
     };
     (prefix $n: ident = $c: literal) => {
-        pub const $n: &'static str = concat!("$__duka_", $c);
+        pub const $n: &'static str = concat!("$\u{1}__duka_", $c);
     };
     (type sugar $n: ident = $c: literal) => {
-        pub const $n: &'static str = concat!("$_ts_", $c);
+        pub const $n: &'static str = concat!("$\u{1}_ts_", $c);
     };
     (priv builtin $n: ident = $c: literal) => {
-        pub const $n: &'static str = concat!("$_b_", $c);
+        pub const $n: &'static str = concat!("$\u{1}_b_", $c);
     };
     ([$name:ident; $count: literal] $($n: ident = $c: literal),*) => {
         $(const_str!($n = $c);)*
@@ -85,7 +85,7 @@ pub mod cpar {
 
     // Preserved identifiers
     const_str!(
-        [PRESERVED; 8]
+        [PRESERVED; 10]
         REQUIRE = "require",
         TYPEOF = "typeof",
         AS = "as",
@@ -93,7 +93,9 @@ pub mod cpar {
         BANG = "bang",
         ASSERT = "assert",
         IS = "is",
-        REIFY = "reify"
+        REIFY = "reify",
+        REFLECT = "reflect",
+        REIFIED = "reified"
         // SELF = "self",
         // SUPER = "super"
     );
@@ -271,11 +273,12 @@ pub mod ccallish {
 
     // Callee to be ignored in IR generation
     const_str!(
-        [FAKES; 4]
+        [FAKES; 5]
         super::cpar::AS,
         super::cpar::ASCONST,
         super::cpar::BANG,
-        super::cpar::IS
+        super::cpar::IS,
+        super::cpar::REFLECT
     );
 }
 

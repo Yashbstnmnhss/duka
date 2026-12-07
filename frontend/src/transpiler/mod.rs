@@ -206,6 +206,9 @@ impl DebugTranspiler {
                     self.emit(str::from_utf8(&bytes).map_err(|e| e.to_string())?);
                     self.emit("\"");
                 }
+                // A constant aggregate is emitted as its source spelling: the
+                // transpiler's output is readable Duka, not an IR constant.
+                other => self.emit(&other.to_string()),
             },
             NodeKind::Do(blk, ..) => {
                 self.emit("do");

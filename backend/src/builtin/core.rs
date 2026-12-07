@@ -136,10 +136,10 @@ duka_user_data! {
     name = "is",
     doc = "Check the type of a value.",
     example = r#"is.<Type>(abc)"#,
-    type_params(...__IsT),
+    type_params(T),
     params(who: any),
     returns(bool),
-    flags(@inline(fake), @keywordish())
+    flags(@inline(rewritten), @keywordish())
 )]
 fn impl_is(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     let _ = who; // compile-time
@@ -153,7 +153,7 @@ fn impl_is(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     type_params(...T),
     params(who: vararg<T>),
     returns(vararg<T>),
-    flags(@inline(fake), @keywordish())
+    flags(@inline(pseudo), @keywordish())
 )]
 fn impl_as(who: Vec<RuntimeValue>) -> Result<Vec<RuntimeValue>, DukaRuntimeError> {
     Ok(who)
@@ -166,7 +166,7 @@ fn impl_as(who: Vec<RuntimeValue>) -> Result<Vec<RuntimeValue>, DukaRuntimeError
     type_params(const T),
     params(who: T),
     returns(T),
-    flags(@inline(fake), @keywordish())
+    flags(@inline(pseudo), @keywordish())
 )]
 fn impl_as_const(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     Ok(who)
@@ -179,8 +179,8 @@ fn impl_as_const(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
 local b = reify.<Num>()"#,
     type_params(T),
     params(),
-    returns(Abstract(T)),  
-    flags(@inline(fake), @keywordish(), @feature(reify_type))
+    returns(Abstract(T)),
+    flags(@inline(rewritten), @keywordish(), @feature("reify-type"))
 )]
 fn impl_reify() -> Result<RuntimeValue, DukaRuntimeError> {
     Ok(RuntimeValue::Nil) // Defined in compiler
@@ -193,7 +193,7 @@ fn impl_reify() -> Result<RuntimeValue, DukaRuntimeError> {
     type_params(T),
     params(who: T),
     returns(Bang(T)),
-    flags(@inline(fake), @keywordish(), @feature(bang_func))
+    flags(@inline(pseudo), @keywordish(), @feature("bang-fn"))
 )]
 fn impl_bang(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     Ok(who)

@@ -260,12 +260,15 @@ impl IRGenerator {
                     IR::LoadFalse(reg)
                 });
             }
-            // ConstValue::ConstTable(array_map) => {
-            //     let idx = self.constants.push(ConstValue::ConstTable(array_map));
-            //     self.emit(IR::LoadConst(reg, idx));
-            // }
             ConstValue::String(items) => {
                 self.emit(IR::LoadString(reg, items));
+            }
+            // Aggregate constants go through the pool: the backend materialises
+            // them once at module load, so a literal schema is not rebuilt on
+            // every evaluation.
+            ConstValue::Table(_) | ConstValue::Array(_) => {
+                let idx = self.constants.push(cv);
+                self.emit(IR::LoadConst(reg, idx));
             }
         }
     }
@@ -459,9 +462,17 @@ impl IRGenerator {
                 self.take_first(exp)?
             }
             Path::Chain(parent, suffix) => {
-                let place = self.get_path_to(*parent, global_first, to_reg)?;
+                let mut place = self.get_path_to(*parent, global_first, to_reg)?;
                 if matches!(&suffix, PathSuffix::TypeArgs(..)) {
                     return Ok(place);
+                }
+                // A constant aggregate is a table too: load it into a register
+                // before reading a member. It stays read-only -- mutating it
+                // would have to go through `only_modifiable`.
+                if let Place::K(k) = place {
+                    let reg = self.allocator.alloc()?;
+                    self.emit(IR::LoadConst(reg, k));
+                    place = Place::R(reg);
                 }
                 let table = self.only_modifiable(place)?;
                 match suffix {
@@ -1560,11 +1571,14 @@ impl IRGenerator {
     }
 
     fn ensure_const(&mut self, expr: NodeKind) -> Result<ConstValue, DukaIRError> {
-        if let NodeKind::Literal(cv) = expr {
-            Ok(cv)
-        } else {
-            Err(DukaIRError::from(DukaIRErrorKind::NotConstExpr))
-        }
+        // A name already declared @const is itself a constant, including when
+        // it appears inside an aggregate.
+        let mut resolve = |name: &str| match self.scopes.find(name) {
+            Some(Place::K(idx)) => self.constants.get(idx).cloned(),
+            _ => None,
+        };
+        crate::analyzer::const_value_in(&Node(expr, Span::EMPTY), &mut resolve)
+            .ok_or_else(|| DukaIRError::from(DukaIRErrorKind::NotConstExpr))
     }
     #[inline]
     fn take_first_allocated(&mut self, exp: ExpDesc) -> Result<Reg, DukaIRError> {

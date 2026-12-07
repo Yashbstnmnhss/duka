@@ -588,12 +588,12 @@ fn do_cmd(cmd: Commands) -> Result<()> {
                         .output(DataType::AdaptedAst)
                         .when(!no_adapt),
                 )
-                .step(RecipeStep::named(StepName::TypeChecker).when(!no_type_check))
                 .step(
                     RecipeStep::named(StepName::Analyzer)
                         .input(DataType::AdaptedAst)
                         .when(!no_analyze),
                 )
+                .step(RecipeStep::named(StepName::TypeChecker).when(!no_type_check))
                 .fork(
                     Recipe::new().step(
                         RecipeStep::named(StepName::Transpiler)

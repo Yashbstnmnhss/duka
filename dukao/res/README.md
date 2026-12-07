@@ -2,4 +2,4 @@
 
 Use `./scripts/update-shell.cmd` to update them
 
-**[2026-11-08 14:57:03] built**
+**[2026-12-07 13:24:21] built**

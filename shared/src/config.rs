@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::effects::EffectSet;
+use crate::{effects::EffectSet, features::FeatureSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct DukaParsingConfig {
@@ -123,7 +123,7 @@ pub struct DukaAnalyzerConfig {
     pub edition: Option<String>,
     /// The features enabled for this project. `None` means every feature the
     /// edition offers.
-    pub features: Option<Vec<String>>,
+    pub features: Option<FeatureSet>,
     /// The effects enabled for this project. `None` means every effects are supported.
     pub effects: Option<EffectSet>,
 }

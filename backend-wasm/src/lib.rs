@@ -198,6 +198,23 @@ impl DukaRuntime {
     }
 
     #[cfg(feature = "frontend")]
+    pub fn dump_debug(&self, source: &str) -> Result<JsValue, JsError> {
+        use duka_lib::{
+            duka_frontend::transpiler::DebugTranspiler, duka_shared::types::DukaGenerator,
+        };
+
+        let chunk = duka_lib::harness::Setup::new()
+            .chunk(source, SourceName::Unnamed)
+            .map_err(|e| JsError::new(&e.to_string()))?
+            .0;
+
+        let result =
+            DebugTranspiler::generate(chunk, ()).map_err(|e| JsError::new(&e.to_string()))?;
+
+        serde_wasm_bindgen::to_value(&result).map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    #[cfg(feature = "frontend")]
     pub fn dump_ir(&self, source: &str) -> Result<JsValue, JsError> {
         use duka_lib::duka_shared::types::SourceName;
 

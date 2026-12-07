@@ -248,9 +248,8 @@ impl Dump for ConstValue {
             Int(i) => i.dump(output)?,
             Float(f) => f.dump(output)?,
             Bool(b) => b.dump(output)?,
-            // ConstTable(rc) => {
-            //     rc.inner.dump(output)?;
-            // }
+            Table(entries) => entries.dump(output)?,
+            Array(items) => items.dump(output)?,
             String(b) => b.dump(output)?,
         }
         Ok(())
@@ -266,11 +265,8 @@ impl Load for ConstValue {
             "int" => Int(DukaInt::load(input)?),
             "float" => Float(DukaFloat::load(input)?),
             "bool" => Bool(bool::load(input)?),
-            // "consttable" => {
-            //     let mut am = ArrayMap::new();
-            //     am.inner = HashMap::<ConstValue, ConstValue>::load(input)?;
-            //     ConstTable(Box::new(am))
-            // }
+            "table" => Table(Box::<[(ConstValue, ConstValue)]>::load(input)?),
+            "array" => Array(Box::<[ConstValue]>::load(input)?),
             "string" => String(Box::<[u8]>::load(input)?),
             _ => unreachable!(),
         })

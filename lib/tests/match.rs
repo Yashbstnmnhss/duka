@@ -58,6 +58,144 @@ return s
 }
 
 #[test]
+fn a_match_over_an_enum_has_to_name_every_variant() {
+    let err = simple_run(
+        r#"
+enum E A, B, C end
+local x: E = E.A
+match x then
+    E.A() -> do end;
+    E.B() -> do end;
+end
+return 1
+"#,
+    )
+    .expect_err("C is not covered");
+    assert!(err.to_string().contains('C'), "{err}");
+}
+
+#[test]
+fn an_else_closes_the_match() {
+    let r = simple_run_last(
+        r#"
+enum E A, B end
+local x: E = E.A
+return match x then
+    E.A() -> 1;
+    else return 0
+    end
+"#,
+    )
+    .unwrap();
+    assert_eq!(r, RuntimeValue::Int(1));
+}
+
+#[test]
+fn a_catch_all_closes_the_match() {
+    simple_run(
+        r#"
+enum E A, B end
+local x: E = E.A
+match x then
+    E.A() -> do end;
+    local other -> do end;
+end
+return 1
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_clause_after_a_catch_all_can_never_run() {
+    let err = simple_run(
+        r#"
+enum E A, B end
+local x: E = E.A
+match x then
+    local other -> do end;
+    E.A() -> do end;
+end
+return 1
+"#,
+    )
+    .expect_err("the catch-all covered everything");
+    assert!(err.to_string().contains("never be reached"), "{err}");
+}
+
+#[test]
+fn a_duplicate_variant_can_never_run() {
+    let err = simple_run(
+        r#"
+enum E A, B end
+local x: E = E.A
+match x then
+    E.A() -> do end;
+    E.A() -> do end;
+    E.B() -> do end;
+end
+return 1
+"#,
+    )
+    .expect_err("the second A is covered by the first");
+    assert!(err.to_string().contains("never be reached"), "{err}");
+}
+
+#[test]
+fn a_guarded_clause_does_not_close_the_match() {
+    // A guard may fail, so the variant is still not covered.
+    let err = simple_run(
+        r#"
+enum E A, B end
+local x: E = E.A
+match x then
+    E.A() if true -> do end;
+end
+return 1
+"#,
+    )
+    .expect_err("B is not covered");
+    assert!(err.to_string().contains('B'), "{err}");
+}
+
+/// A clause's guard reads the names its own pattern binds, not whatever the
+/// same name meant outside: the body's bindings are written inside the branch,
+/// so a guard that shared the condition would read an outer variable instead.
+#[test]
+fn a_guard_reads_the_bindings_of_its_own_pattern() {
+    let r = simple_run_last(
+        r#"
+local x = 100
+return match 5 then
+    local x if x > 10 -> 1;
+    local x if x > 0 -> 2;
+    else -> 3;
+    end
+"#,
+    )
+    .unwrap();
+    assert_eq!(r, RuntimeValue::Int(2));
+}
+
+/// A failed guard falls through to the next clause, so the guard has to stay a
+/// part of the condition rather than becoming a nested `if`.
+#[test]
+fn a_failed_guard_tries_the_next_clause() {
+    let r = simple_run_last(
+        r#"
+local t = { a = 5 }
+return match t then
+    { a = local n } if n > 10 -> 1;
+    { a = local n } if n > 0 -> 2;
+    else -> 3;
+    end
+"#,
+    )
+    .unwrap();
+    assert_eq!(r, RuntimeValue::Int(2));
+}
+
+#[test]
 fn match_basic_constant_clause() {
     let r = simple_run_last(
         r#"

@@ -116,13 +116,13 @@
         },
         "special-variable": {
             "name": "variable.language.duka",
-            "match": "\\b(self|super|provide|fail|concept|ensure)\\b"
+            "match": "\\b(self|super|provide|fail|reify|ensure)\\b"
         },
         "keyword": {
             "patterns": [
                 {
                     "name": "keyword.control.duka",
-                    "match": "\\b(global|local|function|fn|return|end|if|else|elseif|then|do|while|for|in|break|continue|goto|match|object|enum|extends|export|and|or|not|xor|where)\\b"
+                    "match": "\\b(global|local|function|fn|return|end|if|else|elseif|then|do|while|for|in|break|continue|goto|match|object|enum|extends|export|and|or|not|xor|where|require)\\b"
                 }
             ]
         },

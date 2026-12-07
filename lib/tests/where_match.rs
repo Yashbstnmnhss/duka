@@ -87,6 +87,29 @@ return f(7)
 }
 
 #[test]
+fn a_where_concept_can_name_a_module_member() {
+    // A qualified type function in a where clause is a path, not a member read
+    // off a type literal, and is decided at the call with the solved argument.
+    let src = "\
+function positive<T>(x: T)
+where Patterns.GePat(T, 0)
+return x
+end
+return positive(1)
+";
+    assert_eq!(simple_run_last(src).unwrap(), RuntimeValue::Int(1));
+
+    let src = "\
+function mail<T>(x: T)
+where Patterns.HasPat(T, \"@\")
+return x
+end
+return mail(\"a@b\")
+";
+    assert_eq!(simple_run_last(src).unwrap().eval_to_string(), "a@b");
+}
+
+#[test]
 fn require_and_match_parse_and_short_circuit() {
     let src = "\
 type function Integral(T)

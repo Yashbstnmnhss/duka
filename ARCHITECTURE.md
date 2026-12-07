@@ -4,32 +4,36 @@
 
 DUKA is a Lua-based programming language implemented in Rust. It extends Lua's grammar with modern features while keeping the core VM-based execution model.
 
-The project is organized as a Cargo workspace with 14 crates, each handling a specific part of the compilation and execution pipeline.
+The Cargo workspace contains 17 packages, plus a C plugin fixture used by
+`capi` tests. The website, VS Code extension, examples, and top-level Duka
+tests are repository projects, not Cargo workspace packages.
 
 ## Crate Layout
 
 ```
 duka/
-├── shared/          # Core types, IR definitions, error handling
-├── gc/              # Tri-color marking garbage collector
-├── frontend/        # Lexer, parser, analyzers, IR generation
-├── backend/         # Bytecode generation, VM, scheduler
-├── macros/          # Procedural macros for AST visitors and builtins
+├── shared/          # Shared language types, configuration, diagnostics and metadata
+├── frontend/        # Lexer, parser, analysis, type checking and IR generation
+├── syntax/          # Incremental syntax support
+├── backend/         # Bytecode generation, VM and builtins
+├── backend-wasm/    # WebAssembly backend and JavaScript bindings
+├── gc/              # Garbage collector
 ├── pipeline/        # Generic compiler pipeline utilities
-├── lib/             # Facade crate, module system, project manifest
-├── cli/             # CLI tool (init/build/run/test/add/remove/install)
-├── ffi/             # FFI bridge
-├── lsp/             # Language server (hover, go-to, completions)
-├── backend-wasm/    # WASM target for web deployment
-├── dukao/           # Package manager, building tools and test runner
-├── app/             # Binary target wrapper for binary output
-├── capi/            # C bridge
-├── syntax/          # Incremental parsing support
-├── extension/       # Vscode extension of duka, used with lsp
-├── dbg/             # Debugger for duka
-├── printer/         # Universal display string builder for duka
-└── tests/           # Pure duka tests
+├── macros/          # Procedural macros used by workspace crates
+├── lib/             # Rust facade, project manifest and module loading
+├── cli/             # Compiler, runner, REPL and documentation generator
+├── dukao/           # Project/package commands and test runner
+├── app/             # Executable application target
+├── ffi/             # Native FFI support
+├── capi/            # C API
+├── lsp/             # Language server
+├── dbg/             # Debugger
+├── printer/         # Structural document renderer
+└── capi/tests/plugin_fixture/ # C API test plugin fixture
 ```
+
+The VS Code extension is in `extension/`; the Astro/Starlight documentation
+site is in `website/`. Neither is a Cargo package.
 
 ## Compilation Pipeline
 
@@ -51,6 +55,8 @@ BasicAnalyzer → Basic type info
 TypeEval → Type evaluation (Checker)
     ↓
 TypeChecker → Type validation (Checker)
+    ↓
+TypePostAdapter → Apply deferred rewrites (including static reflection)
     ↓
 IRGenerator → DukaIR (intermediate representation)
     ↓
@@ -87,6 +93,9 @@ Multiple analysis passes run after parsing:
 - **BasicAnalyzer**: Infers basic type information
 - **TypeEval**: Evaluates type expressions
 - **TypeChecker**: Validates type constraints with module support
+- **TypePostAdapter**: Applies rewrites that need completed type analysis.
+  `reflect.of.<T>()` is resolved to a literal description table here, so type
+  reflection is compile-time work rather than a runtime VM operation.
 
 ### IR Generation
 

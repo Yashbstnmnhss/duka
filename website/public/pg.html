@@ -202,6 +202,17 @@
             .ir-section > summary:hover {
                 color: #4fc1ff;
             }
+            .debug-code {
+                margin: 2px 0 8px 0;
+                padding: 6px 10px;
+                background: #181818;
+                border-radius: 3px;
+                color: #d4d4d4;
+                font-family: monospace;
+                font-size: 15px;
+                white-space: pre;
+                overflow-x: auto;
+            }
             .ir-code {
                 margin: 2px 0 8px 0;
                 padding: 6px 10px;
@@ -277,11 +288,13 @@
                     <button class="tab active" data-panel="output">Output</button>
                     <button class="tab" data-panel="ast-panel">AST</button>
                     <button class="tab" data-panel="ir-panel">IR</button>
+                    <button class="tab" data-panel="debug-panel">Debug</button>
                 </div>
                 <div class="panels">
                     <div class="panel active" id="output">(No Output)</div>
                     <div class="panel" id="ast-panel">(Not Run)</div>
                     <div class="panel" id="ir-panel">(Not Run)</div>
+                    <div class="panel" id="debug-panel">(Not Run)</div>
                 </div>
             </div>
         </div>
@@ -322,6 +335,7 @@ print "Hello World"`,
                 const outputPanel = document.getElementById('output')
                 const astPanel = document.getElementById('ast-panel')
                 const irPanel = document.getElementById('ir-panel')
+                const debugPanel = document.getElementById('debug-panel')
                 const runBtn = document.getElementById('run-btn')
 
                 document.querySelectorAll('.tab').forEach(tab => {
@@ -791,6 +805,35 @@ print "Hello World"`,
                     astPanel.innerHTML = renderJsonTree(obj, null, 0)
                 }
 
+                function renderDebug(runtime, code) {
+                    debugPanel.textContent = ''
+                    const fn = runtime.dump_debug
+                    if (typeof fn !== 'function') {
+                        debugPanel.innerHTML = '<span class="error">Debug dump unsupported</span>'
+                        return
+                    }
+
+                    let raw
+                    try {
+                        raw = fn.call(runtime, code)
+                    } catch (e) {
+                        debugPanel.innerHTML = `<span class="error">Debug Error: ${escHtml(
+                            e.message || e,
+                        )}</span>`
+                        return
+                    }
+                    if (raw == null) {
+                        debugPanel.textContent = '(empty Debug)'
+                        return
+                    }
+
+                    let highlighted = highlighter.codeToHtml(raw, {
+                        lang: 'Duka',
+                        theme: 'vitesse-dark',
+                    })
+                    debugPanel.innerHTML = `<pre class="debug-code">${highlighted}</pre>`
+                }
+
                 function renderIR(runtime, code) {
                     irPanel.textContent = ''
                     const fn = runtime.dump_ir
@@ -897,6 +940,7 @@ print "Hello World"`,
 
                             renderAst(runtime, code)
                             renderIR(runtime, code)
+                            renderDebug(runtime, code)
                         }
                     } catch (err) {
                         console.error(err)

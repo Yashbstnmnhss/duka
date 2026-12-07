@@ -6,6 +6,7 @@ use std::sync::Arc;
 use duka_shared::attributes::Attributes;
 use duka_shared::constants::cfn::{COSTATUS, FILE_TYPE};
 use duka_shared::errors::{DukaSpannedError, Span};
+use duka_shared::features;
 use duka_shared::types::{DukaAnalyzer, DukaLexer, DukaParser, SourceInfo, SourceName};
 
 use crate::analyzer::{InlineTypeFn, TypeFn, typevalue};
@@ -147,7 +148,7 @@ fn type_fn_meta(name: String, params: &[TypeFnParam]) -> MetaInfo {
 fn enabled(meta: &MetaInfo, cfg: &DukaAnalyzerConfig) -> bool {
     if let Some(features) = meta.get_flag("feature")
         && let Some(on) = &cfg.features
-        && !features.iter().any(|f| on.iter().any(|o| o == f))
+        && !features.iter().any(|f| on.is_enabled(f))
     {
         return false;
     }
@@ -157,7 +158,7 @@ fn enabled(meta: &MetaInfo, cfg: &DukaAnalyzerConfig) -> bool {
     let Some(edition) = &cfg.edition else {
         return true;
     };
-    duka_shared::features::compare_versions(edition, since).is_none_or(|o| o.is_lt())
+    features::compare_versions(edition, since).is_none_or(|o| o.is_lt())
 }
 
 pub fn inject_builtins(

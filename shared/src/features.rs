@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::DukaAnalyzerConfig;
 use crate::docs::{BuiltinInfo, MetaInfo, MetaItemInfo};
 
@@ -21,72 +23,49 @@ pub struct FeatureInfo {
     pub since: &'static str,
 }
 
-pub static FEATURES: &[FeatureInfo] = &[
-    FeatureInfo {
-        name: "core",
-        doc: "The language's own globals and `math`, `string`, `array`, `table`, `iter`, `regex`.",
-        since: "0.1",
-    },
-    FeatureInfo {
-        name: "type-context",
-        doc: "Compile-time type functions such as `Pick`, `Union` and `Abstract`.",
-        since: "0.1",
-    },
-    FeatureInfo {
-        name: "json",
-        doc: "The `json` module: `parse` and `stringify`.",
-        since: "0.1",
-    },
-    FeatureInfo {
-        name: "io",
-        doc: "The `io` module, files and streams.",
-        since: "0.1",
-    },
-    FeatureInfo {
-        name: "os",
-        doc: "The `os` module: processes, clocks and paths.",
-        since: "0.1",
-    },
-    FeatureInfo {
-        name: "platform",
-        doc: "Builtins that only exist where the host has an operating system.",
-        since: "0.1",
-    },
-    FeatureInfo {
-        name: "ffi",
-        doc: "Calling into native code.",
-        since: "0.1",
-    },
-    FeatureInfo {
-        name: "logic",
-        doc: "Logic programming.",
-        since: "0.1",
-    },
-    FeatureInfo {
-        name: "effects",
-        doc: "Effect annotations, inference and handlers.",
-        since: "0.1",
-    },
-    FeatureInfo {
-        name: "debug",
-        doc: "Debug system for duka.",
-        since: "0.1",
-    },
+macro_rules! features {
+    ($($name: literal for $doc: literal since $since: literal),*) => {
+        pub static FEATURES: &[FeatureInfo] = &[
+            $(FeatureInfo {
+                name: $name,
+                doc: $doc,
+                since: $since
+            }),*
+        ];
+    };
+}
+
+features! [
+    "core" for "The language's own globals and `math`, `string`, `array`, `table`, `iter`, `regex`." since "0.1",
+    "type-context" for "Compile-time type functions such as `Pick`, `Union` and `Abstract`." since "0.1",
+    "json" for "The `json` module: `parse` and `stringify`." since "0.1",
+    "io" for "The `io` module, files and streams." since "0.1",
+    "os" for "The `os` module: processes, clocks and paths." since "0.1",
+    "platform" for "Builtins that only exist where the host has an operating system." since "0.1",
+    "ffi" for "Calling into native code." since "0.1",
+    "logic" for "Logic programming." since "0.1",
+    "effects" for "Effect annotations, inference and handlers." since "0.1",
+    "debug" for "Debug system for duka." since "0.1",
+    "reify-type" for "The pseudo function `reify`." since "0.1",
+    "type-reflect" for "The pseudo function `reflect` and the `Reflect` type module." since "0.1"
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct FeatureSet(pub Box<[Box<str>]>);
+
+impl FeatureSet {
+    pub fn new<I: Into<Box<str>>>(from: impl Iterator<Item = I>) -> Self {
+        Self(from.map(Into::into).collect())
+    }
+
+    pub fn is_enabled(&self, name: &str) -> bool {
+        self.0.iter().any(|i| &**i == name)
+    }
+}
 
 #[inline]
 pub fn info(name: &str) -> Option<&'static FeatureInfo> {
     FEATURES.iter().find(|f| f.name == name)
-}
-
-/// Whether a project has the feature on. No list in the manifest means "every
-/// feature this build offers", which is the behaviour a project had before the
-/// list existed.
-pub fn is_enabled(name: &str, cfg: &DukaAnalyzerConfig) -> bool {
-    match &cfg.features {
-        None => true,
-        Some(on) => on.iter().any(|f| f == name),
-    }
 }
 
 /// Whether every feature a builtin names is on, and its `@since` edition has
@@ -97,7 +76,8 @@ pub fn builtin_available(
     cfg: &DukaAnalyzerConfig,
 ) -> bool {
     if let Some(names) = features
-        && !names.iter().any(|n| is_enabled(n, cfg))
+        && let Some(set) = &cfg.features
+        && !names.iter().any(|n| set.is_enabled(n))
     {
         return false;
     }

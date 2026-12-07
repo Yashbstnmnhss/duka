@@ -11,6 +11,7 @@ is 0-based.
 - [Expressions](expressions/) — literals, pipeline, operators
 - [Functions](functions/) — `function`, `fn`, vararg
 - [Types](types/) — annotations, nilable, generic, `where`
+- [Static reflection](reflection/) — inspect a type with `reflect.of`
 - [Type context](type-context/) — `type`, type functions, HKT
 - [Objects](objects/) — `object`, `extends`, metamethods
 - [Enums](enums/) — ADT variants, constants and flags

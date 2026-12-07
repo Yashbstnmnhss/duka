@@ -100,6 +100,7 @@ pub fn all_builtin_registrations() -> Vec<BuiltinInfo> {
         (MetaScope::Module, math::MODULE_META),
         (MetaScope::Module, iter::MODULE_META),
         (MetaScope::Module, regex::MODULE_META),
+        (MetaScope::Module, reflect::MODULE_META),
     ];
     #[cfg(all(feature = "os", not(target_arch = "wasm32")))]
     metas.push((MetaScope::Module, os::MODULE_META));
@@ -136,6 +137,8 @@ pub fn register_std(heap: &mut Heap, ctx: &mut VMContext) {
     register_module!(json [heap, ctx]);
     #[cfg(all(feature = "ffi", not(target_arch = "wasm32")))]
     register_module!(ffi [heap, ctx]);
+
+    register_module!(reflect [heap, ctx]);
 }
 
 /// # Core Library for Duka

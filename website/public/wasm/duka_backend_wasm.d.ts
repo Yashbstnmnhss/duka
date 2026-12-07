@@ -8,6 +8,7 @@ export class DukaRuntime {
     clear_modules(): void;
     compile(source: string): any;
     dump_ast(source: string): any;
+    dump_debug(source: string): any;
     dump_ir(source: string): any;
     format_version(): number;
     constructor();
@@ -38,6 +39,7 @@ export interface InitOutput {
     readonly dukaruntime_clear_modules: (a: number) => void;
     readonly dukaruntime_compile: (a: number, b: number, c: number) => [number, number, number];
     readonly dukaruntime_dump_ast: (a: number, b: number, c: number) => [number, number, number];
+    readonly dukaruntime_dump_debug: (a: number, b: number, c: number) => [number, number, number];
     readonly dukaruntime_dump_ir: (a: number, b: number, c: number) => [number, number, number];
     readonly dukaruntime_format_version: (a: number) => number;
     readonly dukaruntime_new: () => number;
