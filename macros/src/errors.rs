@@ -23,23 +23,19 @@ fn parse_template(str: &str) -> Result<Vec<Interpolation>, String> {
     while let Some(char) = chars.peek() {
         if *char == '{' {
             chars.next();
-            if in_part {
-                in_part = false;
-            } else {
-                in_part = true;
-            }
+            in_part = !in_part;
         } else if in_part {
             if *char == '}' {
                 chars.next();
                 res.push(Interpolation::Positioned);
                 in_part = false;
-            } else if char.is_digit(10) {
+            } else if char.is_ascii_digit() {
                 let mut buffer = String::new();
 
                 while let Some(ch) = chars.peek() {
                     if *ch == '}' {
                         break;
-                    } else if ch.is_digit(10) {
+                    } else if ch.is_ascii_digit() {
                         buffer.push(*ch);
                         chars.next();
                     } else {

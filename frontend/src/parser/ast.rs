@@ -1334,7 +1334,7 @@ pub fn type_access(
         TypeDesc::Pure(DukaType {
             kind: TypeKind::Literal(ConstValue::String(name)),
             ..
-        }) => PathSuffix::Dot((String::from_utf8_lossy(&name).into_owned(), span)),
+        }) => PathSuffix::Dot((String::from_utf8_lossy(name).into_owned(), span)),
         other => PathSuffix::Index(Box::new(Node(NodeKind::TypeLit(other.clone()), span))),
     };
     let path = Path::Chain(Box::new(base_path), suffix);
@@ -1523,7 +1523,7 @@ impl TypeDesc {
         match self {
             Self::AnyTypeKind(_) => Some(Kind::AnyType),
             Self::ConstLitKind(Some(cl), _) => match &**cl {
-                Self::Pure(ty) => Some(Kind::LiteralType(ty.clone().into())),
+                Self::Pure(ty) => Some(Kind::LiteralType(ty.clone())),
                 _ => None,
             },
             Self::FnLit(params, body) => {
@@ -1541,7 +1541,7 @@ impl TypeDesc {
                     .map(|r| {
                         r.tys
                             .iter()
-                            .map(|t| t.kind_of().unwrap_or(Kind::OfType(t.as_type().into())))
+                            .map(|t| t.kind_of().unwrap_or(Kind::OfType(t.as_type())))
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_else(|| {
@@ -1552,9 +1552,9 @@ impl TypeDesc {
                                 .map_or(Kind::AnyType, |stmt| match &stmt.0 {
                                     NodeKind::Return(vals, _) => {
                                         vals.first().map_or(Kind::AnyType, |v| match &v.0 {
-                                            NodeKind::TypeLit(t) => t
-                                                .kind_of()
-                                                .unwrap_or(Kind::OfType(t.as_type().into())),
+                                            NodeKind::TypeLit(t) => {
+                                                t.kind_of().unwrap_or(Kind::OfType(t.as_type()))
+                                            }
                                             _ => Kind::AnyType,
                                         })
                                     }
@@ -1585,7 +1585,7 @@ impl TypeDesc {
                     })
                     .collect(),
             )),
-            Self::Pure(ty) => Some(Kind::OfType(ty.clone().into())),
+            Self::Pure(ty) => Some(Kind::OfType(ty.clone())),
             _ => None,
         }
     }

@@ -677,7 +677,7 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
                     ),
                 ] = &(args[..])
             {
-                out.push((String::from_utf8_lossy(&bytes).into_owned(), expr.1));
+                out.push((String::from_utf8_lossy(bytes).into_owned(), expr.1));
             }
             if let NodeKind::Access(p) = &f.0
                 && let Path::Base((name, _)) = p.as_ref()
@@ -686,13 +686,13 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
             {
                 out.push((String::from_utf8_lossy(bytes).into_owned(), expr.1));
             }
-            walk_expr(&f, out);
+            walk_expr(f, out);
             for a in args.iter() {
                 walk_expr(a, out);
             }
         }
-        NodeKind::Access(path) => walk_path(&path, out),
-        NodeKind::Do(block, ..) => walk_block(&block, out),
+        NodeKind::Access(path) => walk_path(path, out),
+        NodeKind::Do(block, ..) => walk_block(block, out),
         NodeKind::Table(fields) => {
             for f in fields.iter() {
                 match f {
@@ -710,16 +710,16 @@ fn walk_expr(expr: &Expr, out: &mut Vec<(String, Span)>) {
                 walk_expr(e, out);
             }
         }
-        NodeKind::Function(body, _) => walk_func_body(&body, out),
-        NodeKind::Unary(e, _) => walk_expr(&e, out),
+        NodeKind::Function(body, _) => walk_func_body(body, out),
+        NodeKind::Unary(e, _) => walk_expr(e, out),
         NodeKind::Binary(a, b, _) => {
-            walk_expr(&a, out);
-            walk_expr(&b, out);
+            walk_expr(a, out);
+            walk_expr(b, out);
         }
-        NodeKind::If(if_) => walk_if(&if_, out),
-        NodeKind::Match(m) => walk_match(&m, out),
-        NodeKind::Linq(l) => walk_linq(&l, out),
-        NodeKind::TypeLit(tv) => walk_type_value(&tv, out),
+        NodeKind::If(if_) => walk_if(if_, out),
+        NodeKind::Match(m) => walk_match(m, out),
+        NodeKind::Linq(l) => walk_linq(l, out),
+        NodeKind::TypeLit(tv) => walk_type_value(tv, out),
         NodeKind::Empty
         | NodeKind::VarArg
         | NodeKind::Literal(_)

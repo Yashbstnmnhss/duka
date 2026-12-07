@@ -1168,22 +1168,22 @@ impl<'a> TypeCheckerCtx<'a> {
                 if let Some(sig) = self.seeds.seed_sigs.get(name.as_str()) {
                     Self::as_function(sig).map(|f| f.params)
                 } else {
-                    let ty = self.lookup_type(&name)?;
+                    let ty = self.lookup_type(name)?;
                     Self::as_function(&ty).map(|f| f.params)
                 }
             }
             Path::Chain(receiver, PathSuffix::Dot((name, _)))
             | Path::Chain(receiver, PathSuffix::Colon((name, _))) => {
-                let recv = self.type_of_path(&receiver);
+                let recv = self.type_of_path(receiver);
                 if recv == Type::Unknown {
                     return None;
                 }
                 if let TypeKind::Object { .. } = &(recv).kind
-                    && let Some(m) = self.find_method(&recv, &name)
+                    && let Some(m) = self.find_method(&recv, name)
                 {
                     return Some(m.sig.params.clone());
                 }
-                let member = self.member_type(&recv, &name);
+                let member = self.member_type(&recv, name);
                 Self::as_function(&member).map(|f| f.params)
             }
             _ => None,
@@ -1290,7 +1290,7 @@ impl<'a> TypeCheckerCtx<'a> {
     /// strictness: strict means non-nil, relaxed means nilable.
     fn with_default_nilability(&self, ty: &Type) -> Type {
         if self.env.strict.nonnilable
-            || !matches!(ty.modifiers.nilability, None)
+            || !ty.modifiers.nilability.is_none()
             || matches!(ty.kind, TypeKind::Nil | TypeKind::Any | TypeKind::Never)
         {
             return ty.clone();
@@ -2391,7 +2391,7 @@ impl<'a> TypeCheckerCtx<'a> {
         };
         match &(c) {
             Constraint::IsNot(s, t) => {
-                let Some(p) = name(&s).cloned() else { return };
+                let Some(p) = name(s).cloned() else { return };
                 let declared = self.declared_type(&p).unwrap_or(Type::Any);
                 // excluding one literal at a time has to build on what was
                 // already excluded: `x ~= true and x ~= nil` is one value left,
@@ -2400,24 +2400,24 @@ impl<'a> TypeCheckerCtx<'a> {
                     .fact(&p)
                     .filter(|f| self.accepts(&declared, f))
                     .unwrap_or_else(|| declared.clone());
-                narrow(self, &p, without(&base, &t));
+                narrow(self, &p, without(&base, t));
             }
             Constraint::Is(s, t) | Constraint::Instance(s, t) => {
-                if let Some(p) = name(&s) {
+                if let Some(p) = name(s) {
                     narrow(self, p, t.clone());
                 }
             }
             // the subject is a sub type of what the constraint carries, so that
             // super type is what the flow can hold on to
             Constraint::Sub(s, t) => {
-                if let Some(p) = name(&s) {
+                if let Some(p) = name(s) {
                     narrow(self, p, t.clone());
                 }
             }
             // a member that is asked for picks out of a union the members that
             // have it, and a type that cannot have it is not inhabited at all
             Constraint::Has(s, t) => {
-                let Some(p) = name(&s).cloned() else { return };
+                let Some(p) = name(s).cloned() else { return };
                 let declared = self.declared_type(&p).unwrap_or(Type::Any);
                 let kept: Vec<Type> = match &declared {
                     DukaType {
@@ -2425,23 +2425,23 @@ impl<'a> TypeCheckerCtx<'a> {
                         ..
                     } => us
                         .iter()
-                        .filter(|m| has_member(m, &t, self.env.objects))
+                        .filter(|m| has_member(m, t, self.env.objects))
                         .cloned()
                         .collect(),
-                    other if has_member(other, &t, self.env.objects) => vec![other.clone()],
+                    other if has_member(other, t, self.env.objects) => vec![other.clone()],
                     _ => vec![],
                 };
                 narrow(self, &p, Type::from_union_kept(kept));
             }
             // nothing can be it, so nothing from here on is reached
             Constraint::Never(s) => {
-                if let Some(p) = name(&s) {
+                if let Some(p) = name(s) {
                     narrow(self, p, Type::Never);
                 }
             }
             Constraint::And(cs) => {
                 for c in cs {
-                    self.apply(&c);
+                    self.apply(c);
                 }
             }
             _ => {}
@@ -3314,7 +3314,7 @@ impl Visitor for SeedContextualParams<'_, '_> {
         let ctx = &mut *self.0;
         match &(node.0) {
             NodeKind::Define(names, exprs, _, _) => {
-                let (tys, _) = ctx.infer_expr_list(&exprs);
+                let (tys, _) = ctx.infer_expr_list(exprs);
 
                 for (idx, (((name, name_span), attrs, ty), _)) in names.iter().enumerate() {
                     if attributes::has_declare(attrs) {
@@ -3369,12 +3369,12 @@ impl Visitor for SeedContextualParams<'_, '_> {
                     if let Some(t) = self_ctx.clone() {
                         ctx.scopes.self_ctx_stack.push(Some(t));
                     }
-                    let sig = ctx.fn_type_ret(&body, &attrs, None);
+                    let sig = ctx.fn_type_ret(body, attrs, None);
                     if self_ctx.is_some() {
                         ctx.scopes.self_ctx_stack.pop();
                     }
                     ctx.seeds.seed_self.insert(
-                        body_span(&body),
+                        body_span(body),
                         (name.as_str().into(), *name_span, sig.clone()),
                     );
                     ctx.seeds.seed_sigs.insert(name.as_str().into(), sig);
@@ -3390,7 +3390,7 @@ impl Visitor for SeedContextualParams<'_, '_> {
                 }
             }
             NodeKind::Destructing(names, expr, _) => {
-                let value = ctx.infer_expr(&expr);
+                let value = ctx.infer_expr(expr);
                 let mut handled = false;
                 if let Destructuring::Variant(_, _, terms) = names
                     && let TypeKind::Enum {
@@ -3424,7 +3424,7 @@ impl Visitor for SeedContextualParams<'_, '_> {
                     }
                 }
                 if !handled {
-                    for bind in destructuring::bind(&names, &value) {
+                    for bind in destructuring::bind(names, &value) {
                         if let Bind::Named((name, _), Some(ty)) = bind {
                             ctx.seeds.seed_sigs.insert(name.as_str().into(), ty);
                         }
@@ -3708,7 +3708,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                     })
                     .collect();
 
-                let (tys, var_arg) = self.infer_expr_list(&exprs);
+                let (tys, var_arg) = self.infer_expr_list(exprs);
                 for (idx, (((name, span), attrs, ty), _)) in names.iter().enumerate() {
                     if attributes::has_declare(attrs) {
                         if exprs.get(idx).is_some() {
@@ -3825,13 +3825,13 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 }
             }
             NodeKind::Destructing(names, expr, _) => {
-                let value = self.infer_expr(&expr);
+                let value = self.infer_expr(expr);
                 if let Destructuring::Variant(path, ..) = names
                     && let TypeKind::Enum {
                         variant: Some(actual),
                         ..
                     } = &(value).kind
-                    && let Some(want) = path_last_name(&path)
+                    && let Some(want) = path_last_name(path)
                     && want != *actual
                 {
                     self.err(
@@ -3842,10 +3842,10 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         expr.1,
                     );
                 }
-                self.declare_destructured(&names, &value);
+                self.declare_destructured(names, &value);
             }
             NodeKind::Assign(targets, exprs) => {
-                let (tys, var_arg) = self.infer_expr_list(&exprs);
+                let (tys, var_arg) = self.infer_expr_list(exprs);
                 for (idx, target) in targets.iter().enumerate() {
                     let actual = if let Some(ty) = tys.get(idx) {
                         let cv = exprs.get(idx).and_then(const_value_of);
@@ -3947,7 +3947,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
             }
             NodeKind::Return(items, ..) => {
                 if self.returns.collect_mode {
-                    let (collected, _) = self.infer_expr_list(&items);
+                    let (collected, _) = self.infer_expr_list(items);
                     if let Some(buf) = self.returns.ret_collect.last_mut() {
                         buf.merge(&collected);
                     }
@@ -3956,7 +3956,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
 
                 // if ret.is_none() -> void
 
-                let (tys, var_arg_get) = self.infer_expr_list(&items);
+                let (tys, var_arg_get) = self.infer_expr_list(items);
                 if let Some((fixeds, var_arg)) = ret {
                     if tys.len() < fixeds.len() && var_arg_get.is_none() {
                         self.err(
@@ -4009,7 +4009,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 }
             }
             NodeKind::FunctionDecl(path, attrs, body, _) => {
-                if attributes::has_declare(&attrs)
+                if attributes::has_declare(attrs)
                     && let Some(r) = body.2.as_ref()
                 {
                     let declared = r.span;
@@ -4056,7 +4056,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         })
                         .collect::<Box<[_]>>();
 
-                    let ensure = Self::ensure_of(&body);
+                    let ensure = Self::ensure_of(body);
                     if !body.1.is_empty() || !body.3.is_empty() || ensure.is_some() {
                         self.tables.generic_fns.insert(
                             name.clone().into_boxed_str(),
@@ -4081,30 +4081,30 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         self.scopes.self_ctx_stack.push(Some(t));
                     }
                     let mut ty = match &body.2 {
-                        Some(_) => self.fn_type_ret(&body, &attrs, None),
+                        Some(_) => self.fn_type_ret(body, attrs, None),
                         None => {
                             let inferred =
                                 self.returns.inferred_returns.get(name.as_str()).cloned();
                             match inferred {
-                                Some(r) => self.fn_type_ret(&body, &attrs, Some(&r)),
-                                None => self.fn_type_ret(&body, &attrs, None),
+                                Some(r) => self.fn_type_ret(body, attrs, Some(&r)),
+                                None => self.fn_type_ret(body, attrs, None),
                             }
                         }
                     };
                     if self_ctx.is_some() {
                         self.scopes.self_ctx_stack.pop();
                     }
-                    self.merge_inferred_effects(&mut ty, body_span(&body));
+                    self.merge_inferred_effects(&mut ty, body_span(body));
                     self.scopes.facts.pop();
                     self.scopes.types.pop();
 
-                    if attributes::has_declare(&attrs) && !body.4.0.is_empty() {
+                    if attributes::has_declare(attrs) && !body.4.0.is_empty() {
                         self.err(
                             DukaSemanticError::DeclaredIsNotBuilt(name.as_str().into()),
-                            body_span(&body),
+                            body_span(body),
                         );
                     }
-                    self.declare(&name, *span, ty);
+                    self.declare(name, *span, ty);
                 }
                 // A reified parameter is available at runtime through a hidden
                 // parameter, whatever the function is -- a method or a variant
@@ -4136,17 +4136,17 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 }
             }
             NodeKind::Expr(expr) => {
-                self.infer_expr(&expr);
+                self.infer_expr(expr);
             }
             NodeKind::TypeAlias((name, span), ty) => {
                 if let Some(frame) = self.scopes.types.last_mut() {
                     frame.remove(name.0.0.as_str());
                 }
 
-                let resolved = self.resolve_type(&ty);
-                let display = self.resolve_userdata_display(&ty).unwrap_or_else(|| {
+                let resolved = self.resolve_type(ty);
+                let display = self.resolve_userdata_display(ty).unwrap_or_else(|| {
                     if resolved == Type::Any || resolved == Type::Function(None) {
-                        self.resolve_display(&ty)
+                        self.resolve_display(ty)
                             .unwrap_or_else(|| resolved.to_string())
                     } else {
                         resolved.to_string()
@@ -4232,7 +4232,7 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         return;
                     }
 
-                    self.infer_call(&path, *span, &args);
+                    self.infer_call(path, *span, args);
 
                     if !self.returns.collect_mode
                         && let Some((pad, types)) = self
@@ -4288,10 +4288,10 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                         _ => continue,
                     };
 
-                    let got = self.infer_expr(&val);
+                    let got = self.infer_expr(val);
                     let span = val.1;
-                    self.check_type_names(&ty);
-                    let declared = self.resolve_type(&ty);
+                    self.check_type_names(ty);
+                    let declared = self.resolve_type(ty);
                     if !declared.accepts(&got) {
                         self.err(
                             DukaSemanticError::TypeMismatchEqual(
@@ -4580,7 +4580,7 @@ impl TypeCheckerCtx<'_> {
         match kind {
             NodeKind::Literal(lit) => lit.type_of(),
             NodeKind::Do(block, _, label) => {
-                let mut tys = do_value(self, &block, label.as_ref().map(|n| n.0.as_str()));
+                let mut tys = do_value(self, block, label.as_ref().map(|n| n.0.as_str()));
                 match tys.len() {
                     0 => Type::Nil,
                     1 => tys.swap_remove(0),
@@ -4604,8 +4604,8 @@ impl TypeCheckerCtx<'_> {
                     for f in fields {
                         match f {
                             Field::NameValue(n, _, Some(ty)) => {
-                                self.check_type_names(&ty);
-                                let e = self.resolve_type(&ty);
+                                self.check_type_names(ty);
+                                let e = self.resolve_type(ty);
                                 vec.push((
                                     ConstValue::String(n.0.as_bytes().to_vec().into_boxed_slice()),
                                     Box::new(e),
@@ -4637,7 +4637,7 @@ impl TypeCheckerCtx<'_> {
                 Type::TypeTuple(elems, None)
             }
             NodeKind::Array(items) => {
-                let (elems, rest) = self.infer_expr_list(&items);
+                let (elems, rest) = self.infer_expr_list(items);
                 Type::TypeTuple(elems, rest)
             }
             NodeKind::Function(body, attrs) => {
@@ -4646,36 +4646,36 @@ impl TypeCheckerCtx<'_> {
                 let inferred = self
                     .returns
                     .inferred_closures
-                    .get(&body_span(&body))
+                    .get(&body_span(body))
                     .cloned();
-                let mut ft = self.fn_type_ret(&body, &attrs, inferred.as_ref());
+                let mut ft = self.fn_type_ret(body, attrs, inferred.as_ref());
                 if !matches!(ft.kind, TypeKind::Function(Some(_))) {
                     return Type::Any;
                 }
-                self.merge_inferred_effects(&mut ft, body_span(&body));
+                self.merge_inferred_effects(&mut ft, body_span(body));
                 ft
             }
-            NodeKind::Access(path) => self.infer_access(&path),
+            NodeKind::Access(path) => self.infer_access(path),
             // An `if` in expression position -- the shape a `match` desugars
             // into -- answers with what its branches hand back: each block's
             // trailing expression, joined.
-            NodeKind::If(if_) => self.infer_if_expr(&if_),
+            NodeKind::If(if_) => self.infer_if_expr(if_),
             NodeKind::Call(callee, args) => match &**callee {
-                Node(NodeKind::Access(path), span) => match self.infer_call(&path, *span, &args) {
+                Node(NodeKind::Access(path), span) => match self.infer_call(path, *span, args) {
                     Some((a, Some(_))) if a.is_empty() => Type::Any,
                     Some((v, _)) => v.into_iter().next().unwrap_or(Type::Nil),
                     None => Type::Never,
                 },
                 // a callee that is itself a call (`f()()`) is not a path, so it
                 // is asked what it evaluates to rather than what it names
-                _ => match self.infer_call(&Path::Expr(callee.clone()), callee.1, &args) {
+                _ => match self.infer_call(&Path::Expr(callee.clone()), callee.1, args) {
                     Some((a, Some(_))) if a.is_empty() => Type::Any,
                     Some((v, _)) => v.into_iter().next().unwrap_or(Type::Nil),
                     None => Type::Any,
                 },
             },
             NodeKind::Unary(e, op) => {
-                let ty = self.infer_expr(&e);
+                let ty = self.infer_expr(e);
                 match &(op) {
                     UnOp::Minus => {
                         if let Some(p) = ty.pattern()
@@ -4733,8 +4733,8 @@ impl TypeCheckerCtx<'_> {
             }
             NodeKind::Binary(a, b, op) => match &(op) {
                 BinOp::Concat => {
-                    let lt = self.infer_expr(&a);
-                    let rt = self.infer_expr(&b);
+                    let lt = self.infer_expr(a);
+                    let rt = self.infer_expr(b);
                     if matches!(lt.kind, TypeKind::Unknown) || matches!(rt.kind, TypeKind::Unknown)
                     {
                         return Type::Unknown;
@@ -4743,8 +4743,8 @@ impl TypeCheckerCtx<'_> {
                         .unwrap_or(Type::String)
                 }
                 BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::ShiftL | BinOp::ShiftR => {
-                    let lt = self.infer_expr(&a);
-                    let rt = self.infer_expr(&b);
+                    let lt = self.infer_expr(a);
+                    let rt = self.infer_expr(b);
                     match (&lt.kind, &rt.kind) {
                         (TypeKind::Int, TypeKind::Int) => Type::Int,
                         (TypeKind::Bool, TypeKind::Bool) => Type::Bool,
@@ -4756,7 +4756,7 @@ impl TypeCheckerCtx<'_> {
                         // a bit operator cannot read bits off `unknown`
                         (TypeKind::Unknown, _) | (_, TypeKind::Unknown) => Type::Unknown,
                         _ => self
-                            .meta_binary(&lt, &rt, binop_metamethod(&op).unwrap_or(""), span)
+                            .meta_binary(&lt, &rt, binop_metamethod(op).unwrap_or(""), span)
                             .unwrap_or(Type::Any),
                     }
                 }
@@ -4767,15 +4767,15 @@ impl TypeCheckerCtx<'_> {
                 | BinOp::IDivide
                 | BinOp::Mod
                 | BinOp::Pow => {
-                    let lt = self.infer_expr(&a);
-                    let rt = self.infer_expr(&b);
-                    let right_cv = const_value_of(&b);
-                    let left_cv = const_value_of(&a);
-                    self.numeric_binary(&op, &lt, &rt, b.1, left_cv.as_ref(), right_cv.as_ref())
+                    let lt = self.infer_expr(a);
+                    let rt = self.infer_expr(b);
+                    let right_cv = const_value_of(b);
+                    let left_cv = const_value_of(a);
+                    self.numeric_binary(op, &lt, &rt, b.1, left_cv.as_ref(), right_cv.as_ref())
                 }
                 BinOp::Pipeline(_) | BinOp::PipelineL => match op {
-                    BinOp::Pipeline(_) => self.infer_pipe_fold(&b, &a, &op),
-                    _ => self.infer_pipe_fold(&a, &b, &op),
+                    BinOp::Pipeline(_) => self.infer_pipe_fold(b, a, op),
+                    _ => self.infer_pipe_fold(a, b, op),
                 },
                 _ => Type::Bool,
             },
@@ -5865,10 +5865,10 @@ impl TypeCheckerCtx<'_> {
                     );
                     return Type::Any;
                 }
-                if let Some(unit) = left_unit {
-                    if !unit.is_empty() {
-                        labels.push(Label::Unit(unit));
-                    }
+                if let Some(unit) = left_unit
+                    && !unit.is_empty()
+                {
+                    labels.push(Label::Unit(unit));
                 }
                 labels.extend(left_nominal.into_iter().map(Label::Nominal));
             }
@@ -5941,8 +5941,8 @@ impl TypeCheckerCtx<'_> {
         };
         match &(self.member_type(mt.as_deref()?, name)).kind {
             TypeKind::Function(Some(ft)) => {
-                self.merge_fn_effect_set(&ft, span);
-                Some(Self::first_return(&ft))
+                self.merge_fn_effect_set(ft, span);
+                Some(Self::first_return(ft))
             }
             _ => None,
         }
@@ -6078,7 +6078,7 @@ impl TypeCheckerCtx<'_> {
                 for (key, value) in written {
                     match fields.iter_mut().find(|(k, _)| *k == *key) {
                         Some(slot) => {
-                            *slot.1 = self.merge_record(&slot.1, &value);
+                            *slot.1 = self.merge_record(&slot.1, value);
                         }
                         None => fields.push((key.clone(), value.clone())),
                     }
@@ -6302,7 +6302,7 @@ impl TypeCheckerCtx<'_> {
         let TypeKind::Param(name) = &(expected).kind else {
             return false;
         };
-        if !params.iter().any(|p| &**p == &**name) {
+        if !params.iter().any(|p| **p == **name) {
             return false;
         }
 
@@ -6316,13 +6316,13 @@ impl TypeCheckerCtx<'_> {
         for clause in where_clauses.iter() {
             match &(clause) {
                 WhereClause::Bound((n, _), bound, _) if n.as_str() == &**name => {
-                    let bound = self.resolve_type(&bound);
+                    let bound = self.resolve_type(bound);
                     if !mentions_param(&bound) && !self.accepts(&bound, actual) {
                         proved_false = true;
                     }
                 }
                 WhereClause::Require(expr, _)
-                    if type_param_of_expr(&expr).as_deref() == Some(name) =>
+                    if type_param_of_expr(expr).as_deref() == Some(name) =>
                 {
                     let (ty, _) = self.resolve_type_and_constraints(&TypeDesc::Expr(expr.clone()));
                     if matches!(
@@ -6365,7 +6365,7 @@ impl TypeCheckerCtx<'_> {
                     let Some(actual) = solution.bindings.get(name.as_str()) else {
                         continue;
                     };
-                    let bound = self.resolve_type(&bound);
+                    let bound = self.resolve_type(bound);
                     if mentions_param(&bound) {
                         continue;
                     }
@@ -6418,7 +6418,7 @@ impl TypeCheckerCtx<'_> {
                         break;
                     }
 
-                    if let Some(name) = Self::concept_name(&cond) {
+                    if let Some(name) = Self::concept_name(cond) {
                         held.push(name.to_owned().into_boxed_str());
                     }
 
@@ -6471,8 +6471,8 @@ impl TypeCheckerCtx<'_> {
                     }
                 }
                 WhereClause::Bind(names, value, _) => {
-                    let ty = self.resolve_type(&value);
-                    for bind in destructuring::bind(&names, &ty) {
+                    let ty = self.resolve_type(value);
+                    for bind in destructuring::bind(names, &ty) {
                         if let destructuring::Bind::Named(name, found) = bind {
                             self.scopes
                                 .types
@@ -6611,7 +6611,7 @@ impl TypeCheckerCtx<'_> {
                     // a type-level binding: the value is read here, with the
                     // call's variables solved, so `bind(R: Select(P, T))` sees
                     // the pattern the caller actually passed
-                    let ty = self.resolve_type(&Self::doc_type_desc(&ty, call_span));
+                    let ty = self.resolve_type(&Self::doc_type_desc(ty, call_span));
                     self.scopes
                         .types
                         .last_mut()
@@ -6883,7 +6883,7 @@ impl TypeCheckerCtx<'_> {
                     // `==` is a method when either side is table-shaped, and a
                     // metatable may say a table equals anything, so only a type
                     // that cannot hold one is read
-                    if !cannot_mask_equality(&self.declared_type(&name).unwrap_or(Type::Any)) {
+                    if !cannot_mask_equality(&self.declared_type(name).unwrap_or(Type::Any)) {
                         continue;
                     }
                     // `nil` is not a literal type here: the union of a nilable
@@ -6901,12 +6901,12 @@ impl TypeCheckerCtx<'_> {
                     });
                 }
                 Truth::Element(name, steps, value, is_equal) => {
-                    let declared = self.declared_type(&name).unwrap_or(Type::Any);
+                    let declared = self.declared_type(name).unwrap_or(Type::Any);
                     let current = self
-                        .fact(&name)
+                        .fact(name)
                         .filter(|f| self.accepts(&declared, f))
                         .unwrap_or(declared);
-                    if let Some(narrowed) = narrow_by_path(&current, &steps, &value, *is_equal)
+                    if let Some(narrowed) = narrow_by_path(&current, steps, value, *is_equal)
                         && narrowed != Type::Never
                         && narrowed != current
                     {
@@ -6917,7 +6917,7 @@ impl TypeCheckerCtx<'_> {
                     if !is_equal {
                         continue;
                     }
-                    let declared = self.declared_type(&name).unwrap_or(Type::Any);
+                    let declared = self.declared_type(name).unwrap_or(Type::Any);
                     if let TypeKind::Enum {
                         id,
                         name: en,
@@ -6939,9 +6939,9 @@ impl TypeCheckerCtx<'_> {
                     }
                 }
                 Truth::Typeof(name, steps, kind, is_equal) => {
-                    let declared = self.declared_type(&name).unwrap_or(Type::Any);
+                    let declared = self.declared_type(name).unwrap_or(Type::Any);
                     let current = self
-                        .fact(&name)
+                        .fact(name)
                         .filter(|f| self.accepts(&declared, f))
                         .unwrap_or(declared);
                     let narrowed = if steps.is_empty() {
@@ -6958,12 +6958,12 @@ impl TypeCheckerCtx<'_> {
                     }
                 }
                 Truth::Compare(name, cmp, value) => {
-                    let declared = self.declared_type(&name).unwrap_or(Type::Any);
+                    let declared = self.declared_type(name).unwrap_or(Type::Any);
                     let current = self
-                        .fact(&name)
+                        .fact(name)
                         .filter(|f| self.accepts(&declared, f))
                         .unwrap_or(declared);
-                    let narrowed = narrow_by_cmp(&current, *cmp, &value);
+                    let narrowed = narrow_by_cmp(&current, *cmp, value);
                     if narrowed != Type::Never && narrowed != current {
                         facts.push(Constraint::Is(Subject::Local(name.clone()), narrowed));
                     }
@@ -7234,12 +7234,8 @@ impl TypeCheckerCtx<'_> {
             .map(|p| {
                 TypeParam(
                     (p.name.0.to_string(), p.name.1),
-                    p.bound
-                        .as_ref()
-                        .map(|b| typeexpr::type_expr_to_type_desc(b)),
-                    p.default
-                        .as_ref()
-                        .map(|d| typeexpr::type_expr_to_type_desc(d)),
+                    p.bound.as_ref().map(typeexpr::type_expr_to_type_desc),
+                    p.default.as_ref().map(typeexpr::type_expr_to_type_desc),
                     TypeParamMode::from_type_var(p.mode),
                     TypeParamBehavior::from_type_var(p.behavior),
                 )
@@ -7484,7 +7480,7 @@ impl TypeCheckerCtx<'_> {
         let call_span = call_span.cover(path.get_span());
         match &(path) {
             Path::Base((name, span)) => {
-                let sig = self.lookup_type(&name)?;
+                let sig = self.lookup_type(name)?;
                 // a call through `unknown` cannot read a signature off it, and
                 // what comes back is unknown too rather than `any`
                 if sig == Type::Unknown {
@@ -7765,7 +7761,7 @@ impl TypeCheckerCtx<'_> {
             Path::Chain(receiver, PathSuffix::Colon((mname, mspan))) => {
                 let (mname, mspan) = (String::from(mname), *mspan);
                 self.member_call(
-                    &receiver,
+                    receiver,
                     &mname,
                     mspan,
                     call_span,
@@ -7780,7 +7776,7 @@ impl TypeCheckerCtx<'_> {
             Path::Chain(receiver, PathSuffix::Dot((name, name_span))) => {
                 let (name, name_span) = (String::from(name), *name_span);
                 if name == csugar::NEW_FUNC
-                    && let Some(obj) = self.receiver_object(&receiver)
+                    && let Some(obj) = self.receiver_object(receiver)
                     && self
                         .object_class(&obj)
                         .is_some_and(|c| c.type_params.is_empty())
@@ -7800,7 +7796,7 @@ impl TypeCheckerCtx<'_> {
                     return Some((vec![obj], None));
                 }
                 self.member_call(
-                    &receiver,
+                    receiver,
                     &name,
                     name_span,
                     call_span,
@@ -7813,16 +7809,16 @@ impl TypeCheckerCtx<'_> {
             }
 
             Path::Expr(callee) => {
-                let TypeKind::Function(Some(ft)) = &(self.infer_expr(&callee)).kind else {
+                let TypeKind::Function(Some(ft)) = &(self.infer_expr(callee)).kind else {
                     return None;
                 };
-                self.merge_callee_fn_effects(&ft, callee.1);
-                self.check_call_arity(&ft, arg_types.len(), args_var_arg.is_some(), call_span);
+                self.merge_callee_fn_effects(ft, callee.1);
+                self.check_call_arity(ft, arg_types.len(), args_var_arg.is_some(), call_span);
                 // A signature that declares variables is solved for at the call
                 // site, wherever it came from -- including a function reached
                 // through a value rather than by name.
                 if let Some(multi) = self.solve_signature(
-                    &ft,
+                    ft,
                     &arg_types,
                     args_var_arg.as_deref(),
                     args,
@@ -8089,11 +8085,11 @@ fn type_param_of_expr(expr: &Expr) -> Option<Box<str>> {
 
 fn type_desc_first_param(td: &TypeDesc) -> Option<&str> {
     match &(td) {
-        TypeDesc::Named(name, _) => Some(&name),
+        TypeDesc::Named(name, _) => Some(name),
         TypeDesc::Pure(DukaType {
             kind: TypeKind::Param(name),
             ..
-        }) => Some(&name),
+        }) => Some(name),
         _ => None,
     }
 }
@@ -8116,7 +8112,7 @@ fn type_expr_names_type_param(expr: &Expr, params: &[Box<str>]) -> bool {
             if let NodeKind::Access(path) = &expr.0
                 && let Path::Base((name, _)) = &**path
             {
-                self.1 |= self.0.iter().any(|p| &**p == &**name);
+                self.1 |= self.0.iter().any(|p| **p == **name);
             }
         }
     }
@@ -10212,7 +10208,7 @@ fn write_pos(t: &Type, key: &ConstValue, new: &Type) -> Option<Type> {
             Some(ty)
         }
         (TypeKind::Recursive(inner), _) => {
-            let mut ty = Type::Rec(write_pos(&inner, key, new)?);
+            let mut ty = Type::Rec(write_pos(inner, key, new)?);
             ty.modifiers = t.modifiers.clone();
             Some(ty)
         }

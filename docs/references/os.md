@@ -21,6 +21,8 @@ Flags: `@feature(platform)`
 
 [clock](#clock)
 
+[sleep](#sleep)
+
 [time](#time)
 
 [date](#date)
@@ -33,7 +35,7 @@ Flags: `@feature(platform)`
 
 > Run a process with command, depends on platform
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
@@ -58,7 +60,7 @@ Flags: `@returns(result)`
 
 > Terminates program with exit code (default = 0)
 
-Flags: `@returns(exit)`
+Flags: `@returns(exit), @effects(control, diverge)`
 
 #### Params
 
@@ -72,7 +74,7 @@ Flags: `@returns(exit)`
 
 > Removes a file or an **empty** directory from the filesystem
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
@@ -94,7 +96,7 @@ Flags: `@returns(result)`
 
 > Renames a file or directory to a new name, replacing the original file if `name` already exists
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
@@ -117,6 +119,8 @@ Flags: `@returns(result)`
 
 > Fetches the environment variable `name` from the current process
 
+Flags: `@effects(external)`
+
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
@@ -137,6 +141,8 @@ Flags: `@returns(result)`
 
 > Get seconds from this program's start time, returns nil if not available
 
+Flags: `@effects(nondet)`
+
 #### Returns
 
 `float | nil`<br/>
@@ -145,11 +151,27 @@ Flags: `@returns(result)`
 | :--- | :--- |
 | 0 | `float | nil` |
 
+<a id="sleep"></a>
+
+### `sleep(ms: int)`
+
+> Suspend the current coroutine for `ms` milliseconds, then resume
+
+Flags: `@effects(external)`
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `ms` | `int` | *false* | *false* | *required* | - |
+
 <a id="time"></a>
 
 ### `time() -> int`
 
 > Get current timestamp from the UNIX epoch, throws if system time is before epoch
+
+Flags: `@effects(nondet)`
 
 #### Returns
 
@@ -164,6 +186,8 @@ Flags: `@returns(result)`
 ### `date() -> DateTime`
 
 > Get formatted current date string, throws if system time is before epoch
+
+Flags: `@effects(nondet)`
 
 #### Returns
 

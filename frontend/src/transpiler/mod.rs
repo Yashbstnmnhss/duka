@@ -115,7 +115,7 @@ impl DebugTranspiler {
                             st.emit(&format!(": {ty}"));
                         }
                         if dv.is_some() {
-                            st.emit(&format!("= <expr>"));
+                            st.emit("= <expr>");
                         }
                     }
                     // a rest parameter's annotation is a type; types are not emitted

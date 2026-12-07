@@ -11,7 +11,19 @@ Flags: `@feature(type-context)`
 
 [Patterns](./type-context-patterns.md)
 
+[Effects](./type-context-effects.md)
+
+[Nominals](./type-context-nominals.md)
+
+[Units](./type-context-units.md)
+
+[Concepts](./type-context-concepts.md)
+
 ## Contents
+
+[provide](#provide)
+
+[fail](#fail)
 
 [Error](#error)
 
@@ -25,13 +37,15 @@ Flags: `@feature(type-context)`
 
 [Elem](#elem)
 
+[Keys](#keys)
+
 [IsIterable](#isiterable)
 
 [IsSubType](#issubtype)
 
 [NonNil](#nonnil)
 
-[Super](#super)
+[Abstract](#abstract)
 
 [In](#in)
 
@@ -40,6 +54,8 @@ Flags: `@feature(type-context)`
 [HasRetVarArg](#hasretvararg)
 
 [BuildFunction](#buildfunction)
+
+[Curry](#curry)
 
 [Exclude](#exclude)
 
@@ -77,309 +93,297 @@ Flags: `@feature(type-context)`
 
 [IsTuple](#istuple)
 
-[provide](#provide)
-
 [Not](#not)
 
 [IsLoosely](#isloosely)
 
-[WithBrand](#withbrand)
+[Mutable](#mutable)
+
+[Readonly](#readonly)
+
+[ShallowReadonly](#shallowreadonly)
 
 [GetMetatable](#getmetatable)
 
-[ParseUnit](#parseunit)
-
-[WithUnit](#withunit)
-
-[MulUnit](#mulunit)
-
-[DivUnit](#divunit)
-
-[PowUnit](#powunit)
-
-[SameUnit](#sameunit)
-
-[UnitOf](#unitof)
-
-[Sqrt](#sqrt)
-
 [WithMetatable](#withmetatable)
+
+[KindOf](#kindof)
+
+[Bang](#bang)
 
 ## Members
 
+<a id="provide"></a>
+
+### type function `provide`(what: type)
+
+> Hand a type back while keeping the constraints its evaluation contributed
+
+Flags: `@keywordish()`
+
+<a id="fail"></a>
+
+### type function `fail`(reason: type)
+
+> Fail a concept goal with a reason
+
+Flags: `@keywordish()`
+
 <a id="error"></a>
 
-### type function `Error`(type)
+### type function `Error`(A: type)
 
 > Throw an error with a message
 
 <a id="assert"></a>
 
-### type function `Assert`(type, type)
+### type function `Assert`(A: type, B: type)
 
 > If A isn't true, throws an error with message B
 
 <a id="stringify"></a>
 
-### type function `Stringify`(type)
+### type function `Stringify`(T: type)
 
 > Stringify a type
 
 <a id="union"></a>
 
-### type function `Union`(type)
+### type function `Union`(A: type)
 
 > Pack types from type array into a union type
 
 <a id="unpack"></a>
 
-### type function `Unpack`(type)
+### type function `Unpack`(A: type)
 
 > Unpack a union type
 
 <a id="elem"></a>
 
-### type function `Elem`(type)
+### type function `Elem`(A: type)
 
 > The element type of an array, table or tuple type
 
+<a id="keys"></a>
+
+### type function `Keys`(A: type)
+
+> The keys of a record or table type as literal types
+
 <a id="isiterable"></a>
 
-### type function `IsIterable`(type)
+### type function `IsIterable`(A: type)
 
 > Whether A is an iterable type value
 
 <a id="issubtype"></a>
 
-### type function `IsSubType`(type, type)
+### type function `IsSubType`(A: type, B: type)
 
 > Whether B is a sub type of A
 
 <a id="nonnil"></a>
 
-### type function `NonNil`(type)
+### type function `NonNil`(T: type)
 
 > A type with nil taken out of it
 
-<a id="super"></a>
+<a id="abstract"></a>
 
-### type function `Super`(type)
+### type function `Abstract`(T: type)
 
 > Get the super type of a type value in type context
 
 <a id="in"></a>
 
-### type function `In`(type, type)
+### type function `In`(A: type, B: type)
 
 > Whether A is in B
 
 <a id="hasvararg"></a>
 
-### type function `HasVarArg`(type)
+### type function `HasVarArg`(F: function)
 
 > Whether the function type has var-arg parameter
 
 <a id="hasretvararg"></a>
 
-### type function `HasRetVarArg`(type)
+### type function `HasRetVarArg`(F: function)
 
 > Whether the function type has var-arg returns
 
 <a id="buildfunction"></a>
 
-### type function `BuildFunction`(type, type, type, type)
+### type function `BuildFunction`(args: type, var_arg: const bool, rets: type, var_ret: const bool)
 
 > Build a function type
 
+<a id="curry"></a>
+
+### type function `Curry`(F: function, Bound: type)
+
+> Bind the leading parameters of F, leaving a function over the rest
+
 <a id="exclude"></a>
 
-### type function `Exclude`(type, type)
+### type function `Exclude`(A: type, B: type)
 
 > Remove B in union or type array A
 
 <a id="endswith"></a>
 
-### type function `EndsWith`(type, type)
+### type function `EndsWith`(A: const string, B: const string)
 
 > Return true if literal string type A ends with B
 
 <a id="startswith"></a>
 
-### type function `StartsWith`(type, type)
+### type function `StartsWith`(A: const string, B: const string)
 
 > Return true if literal string type A starts with B
 
 <a id="remove"></a>
 
-### type function `Remove`(type, type)
+### type function `Remove`(A: type, B: type)
 
 > Remove an element in type tuple or type table by its index or key
 
 <a id="appendhead"></a>
 
-### type function `AppendHead`(type, type)
+### type function `AppendHead`(A: type, B: type)
 
 > Insert new element to the head of a type tuple or type table
 
 <a id="append"></a>
 
-### type function `Append`(type, type)
+### type function `Append`(A: type, B: type)
 
 > Append new element to type tuple or type table
 
 <a id="slice"></a>
 
-### type function `Slice`(type, type)
+### type function `Slice`(A: type, B: type)
 
 > Slice string literal type A with start index B and optional end index C
 
 <a id="split"></a>
 
-### type function `Split`(type, type)
+### type function `Split`(A: type, B: type)
 
 > Split string literal type A by separator string literal type B
 
 <a id="uppercase"></a>
 
-### type function `Uppercase`(type)
+### type function `Uppercase`(T: const string)
 
 > Convert a string literal type into uppercase
 
 <a id="capitalize"></a>
 
-### type function `Capitalize`(type)
+### type function `Capitalize`(T: const string)
 
 > Capitalize a string literal type
 
 <a id="uncapitalize"></a>
 
-### type function `Uncapitalize`(type)
+### type function `Uncapitalize`(T: const string)
 
 > Uncapitalize a string literal type
 
 <a id="lowercase"></a>
 
-### type function `Lowercase`(type)
+### type function `Lowercase`(T: const string)
 
 > Convert a string literal type into lowercase
 
 <a id="regex"></a>
 
-### type function `Regex`(type, type)
+### type function `Regex`(A: const string, B: const string)
 
 > Search a RegEx pattern in a string literal type
 
 <a id="notin"></a>
 
-### type function `NotIn`(type, type)
+### type function `NotIn`(A: type, B: type)
 
 > Whether A is a member of union, tuple or record B
 
 <a id="has"></a>
 
-### type function `Has`(type, type)
+### type function `Has`(A: type, B: type)
 
 > Narrow A when A has a member called B
 
 <a id="any"></a>
 
-### type function `Any`(type, type)
+### type function `Any`(A: type, B: type)
 
 > A if it answers, otherwise B -- one of the two, whichever answers
 
 <a id="all"></a>
 
-### type function `All`(type, type)
+### type function `All`(A: type, B: type)
 
 > Narrow A when both answer -- either side may be the one that narrowed
 
 <a id="istuple"></a>
 
-### type function `IsTuple`(type)
+### type function `IsTuple`(A: type)
 
 > Whether given type is a type tuple
 
-<a id="provide"></a>
-
-### type function `provide`(type)
-
-> Hand a type back while keeping the constraints its evaluation contributed
-
 <a id="not"></a>
 
-### type function `Not`(type, type)
+### type function `Not`(A: type, C: type)
 
 > Narrow A when C does not answer -- impossible once C does
 
 <a id="isloosely"></a>
 
-### type function `IsLoosely`(type)
+### type function `IsLoosely`(A: type)
 
 > Whether the given type tuple is checking types loosely (etc [bool, string, ...] returns true)
 
-<a id="withbrand"></a>
+<a id="mutable"></a>
 
-### type function `WithBrand`(type, type)
+### type function `Mutable`(A: type)
 
-> Give T the nominal label NAME, `int ::len::`
+> Mark a non-readonly type
+
+<a id="readonly"></a>
+
+### type function `Readonly`(A: type)
+
+> Create a deep readonly type
+
+<a id="shallowreadonly"></a>
+
+### type function `ShallowReadonly`(A: type)
+
+> Create a shallow readonly type
 
 <a id="getmetatable"></a>
 
-### type function `GetMetatable`(type)
+### type function `GetMetatable`(A: type)
 
 > Get metatable type
 
-<a id="parseunit"></a>
-
-### type function `ParseUnit`(type)
-
-> Parse unit text into its normalized exponent table
-
-<a id="withunit"></a>
-
-### type function `WithUnit`(type, type)
-
-> Give a number the unit a unit name stands for
-
-<a id="mulunit"></a>
-
-### type function `MulUnit`(type, type)
-
-> The unit A·B
-
-<a id="divunit"></a>
-
-### type function `DivUnit`(type, type)
-
-> The unit A/B
-
-<a id="powunit"></a>
-
-### type function `PowUnit`(type, type)
-
-> The unit A^n, n a whole constant
-
-<a id="sameunit"></a>
-
-### type function `SameUnit`(type)
-
-> The one unit a pack of numbers shares, on their widened type
-
-<a id="unitof"></a>
-
-### type function `UnitOf`(type, type)
-
-> The unit T carries, worn by B
-
-<a id="sqrt"></a>
-
-### type function `Sqrt`(type)
-
-> The square root of T, halving its exponents
-
 <a id="withmetatable"></a>
 
-### type function `WithMetatable`(type, type)
+### type function `WithMetatable`(A: type, B: type)
 
 > Attach metatable MT to T, or take it off when MT is nil
+
+<a id="kindof"></a>
+
+### type function `KindOf`(A: type)
+
+> Get the kind of given type
+
+<a id="bang"></a>
+
+### type function `Bang`(A: type)
+
+> View a table type as a Bang userdata carrying it as its metatable
 

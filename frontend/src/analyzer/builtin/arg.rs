@@ -21,7 +21,7 @@ pub fn get_str(bytes: &[u8]) -> Result<&str, String> {
 pub fn string_arg(value: &TypeValue) -> Result<String, String> {
     match &(value.to_type()).kind {
         TypeKind::Literal(ConstValue::String(bytes)) => {
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
+            Ok(String::from_utf8_lossy(bytes).into_owned())
         }
         other => Err(format!("expected a string literal, got {other}")),
     }

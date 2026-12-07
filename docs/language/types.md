@@ -1,5 +1,6 @@
 # Types
 
+- [unknown](#unknown)
 - [coroutine](#coroutine)
 - [never](#never)
 - [integer](#integer)
@@ -10,6 +11,12 @@
 - [table](#table)
 - [array](#array)
 - [any](#any)
+
+## Unknown
+
+<a id="unknown"></a>
+
+Accepts all but not be accepted
 
 ## Coroutine
 

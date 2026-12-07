@@ -11,9 +11,9 @@ use duka_backend::codegen::DefaultGenerator;
 use duka_backend::codegen::binary::{DukaBinary, Dump, Load};
 use duka_backend::optimizer::{OptimizeData, TypeEvidence};
 use duka_backend::value::DukaProto;
+use duka_frontend::analyzer::AdaptedData;
 use duka_frontend::analyzer::modules::{DukaSource, ModuleBuildCache};
 use duka_frontend::analyzer::postadapter::TypePostAdapter;
-use duka_frontend::analyzer::{AdaptedData, CheckerData};
 use duka_frontend::analyzer::{
     Adapter, AnalyzerData, BasicAnalyzer, ScopeAnalyzer, TypeBuiltinsContext, TypeChecker,
     build_module_types, build_module_types_cached, modules::DukaSourceProvider,

@@ -7,7 +7,13 @@
 
 [as](#as)
 
+[is](#is)
+
 [as_const](#as_const)
+
+[reify](#reify)
+
+[bang](#bang)
 
 [select](#select)
 
@@ -59,7 +65,7 @@
 
 > Forces the type of a value. The type argument says what it is, and nothing checks that it is right
 
-Flags: `@inline(fake), @keywordish()`
+Flags: `@inline(pseudo), @keywordish()`
 
 #### Params
 
@@ -82,13 +88,41 @@ Flags: `@inline(fake), @keywordish()`
 as.<any>(1)
 ```
 
+<a id="is"></a>
+
+### `is(who: any) -> bool`
+
+> Check the type of a value.
+
+Flags: `@inline(rewritten), @keywordish()`
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `who` | `any` | *false* | *false* | *required* | - |
+
+#### Returns
+
+`bool`<br/>
+
+| Index | Type |
+| :--- | :--- |
+| 0 | `bool` |
+
+#### Example
+
+```lua
+is.<Type>(abc)
+```
+
 <a id="as_const"></a>
 
 ### `as_const(who: T) -> T`
 
 > Keeps a constant at its most precise type: `as_const(1)` is `1`, not `int`. An argument that is not a constant answers whatever it already was
 
-Flags: `@inline(fake), @keywordish()`
+Flags: `@inline(pseudo), @keywordish()`
 
 #### Params
 
@@ -108,6 +142,57 @@ Flags: `@inline(fake), @keywordish()`
 
 ```lua
 local n: 1 = as_const(1)
+```
+
+<a id="reify"></a>
+
+### `reify() -> Abstract(T)`
+
+> Reify a type in type into value-context
+
+Flags: `@inline(rewritten), @keywordish(), @feature(reify-type)`
+
+#### Returns
+
+`Abstract(T)`<br/>
+
+| Index | Type |
+| :--- | :--- |
+| 0 | `Abstract(T)` |
+
+#### Example
+
+```lua
+type Num = 1
+local b = reify.<Num>()
+```
+
+<a id="bang"></a>
+
+### `bang(who: T) -> Bang(T)`
+
+> View a table as a Bang userdata whose metatable is that table's shape
+
+Flags: `@inline(pseudo), @keywordish(), @feature(bang-fn)`
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `who` | `T` | *false* | *false* | *required* | - |
+
+#### Returns
+
+`Bang(T)`<br/>
+
+| Index | Type |
+| :--- | :--- |
+| 0 | `Bang(T)` |
+
+#### Example
+
+```lua
+local Result = bang { __bind = f, __return = g }
 ```
 
 <a id="select"></a>
@@ -167,6 +252,8 @@ Flags: `@returns(module), @keywordish()`
 ### `print(...args: any)`
 
 > Prints to standard output
+
+Flags: `@effects(external)`
 
 #### Params
 
@@ -265,7 +352,7 @@ Flags: `@keywordish()`
 
 > Assertion
 
-Flags: `@keywordish()`
+Flags: `@keywordish(), @effects(throw)`
 
 #### Params
 
@@ -280,7 +367,7 @@ Flags: `@keywordish()`
 
 > Raise an error
 
-Flags: `@returns(exit)`
+Flags: `@returns(exit), @effects(throw)`
 
 #### Params
 
@@ -314,6 +401,8 @@ Flags: `@returns(exit)`
 
 > Unwrap a result
 
+Flags: `@effects(throw)`
+
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
@@ -333,6 +422,8 @@ Flags: `@returns(exit)`
 ### `expect(val: T, msg: string = Got nil value) -> T`
 
 > Expect a non-nil value
+
+Flags: `@effects(throw)`
 
 #### Params
 
@@ -374,6 +465,8 @@ Flags: `@returns(exit)`
 ### `set_metatable(val: T, metatable: V) -> WithMetatable(T, V)`
 
 > Set metatable
+
+Flags: `@effects(mutable)`
 
 #### Params
 
@@ -491,7 +584,7 @@ Flags: `@returns(result), @keywordish()`
 
 <a id="curry"></a>
 
-### `curry(f: function, ...args: any) -> any`
+### `curry(f: F, ...args: Bound) -> Curry(F, Bound)`
 
 > Bind arguments to a function partially
 
@@ -499,16 +592,16 @@ Flags: `@returns(result), @keywordish()`
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `f` | `function` | *false* | *false* | *required* | - |
-| `...args` | `any` | *true* | *false* | - | - |
+| `f` | `F` | *false* | *false* | *required* | - |
+| `...args` | `Bound` | *true* | *false* | - | - |
 
 #### Returns
 
-`any`<br/>
+`Curry(F, Bound)`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| 0 | `any` |
+| 0 | `Curry(F, Bound)` |
 
 <a id="result"></a>
 

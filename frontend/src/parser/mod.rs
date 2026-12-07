@@ -4957,7 +4957,7 @@ impl Parser<Token> {
             else {
                 unreachable!("`named` said so")
             };
-            let name = String::from_utf8_lossy(&name).into_owned();
+            let name = String::from_utf8_lossy(name).into_owned();
             let base = path_of(base, span);
             let path = Path::Chain(
                 Box::new(Path::Chain(Box::new(base), PathSuffix::Dot((name, span)))),

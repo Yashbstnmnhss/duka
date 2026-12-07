@@ -93,7 +93,7 @@
 
 <a id="push"></a>
 
-### `push(arr: array<T>, val: T)`
+### `push(arr: mutable array<T>, val: T)`
 
 > Push a value into array
 
@@ -101,12 +101,12 @@
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `arr` | `array<T>` | *false* | *false* | *required* | - |
+| `arr` | `mutable array<T>` | *false* | *false* | *required* | - |
 | `val` | `T` | *false* | *false* | *required* | - |
 
 <a id="pop"></a>
 
-### `pop(arr: array<T>) -> T`
+### `pop(arr: mutable array<T>) -> T`
 
 > Pop a value from array
 
@@ -114,7 +114,7 @@
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `arr` | `array<T>` | *false* | *false* | *required* | - |
+| `arr` | `mutable array<T>` | *false* | *false* | *required* | - |
 
 #### Returns
 
@@ -126,7 +126,7 @@
 
 <a id="insert"></a>
 
-### `insert(arr: array<T>, index: int, value: T) -> array<T>`
+### `insert(arr: mutable array<T>, index: int, value: T) -> array<T>`
 
 > Insert value at given index in array
 
@@ -134,7 +134,7 @@
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `arr` | `array<T>` | *false* | *false* | *required* | - |
+| `arr` | `mutable array<T>` | *false* | *false* | *required* | - |
 | `index` | `int` | *false* | *false* | *required* | - |
 | `value` | `T` | *false* | *false* | *required* | - |
 
@@ -148,7 +148,7 @@
 
 <a id="remove"></a>
 
-### `remove(arr: array<T>, index: int) -> array<T>`
+### `remove(arr: mutable array<T>, index: int) -> array<T>`
 
 > Remove target value at given index in array
 
@@ -156,7 +156,7 @@
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `arr` | `array<T>` | *false* | *false* | *required* | - |
+| `arr` | `mutable array<T>` | *false* | *false* | *required* | - |
 | `index` | `int` | *false* | *false* | *required* | - |
 
 #### Returns
@@ -210,7 +210,7 @@
 
 <a id="sort"></a>
 
-### `sort(arr: array<T>, cmp: fn(T, T) -> int | nil = nil) -> array<T>`
+### `sort(arr: mutable array<T>, cmp: fn(T, T) -> int | nil = nil) -> array<T>`
 
 > Sort array
 
@@ -218,7 +218,7 @@
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `arr` | `array<T>` | *false* | *false* | *required* | - |
+| `arr` | `mutable array<T>` | *false* | *false* | *required* | - |
 | `cmp` | `fn(T, T) -> int | nil` | *false* | *true* | `nil` | This function should return an integer, for `< 0` represents less, `> 0` represents greater and `= 0` represents equal (and other situations) |
 
 #### Returns

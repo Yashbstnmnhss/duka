@@ -125,7 +125,7 @@ impl<'a> TypeNativeApi<'a> {
 
                 e.params
                     .iter()
-                    .any(|p| p.name().is_some_and(|n| &n.0 == name))
+                    .any(|p| p.name().is_some_and(|n| n.0 == name))
                     || e.variants.iter().any(|v| &*v.name == name)
             }
             TypeKind::Object { id, module, .. } => {
@@ -363,7 +363,7 @@ duka_builtin_type_def! {
                 TypeKind::Tuple(items, rest) => items
                     .iter()
                     .cloned()
-                    .chain(rest.as_deref().map(|t| t.clone()))
+                    .chain(rest.as_deref().cloned())
                     .reduce(|a, b| a | b)
                     .unwrap_or(Type::Any),
                 // an iterator's yields are not a part of its type here
@@ -501,7 +501,7 @@ duka_builtin_type_def! {
         fn Curry(v: Box<[TypeValue]>) -> TypeResult {
             let f = v[0].to_type();
             let bound = v[1].to_type();
-            let TypeKind::Function(Some(ft)) = &((f)).kind else {
+            let TypeKind::Function(Some(ft)) = &(f).kind else {
                 return plain(tv!(Type::Any));
             };
             let n = match &(bound).kind {
@@ -537,7 +537,7 @@ duka_builtin_type_def! {
                         return plain(tv!(Type::from_union_kept(kept)))
                     },
                     tvp!(TypeKind::Tuple(types, _)) if types.contains(t) => {
-                        let kept: Vec<Type> = types.into_iter().filter(|i| *i != t).cloned().collect();
+                        let kept: Vec<Type> = types.iter().filter(|i| *i != t).cloned().collect();
                         return plain(tv!(Type::from_tuple_kept(kept)))
                     },
                     _ => ()
@@ -550,8 +550,8 @@ duka_builtin_type_def! {
         fn EndsWith(v: Box<[TypeValue]>) -> TypeResult {
             plain(tv!(
                 if let Some(TypeKind::Literal(ConstValue::String(tar))) = v[0].as_type().map(|t| &t.kind) && let Some(TypeKind::Literal(ConstValue::String(end))) = v[1].as_type().map(|t| &t.kind) {
-                    let tar = get_str(&tar)?;
-                    let end = get_str(&end)?;
+                    let tar = get_str(tar)?;
+                    let end = get_str(end)?;
                     Type::Literal(ConstValue::Bool(tar.ends_with(end)))
                 } else {
                     Type::Literal(ConstValue::Bool(false))
@@ -563,8 +563,8 @@ duka_builtin_type_def! {
         fn StartsWith(v: Box<[TypeValue]>) -> TypeResult {
             plain(tv!(
                 if let Some(TypeKind::Literal(ConstValue::String(tar))) = v[0].as_type().map(|t| &t.kind) && let Some(TypeKind::Literal(ConstValue::String(start))) = v[1].as_type().map(|t| &t.kind) {
-                    let tar = get_str(&tar)?;
-                    let start = get_str(&start)?;
+                    let tar = get_str(tar)?;
+                    let start = get_str(start)?;
                     Type::Literal(ConstValue::Bool(tar.starts_with(start)))
                 } else {
                     Type::Literal(ConstValue::Bool(false))
@@ -583,7 +583,7 @@ duka_builtin_type_def! {
                     // leaves no element is reported rather than removed
                     let at = usize::try_from(idx)
                         .ok()
-                        .or_else(|| (t.len() as i64).checked_add(idx as i64).and_then(|i| usize::try_from(i).ok()))
+                        .or_else(|| (t.len() as i64).checked_add(idx).and_then(|i| usize::try_from(i).ok()))
                         .filter(|&at| at < t.len());
                     let Some(at) = at else {
                         return Err(format!(
@@ -649,7 +649,7 @@ duka_builtin_type_def! {
             plain(tv!(
                 if let Some(TypeKind::Literal(ConstValue::String(tar))) = v[0].as_type().map(|t| &t.kind) && let Some(TypeKind::Literal(ConstValue::Int(start))) = v[1].as_type().map(|t| &t.kind) {
                     let start = *start as usize;
-                    let tar = get_str(&tar)?;
+                    let tar = get_str(tar)?;
                     Type::Literal(ConstValue::String(if let Some(TypeKind::Ext(crate::analyzer::typevalue::TypeLeaf::Final(::duka_shared::dtype::DukaType { kind: TypeKind::Literal(ConstValue::Int(end)), .. }))) = v.get(2).map(|t| &t.kind) {
                         let end = *end as usize;
                         &tar[start..end]
@@ -666,8 +666,8 @@ duka_builtin_type_def! {
         fn Split(v: Box<[TypeValue]>) -> TypeResult {
             plain(tv!(
                 if let Some(TypeKind::Literal(ConstValue::String(tar))) = v[0].as_type().map(|t| &t.kind) && let Some(TypeKind::Literal(ConstValue::String(sep))) = v[1].as_type().map(|t| &t.kind) {
-                    let tar = get_str(&tar)?;
-                    let sep = get_str(&sep)?;
+                    let tar = get_str(tar)?;
+                    let sep = get_str(sep)?;
                     Type::TypeTuple(
                         tar.split(sep).map(|i| Type::Literal(ConstValue::String(i.as_bytes().into()))).collect(),
                         None,
@@ -736,8 +736,8 @@ duka_builtin_type_def! {
             let first = v.next().expect("Checked");
             let second = v.next().expect("Checked");
             if let TypeKind::Literal(ConstValue::String(pat)) = &(first.to_type()).kind && let TypeKind::Literal(ConstValue::String(who)) = &(second.to_type()).kind {
-                let pat = get_str(&pat)?;
-                let who2 = get_str(&who)?;
+                let pat = get_str(pat)?;
+                let who2 = get_str(who)?;
                 let mac = regex::Runner::new(&regex::compile(pat).map_err(|e| e.to_string())?).search(who2, 0);
                 plain(tv!(Type::TypeTuple(
                     mac.map(|v| v.captures.into_iter().map(|i| Type::Literal(ConstValue::String(who[i.0..i.1].into()))).collect()).unwrap_or_default(),
@@ -776,15 +776,15 @@ duka_builtin_type_def! {
             let mut v = v.into_iter();
             let first = v.next().expect("Checked").to_type();
             let second = v.next().expect("Checked").to_type();
-            let TypeKind::Literal(ConstValue::String(name)) = &((second)).kind else {
+            let TypeKind::Literal(ConstValue::String(name)) = &(second).kind else {
                 return plain(tv!(Type::Any));
             };
-            let name = get_str(&name)?;
+            let name = get_str(name)?;
             // A class names its members by id rather than by what it declares,
             // so the question is answered off the class table when the type is
             // one; everything else is answered by the type itself.
             let value = if matches!( &(first).kind, TypeKind::Object { .. } | TypeKind::Union(_) | TypeKind::Recursive(_)) {
-                if __env.has_member(&first, &name) {
+                if __env.has_member(&first, name) {
                     first
                 } else {
                     Type::Never
@@ -951,7 +951,7 @@ duka_builtin_type_def! {
                         .into_boxed_slice()
                 } else {
                     match &(v[0].to_type()).kind {
-                        TypeKind::Literal(cv) => Kind::LiteralType(cv.type_of().into()),
+                        TypeKind::Literal(cv) => Kind::LiteralType(cv.type_of()),
                         ty => Kind::OfType(DukaType::new(ty.clone()))
                     }.simple_name_of().into_bytes().into_boxed_slice()
                 })

@@ -298,7 +298,7 @@ fn range_pred(lo: Option<&Type>, hi: Option<&Type>, inclusive: bool) -> Pred {
 fn string_of(t: Option<&Type>) -> Box<str> {
     match t.map(|t| &t.kind) {
         Some(TypeKind::Literal(ConstValue::String(s))) => {
-            String::from_utf8_lossy(&s).into_owned().into()
+            String::from_utf8_lossy(s).into_owned().into()
         }
         _ => Box::from(""),
     }
@@ -678,7 +678,7 @@ impl<'a> EvalCtx<'a> {
     pub(crate) fn eval_type_assign(&mut self, fn_name: &str, path: &Path, expr: &Expr, span: Span) {
         match &(path) {
             Path::Base((key, _)) => {
-                let Some(idx) = self.find_frame(&key) else {
+                let Some(idx) = self.find_frame(key) else {
                     self.err(fn_name, format!("unknown type local '{key}'"), span);
                     return;
                 };
@@ -720,7 +720,7 @@ impl<'a> EvalCtx<'a> {
                             Path::Expr(_) => None,
                         }
                     }
-                    collect(&base, &suffix)
+                    collect(base, suffix)
                 };
                 let Some((root_key, suffixes)) = root_key else {
                     self.err(
@@ -758,7 +758,7 @@ impl<'a> EvalCtx<'a> {
                         }
                         PathSuffix::Index(idx_expr) => {
                             let idx_tv: TypeValue =
-                                self.eval_expr_to_type(fn_name, &idx_expr, span).into();
+                                self.eval_expr_to_type(fn_name, idx_expr, span).into();
                             match &(cur).kind {
                                 TypeKind::Record(items, _) => {
                                     if items.is_empty() {
@@ -859,7 +859,7 @@ impl<'a> EvalCtx<'a> {
                             TypeKind::Record(items, mt) => {
                                 let mut items_vec = items.clone();
                                 let idx_tv: TypeValue =
-                                    self.eval_expr_to_type(fn_name, &idx_expr, span).into();
+                                    self.eval_expr_to_type(fn_name, idx_expr, span).into();
                                 let s = match &(idx_tv).kind {
                                     tvp!(TypeKind::Literal(ConstValue::String(s))) => {
                                         ConstValue::String(s.clone())
@@ -877,7 +877,7 @@ impl<'a> EvalCtx<'a> {
                             TypeKind::Tuple(items, rest) => {
                                 let mut items_vec: Vec<Type> = items.to_vec();
                                 let idx_tv: TypeValue =
-                                    self.eval_expr_to_type(fn_name, &idx_expr, span).into();
+                                    self.eval_expr_to_type(fn_name, idx_expr, span).into();
                                 if let tvp!(TypeKind::Literal(ConstValue::Int(i))) = &(idx_tv).kind
                                 {
                                     let i = *i as usize;
@@ -1279,17 +1279,17 @@ impl<'a> EvalCtx<'a> {
             // a general type-level expression, evaluated by this same
             // evaluator rather than by a second one
             TypeDesc::Expr(expr) => {
-                if let Some(offender) = TypeLevelGate::first_offender(&expr) {
+                if let Some(offender) = TypeLevelGate::first_offender(expr) {
                     self.diag(DukaSemanticError::TypePositionUnsupported, offender);
                     return tv!(Type::Any);
                 }
-                self.eval_expr_to_type("annotation", &expr, expr.1).into()
+                self.eval_expr_to_type("annotation", expr, expr.1).into()
             }
             // A standalone pattern is a bare predicate userdata. `&` later
             // attaches it to a base type and materializes `Type::Pattern`.
-            TypeDesc::Pattern(pred, _) => pred_value(self.build_pred(&pred)),
+            TypeDesc::Pattern(pred, _) => pred_value(self.build_pred(pred)),
             // `...Ts` read on its own is the pack that was collected into it
-            TypeDesc::Splice(inner, _) => self.eval_type(&inner),
+            TypeDesc::Splice(inner, _) => self.eval_type(inner),
             // `Self` was answered above, before the hook: reaching here means
             // the match was asked for an arm rather than the evaluator.
             TypeDesc::SelfType(_) => tv!(Type::Unknown),
@@ -1310,7 +1310,7 @@ impl<'a> EvalCtx<'a> {
             }
             TypeDesc::ConstLitKind(bound, _) => {
                 if let Some(bound) = bound {
-                    let _ = self.eval_type(&bound);
+                    let _ = self.eval_type(bound);
                 }
                 tv!(Type::Any)
             }
@@ -1325,7 +1325,7 @@ impl<'a> EvalCtx<'a> {
                         let _ = self.eval_type(t);
                     }
                 }
-                let name = anon_closure_name(&params, &body, &self.frames);
+                let name = anon_closure_name(params, body, &self.frames);
                 closure!(Box::new(TypeClosure::duka(
                     &name,
                     params.clone(),
@@ -1334,17 +1334,17 @@ impl<'a> EvalCtx<'a> {
                 )))
             }
             TypeDesc::NonNil(inner) => {
-                let v = self.eval_type(&inner);
+                let v = self.eval_type(inner);
                 let t = self.to_type(&v);
                 tv!(t.nonnilable())
             }
             TypeDesc::Nilable(inner) => {
-                let v = self.eval_type(&inner);
+                let v = self.eval_type(inner);
                 let t = self.to_type(&v);
                 tv!(t.nilable())
             }
             TypeDesc::Rec(inner) => {
-                let v = self.eval_type(&inner);
+                let v = self.eval_type(inner);
                 let t = self.to_type(&v);
                 tv!(Type::Rec(t))
             }
@@ -1425,7 +1425,7 @@ impl<'a> EvalCtx<'a> {
                         // value each, which is what a middle splice has always
                         // been.
                         TypeDesc::Splice(inner, _) => {
-                            let v = self.eval_type(&inner);
+                            let v = self.eval_type(inner);
                             let spread = self.to_type(&v);
                             match &(spread).kind {
                                 TypeKind::Tuple(list, inner_rest) => {
@@ -1483,7 +1483,7 @@ impl<'a> EvalCtx<'a> {
             }
             TypeDesc::Generic(name, args, _) => {
                 let args: Box<[TypeValue]> = args.iter().map(|a| self.eval_type(a)).collect();
-                if let Some(sym) = self.viewer.lookup_anywhere(&name)
+                if let Some(sym) = self.viewer.lookup_anywhere(name)
                     && let SymbolType::ObjectClass(id) = sym.symbol_type.clone()
                     && let Some(o) = self.objects.get(id)
                 {
@@ -1547,7 +1547,7 @@ impl<'a> EvalCtx<'a> {
                         let field = ConstValue::String(name.local().as_bytes().to_vec().into());
                         match &(table).kind {
                             TypeKind::Record(fields, _) => fields
-                                .into_iter()
+                                .iter()
                                 .find(|(fk, _)| *fk == field)
                                 .map(|(_, v)| (**v).clone()),
                             _ => None,
@@ -1570,18 +1570,18 @@ impl<'a> EvalCtx<'a> {
                 }
             }
             TypeDesc::Named(name, span) => {
-                if let Some(t) = self.lookup_frame(&name) {
+                if let Some(t) = self.lookup_frame(name) {
                     return t;
                 }
                 if let Some(symbol) = self
                     .viewer
-                    .lookup_type(&name)
-                    .or_else(|| self.viewer.lookup_anywhere(&name))
+                    .lookup_type(name)
+                    .or_else(|| self.viewer.lookup_anywhere(name))
                 {
                     match &(symbol.symbol_type.clone()) {
                         SymbolType::TypeAlias(id) => match self.aliases.get(*id) {
                             Some((name, tv)) if self.alias_depth < 32 => {
-                                if self.expanding_aliases.contains(&id) {
+                                if self.expanding_aliases.contains(id) {
                                     // the definition is still being expanded:
                                     // this reference is the cycle itself
                                     self.diag(
@@ -1630,7 +1630,7 @@ impl<'a> EvalCtx<'a> {
                         SymbolType::TypeFunction(id) => {
                             if let Some(fn_def) = self.type_fns.get(*id) {
                                 closure!(Box::new(TypeClosure::duka(
-                                    &name,
+                                    name,
                                     fn_def.params.clone(),
                                     fn_def.body.clone(),
                                     vec![],
@@ -1640,7 +1640,7 @@ impl<'a> EvalCtx<'a> {
                             }
                         }
                         SymbolType::InlineTypeFunction(id) => {
-                            self.inline_value(&name, *id).unwrap_or_default()
+                            self.inline_value(name, *id).unwrap_or_default()
                         }
                         SymbolType::TypeBuiltin => match self.type_values.get(name.as_ref()) {
                             Some(v) => v.clone(),
@@ -1981,7 +1981,7 @@ impl<'a> EvalCtx<'a> {
                 .clone();
             return match &(res).kind {
                 taggedp! { ty, .. } => tagged(*(*ty).clone(), idx),
-                tvp!(ty) => tagged(lift(&ty), idx),
+                tvp!(ty) => tagged(lift(ty), idx),
                 _ => tv!(Type::Any),
             };
         }
@@ -2262,8 +2262,8 @@ impl<'a> EvalCtx<'a> {
                 Kind::Shape(*shape, args)
             }
             TypeDesc::ConstLitKind(bound, _) => Kind::LiteralType(match bound {
-                Some(b) => self.eval_type(b).to_type().into(),
-                None => Type::Any.into(),
+                Some(b) => self.eval_type(b).to_type(),
+                None => Type::Any,
             }),
             TypeDesc::Union(members) => {
                 Kind::Either(members.iter().map(|m| self.eval_kind_kctx(m)).collect())
@@ -2296,7 +2296,7 @@ impl<'a> EvalCtx<'a> {
                             }
                             _ => Type::Any,
                         });
-                        vec![Kind::OfType(ty.into())]
+                        vec![Kind::OfType(ty)]
                     });
                 Kind::TypeFn(Some(Box::new(duka_shared::dtype::FunctionKind {
                     params: param_kinds,
@@ -2540,10 +2540,10 @@ impl<'a> EvalCtx<'a> {
                         None
                     })
                 }
-                NodeKind::If(if_stmt) => self.eval_if(fn_name, &if_stmt),
-                NodeKind::Match(m) => self.eval_match(fn_name, &m),
+                NodeKind::If(if_stmt) => self.eval_if(fn_name, if_stmt),
+                NodeKind::Match(m) => self.eval_match(fn_name, m),
                 NodeKind::TypeAlias((key, span), ty) => {
-                    let ty = self.eval_type(&ty);
+                    let ty = self.eval_type(ty);
                     let Some(frame) = self.frames.last_mut() else {
                         self.err(fn_name, "no scope to declare a type alias", *span);
                         return Return::None;
@@ -2585,7 +2585,7 @@ impl<'a> EvalCtx<'a> {
                 }
                 NodeKind::While(cond, body, ..) => {
                     let mut iters = 0;
-                    while self.eval_cond(fn_name, &cond) {
+                    while self.eval_cond(fn_name, cond) {
                         iters += 1;
                         if iters > MAX_ITERS {
                             self.err(
@@ -2595,7 +2595,7 @@ impl<'a> EvalCtx<'a> {
                             );
                             return Return::None;
                         }
-                        match self.eval_block(fn_name, &body) {
+                        match self.eval_block(fn_name, body) {
                             Return::Break(_) => break,
                             Return::Value(v) => return Return::Value(v),
                             Return::Continue => continue,
@@ -2606,10 +2606,10 @@ impl<'a> EvalCtx<'a> {
                     Return::None
                 }
                 NodeKind::ForNumeric(path, start, limit, step, body, ..) => {
-                    let start_t = self.eval_expr_to_type(fn_name, &start, start.1).into();
-                    let limit_t = self.eval_expr_to_type(fn_name, &limit, limit.1).into();
+                    let start_t = self.eval_expr_to_type(fn_name, start, start.1).into();
+                    let limit_t = self.eval_expr_to_type(fn_name, limit, limit.1).into();
                     let step_t = match step {
-                        Some(s) => self.eval_expr_to_type(fn_name, &s, s.1).into(),
+                        Some(s) => self.eval_expr_to_type(fn_name, s, s.1).into(),
                         None => tv!(Type::Literal(ConstValue::Int(1))),
                     };
                     let (Some(mut i), Some(stop), Some(inc)) = (
@@ -2647,7 +2647,7 @@ impl<'a> EvalCtx<'a> {
                             key.clone().into_boxed_str(),
                             (tv!(Type::Literal(num_cv(i))), false),
                         )]));
-                        let res = self.eval_block(fn_name, &body);
+                        let res = self.eval_block(fn_name, body);
                         self.frames.pop();
                         match res {
                             Return::Break(_) => break,
@@ -2681,7 +2681,7 @@ impl<'a> EvalCtx<'a> {
                                         val.clone().into_boxed_str(),
                                         (tv!(t.clone()), false),
                                     )]));
-                                    let res = self.eval_block(fn_name, &body);
+                                    let res = self.eval_block(fn_name, body);
                                     self.frames.pop();
                                     match res {
                                         Return::Break(_) => break,
@@ -2693,7 +2693,7 @@ impl<'a> EvalCtx<'a> {
                                 }
                             }
                             [Path::Base((key, _)), Path::Base((val, _))] => {
-                                for (i, t) in tuple.into_iter().enumerate() {
+                                for (i, t) in tuple.iter().enumerate() {
                                     self.frames.push(HashMap::from([
                                         (
                                             key.clone().into_boxed_str(),
@@ -2704,7 +2704,7 @@ impl<'a> EvalCtx<'a> {
                                         ),
                                         (val.clone().into_boxed_str(), (tv!(t.clone()), false)),
                                     ]));
-                                    let res = self.eval_block(fn_name, &body);
+                                    let res = self.eval_block(fn_name, body);
                                     self.frames.pop();
                                     match res {
                                         Return::Break(_) => break,
@@ -2749,7 +2749,7 @@ impl<'a> EvalCtx<'a> {
                                             (
                                                 i.name.clone(),
                                                 tv!(Type::Function(Some(resolve_self_in_sig(
-                                                    &i.sig, &ty
+                                                    &i.sig, ty
                                                 )))),
                                             )
                                         }))
@@ -2768,7 +2768,7 @@ impl<'a> EvalCtx<'a> {
                                             ),
                                             (val.clone().into_boxed_str(), (v, false)),
                                         ]));
-                                        let res = self.eval_block(fn_name, &body);
+                                        let res = self.eval_block(fn_name, body);
                                         self.frames.pop();
                                         match res {
                                             Return::Break(_) => break,
@@ -2791,7 +2791,7 @@ impl<'a> EvalCtx<'a> {
                         }
                         tvp!(TypeKind::Record(properties, _)) => match paths.iter().as_slice() {
                             [Path::Base((key, _)), Path::Base((val, _))] => {
-                                for (k, v) in properties.into_iter() {
+                                for (k, v) in properties.iter() {
                                     self.frames.push(HashMap::from([
                                         (
                                             key.clone().into_boxed_str(),
@@ -2799,7 +2799,7 @@ impl<'a> EvalCtx<'a> {
                                         ),
                                         (val.clone().into_boxed_str(), (tv!((**v).clone()), false)),
                                     ]));
-                                    let res = self.eval_block(fn_name, &body);
+                                    let res = self.eval_block(fn_name, body);
                                     self.frames.pop();
                                     match res {
                                         Return::Break(_) => break,
@@ -2828,7 +2828,7 @@ impl<'a> EvalCtx<'a> {
                 }
                 NodeKind::Do(blk, ..) => {
                     self.frames.push(HashMap::new());
-                    let res = self.eval_block(fn_name, &blk);
+                    let res = self.eval_block(fn_name, blk);
                     self.frames.pop();
                     if matches!(res, Return::Break(_)) {
                         Return::None // 拦截
@@ -2848,7 +2848,7 @@ impl<'a> EvalCtx<'a> {
                         })
                         .collect();
                     let callee_tv: TypeValue =
-                        self.eval_expr_to_type(fn_name, &callee, stmt.1).into();
+                        self.eval_expr_to_type(fn_name, callee, stmt.1).into();
                     if let closurep!(c) = &(callee_tv.without_tag()).kind {
                         self.arg_marks = Some(arg_marks.into_boxed_slice());
                         let _ = self.apply_closure(c, tv_args, stmt.1);
@@ -2856,7 +2856,7 @@ impl<'a> EvalCtx<'a> {
                     Return::None
                 }
                 NodeKind::Expr(expr) => {
-                    if let ExprReturn::Return(v) = self.eval_expr_to_type(fn_name, &expr, stmt.1) {
+                    if let ExprReturn::Return(v) = self.eval_expr_to_type(fn_name, expr, stmt.1) {
                         return Return::Value(v);
                     }
                     Return::None
@@ -2976,14 +2976,14 @@ impl<'a> EvalCtx<'a> {
                 // type is exactly the literal. Reading it as equality dropped
                 // the clause -- and the type it returns -- from every `match`
                 // on a widened subject.
-                let pattern = TypeValue::from(self.eval_expr_to_type(fn_name, &expr, expr.1));
+                let pattern = TypeValue::from(self.eval_expr_to_type(fn_name, expr, expr.1));
                 overlaps(&pattern.to_type(), &target.to_type())
             }
             PatternTerm::Bind((key, _), ty) => {
                 let current = target.to_type();
                 let bound = match ty {
                     Some(desc) => {
-                        let want = self.eval_type(&desc).to_type();
+                        let want = self.eval_type(desc).to_type();
                         // a bind that promises a type the subject cannot have
                         // cannot be reached
                         if !overlaps(&want, &current) {
@@ -3071,7 +3071,7 @@ impl<'a> EvalCtx<'a> {
                 }
             },
             PatternTerm::Type((name, _), args) => {
-                self.match_type_ctor(fn_name, &name, &args, target, bindings, span)
+                self.match_type_ctor(fn_name, name, args, target, bindings, span)
             }
             PatternTerm::Array(items) => {
                 let tvp!(TypeKind::Tuple(types, _)) = &(target).kind else {
@@ -3329,9 +3329,9 @@ impl<'a> EvalCtx<'a> {
                     .iter()
                     .find(|(k, _)| matches!(k, ConstValue::String(s) if &**s == who.as_bytes()))
                     .and_then(|(_, m)| self.closure_of_value(m).map(|v| *v)),
-                _ => return None,
+                _ => None,
             },
-            _ => return None,
+            _ => None,
         }
     }
 
@@ -3522,13 +3522,13 @@ impl<'a> EvalCtx<'a> {
                 .find_frame("...")
                 .and_then(|idx| self.frames[idx].get("...").map(|(v, _)| v.clone()))
                 .unwrap_or_else(|| tv!(Type::TypeTuple(vec![], None))),
-            NodeKind::If(ifb) => match self.eval_if(fn_name, &ifb) {
+            NodeKind::If(ifb) => match self.eval_if(fn_name, ifb) {
                 Return::Value(v) => v,
                 Return::Tail(name, args, span) => self.call_type_fn(&name, args, span),
                 _ => tv!(Type::Never),
             },
             NodeKind::Unary(who, op) => {
-                let ty: TypeValue = self.eval_expr_to_type(fn_name, &who, caller_span).into();
+                let ty: TypeValue = self.eval_expr_to_type(fn_name, who, caller_span).into();
                 // A pattern (like unit) has its own unary algebra for `not`.
                 if let TypeKind::Ext(TypeLeaf::UserData(d)) = &(ty.untag()).kind
                     && let Some(v) = d.payload.unary(op.clone())
@@ -3564,7 +3564,7 @@ impl<'a> EvalCtx<'a> {
                     _ => self.unsupported(fn_name, caller_span),
                 }
             }
-            NodeKind::Do(bl, ..) => match self.eval_block(fn_name, &bl) {
+            NodeKind::Do(bl, ..) => match self.eval_block(fn_name, bl) {
                 Return::Value(v) => return ExprReturn::Return(v),
                 Return::Tail(name, args, span) => {
                     return ExprReturn::Return(self.call_type_fn(&name, args, span));
@@ -3585,7 +3585,7 @@ impl<'a> EvalCtx<'a> {
             },
             NodeKind::Empty => tv!(Type::Never),
             // function closures are here
-            NodeKind::TypeLit(ty) => self.eval_type(&ty),
+            NodeKind::TypeLit(ty) => self.eval_type(ty),
             NodeKind::Literal(cv) => tv!(Type::Literal(cv.clone())),
             NodeKind::Access(path) => self
                 .eval_path_to_type(fn_name, path.as_ref(), caller_span)
@@ -3608,7 +3608,7 @@ impl<'a> EvalCtx<'a> {
                     _ => {
                         // A callee that is not a path can still evaluate to a
                         // closure: `Make()(x)` where Make returns a type fn.
-                        let value = self.eval_expr_to_type(fn_name, &callee, caller_span);
+                        let value = self.eval_expr_to_type(fn_name, callee, caller_span);
                         if let ExprReturn::Value(v) = value
                             && let Some(c) = self.closure_of_value(&v)
                         {
@@ -3710,13 +3710,13 @@ impl<'a> EvalCtx<'a> {
             // that succeeded reads the same whether it produced `true` or
             // `false` itself.
             NodeKind::Binary(a, b, op @ (BinOp::And | BinOp::Or)) => {
-                let raw_left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
+                let raw_left: TypeValue = self.eval_expr_to_type(fn_name, a, a.1).into();
                 // A standalone pattern is userdata and composes through its
                 // binary protocol; only then is the right side needed before
                 // truthiness decides. Everything else short circuits, so the
                 // side that is not needed is never evaluated.
                 if let UserBinary::Done(v) =
-                    self.user_binary_left(fn_name, &raw_left, &b, op.clone(), caller_span)
+                    self.user_binary_left(fn_name, &raw_left, b, op.clone(), caller_span)
                 {
                     return ExprReturn::Value(v);
                 }
@@ -3734,22 +3734,22 @@ impl<'a> EvalCtx<'a> {
                         _ => true,
                     },))));
                 }
-                let right: TypeValue = self.eval_expr_to_type(fn_name, &b, b.1).into();
+                let right: TypeValue = self.eval_expr_to_type(fn_name, b, b.1).into();
                 tv!(Type::Literal(ConstValue::Bool(Self::truth(&right))))
             }
             // `xor` reads both sides by definition, so it cannot short circuit.
             NodeKind::Binary(a, b, BinOp::Xor) => {
                 // `xor` reads both sides by definition, so a userdata operand
                 // may compose before truthiness is compared.
-                let left: TypeValue = self.eval_expr_to_type(fn_name, &a, a.1).into();
-                let preset =
-                    match self.user_binary_left(fn_name, &left, &b, BinOp::Xor, caller_span) {
-                        UserBinary::Done(v) => return ExprReturn::Value(v),
-                        UserBinary::Continue(rhs) => rhs,
-                    };
+                let left: TypeValue = self.eval_expr_to_type(fn_name, a, a.1).into();
+                let preset = match self.user_binary_left(fn_name, &left, b, BinOp::Xor, caller_span)
+                {
+                    UserBinary::Done(v) => return ExprReturn::Value(v),
+                    UserBinary::Continue(rhs) => rhs,
+                };
                 let right: TypeValue = match preset {
                     Some(v) => v,
-                    None => self.eval_expr_to_type(fn_name, &b, b.1).into(),
+                    None => self.eval_expr_to_type(fn_name, b, b.1).into(),
                 };
                 if let Some(v) = self.user_binary_right(&left, &right, BinOp::Xor, caller_span) {
                     return ExprReturn::Value(v);
@@ -3760,26 +3760,26 @@ impl<'a> EvalCtx<'a> {
             }
 
             NodeKind::Binary(a, b, BinOp::Equal) => {
-                let ta = TypeValue::from(self.eval_expr_to_type(fn_name, &a, a.1)).without_tag();
-                let tb = TypeValue::from(self.eval_expr_to_type(fn_name, &b, b.1)).without_tag();
+                let ta = TypeValue::from(self.eval_expr_to_type(fn_name, a, a.1)).without_tag();
+                let tb = TypeValue::from(self.eval_expr_to_type(fn_name, b, b.1)).without_tag();
                 tv!(Type::Literal(ConstValue::Bool(ta == tb)))
             }
             NodeKind::Binary(a, b, BinOp::NotEqual) => {
-                let ta = TypeValue::from(self.eval_expr_to_type(fn_name, &a, a.1)).without_tag();
-                let tb = TypeValue::from(self.eval_expr_to_type(fn_name, &b, b.1)).without_tag();
+                let ta = TypeValue::from(self.eval_expr_to_type(fn_name, a, a.1)).without_tag();
+                let tb = TypeValue::from(self.eval_expr_to_type(fn_name, b, b.1)).without_tag();
                 tv!(Type::Literal(ConstValue::Bool(ta != tb)))
             }
             NodeKind::Binary(a, b, op) => {
                 let left =
-                    TypeValue::from(self.eval_expr_to_type(fn_name, &a, caller_span)).without_tag();
-                let preset =
-                    match self.user_binary_left(fn_name, &left, &b, op.clone(), caller_span) {
-                        UserBinary::Done(v) => return ExprReturn::Value(v),
-                        UserBinary::Continue(rhs) => rhs,
-                    };
+                    TypeValue::from(self.eval_expr_to_type(fn_name, a, caller_span)).without_tag();
+                let preset = match self.user_binary_left(fn_name, &left, b, op.clone(), caller_span)
+                {
+                    UserBinary::Done(v) => return ExprReturn::Value(v),
+                    UserBinary::Continue(rhs) => rhs,
+                };
                 let right = match preset {
                     Some(v) => v,
-                    None => TypeValue::from(self.eval_expr_to_type(fn_name, &b, caller_span))
+                    None => TypeValue::from(self.eval_expr_to_type(fn_name, b, caller_span))
                         .without_tag(),
                 };
 
@@ -3912,7 +3912,7 @@ impl<'a> EvalCtx<'a> {
                     }
                 }))
             }
-            NodeKind::Match(m) => match self.eval_match(fn_name, &m) {
+            NodeKind::Match(m) => match self.eval_match(fn_name, m) {
                 Return::Value(v) => v,
                 Return::Tail(name, args, span) => self.call_type_fn(&name, args, span),
                 _ => {
@@ -4020,11 +4020,11 @@ impl<'a> EvalCtx<'a> {
         loop {
             match &(path) {
                 Path::Base((key, _)) => {
-                    if let Some(t) = self.lookup_frame(&key) {
+                    if let Some(t) = self.lookup_frame(key) {
                         base_type = t;
                         break;
                     }
-                    if let Some(t) = Type::from_keyword(&key) {
+                    if let Some(t) = Type::from_keyword(key) {
                         if suffixes.is_empty() {
                             return Some(tv!(t));
                         } else {
@@ -4039,7 +4039,7 @@ impl<'a> EvalCtx<'a> {
                     // The type namespace, not the value one. A name resolved here is being read
                     // as a type, and what the type context starts with is read
                     // from the same table a local is.
-                    base_type = match self.viewer.lookup_type(&key) {
+                    base_type = match self.viewer.lookup_type(key) {
                         Some(symbol) => match symbol.symbol_type.clone() {
                             SymbolType::TypeAlias(id) => {
                                 if let Some((_, tv)) = self.aliases.get(id) {
@@ -4067,7 +4067,7 @@ impl<'a> EvalCtx<'a> {
                             SymbolType::TypeFunction(id) => {
                                 if let Some(fn_def) = self.type_fns.get(id) {
                                     closure!(Box::new(TypeClosure::duka(
-                                        &key,
+                                        key,
                                         fn_def.params.clone(),
                                         fn_def.body.clone(),
                                         vec![],
@@ -4078,7 +4078,7 @@ impl<'a> EvalCtx<'a> {
                                 }
                             }
                             SymbolType::InlineTypeFunction(id) => {
-                                self.inline_value(&key, id).unwrap_or_default()
+                                self.inline_value(key, id).unwrap_or_default()
                             }
                             _ => {
                                 self.err(fn_name, format!("'{key}' is not a type"), span);
@@ -4107,12 +4107,12 @@ impl<'a> EvalCtx<'a> {
                     if let Some(module) = self.module_of_path(path) {
                         base_type = self.module_table(module, span);
                     } else {
-                        base_type = self.eval_expr_to_type(fn_name, &expr, span).into();
+                        base_type = self.eval_expr_to_type(fn_name, expr, span).into();
                     }
                     break;
                 }
                 Path::Chain(next, suffix) => {
-                    path = &next;
+                    path = next;
                     suffixes.push(suffix);
                     continue;
                 }
@@ -4149,7 +4149,7 @@ impl<'a> EvalCtx<'a> {
                     };
                 }
                 PathSuffix::Index(expr) => {
-                    let member: TypeValue = self.eval_expr_to_type(fn_name, &expr, span).into();
+                    let member: TypeValue = self.eval_expr_to_type(fn_name, expr, span).into();
                     let Some(v) = self.eval_type_access(fn_name, base_type, member, span) else {
                         self.err(fn_name, "unknown index", span);
                         return None;
@@ -4165,7 +4165,7 @@ impl<'a> EvalCtx<'a> {
         if let Some(args) = call_args
             && let closurep!(c) = &(base_type).kind
         {
-            return Some(self.apply_closure(&c, args.to_vec().into(), span));
+            return Some(self.apply_closure(c, args.to_vec().into(), span));
         }
 
         Some(base_type)

@@ -290,12 +290,12 @@ pub fn make_fn_decl(body: &crate::parser::ast::FuncBody) -> Option<Box<FnDecl>> 
                 name: (name.clone().into_boxed_str(), *span),
                 bound: bound
                     .as_ref()
-                    .map(|b| type_desc_to_type_expr(b))
+                    .map(type_desc_to_type_expr)
                     .transpose()
                     .ok()?,
                 default: default
                     .as_ref()
-                    .map(|d| type_desc_to_type_expr(d))
+                    .map(type_desc_to_type_expr)
                     .transpose()
                     .ok()?,
                 mode: mode.type_var(),

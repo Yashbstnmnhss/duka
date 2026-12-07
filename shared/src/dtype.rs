@@ -192,12 +192,9 @@ impl TypeModifiers {
             .cloned()
     }
     pub fn push_mark(&mut self, mark: TypeMark) {
-        match &mark {
-            TypeMark::Label(Label::Unit(_)) => {
-                self.marks
-                    .retain(|existing| !matches!(existing, TypeMark::Label(Label::Unit(_))));
-            }
-            _ => {}
+        if let TypeMark::Label(Label::Unit(_)) = &mark {
+            self.marks
+                .retain(|existing| !matches!(existing, TypeMark::Label(Label::Unit(_))));
         }
         if !self.marks.contains(&mark) {
             self.marks.push(mark);
@@ -505,7 +502,7 @@ impl<L> Kind<L> {
                     .join(", ")
             ),
             Self::OfType(t) => format!("type {}", t.kind.name()),
-            Self::TypeFn(_) => format!("type fn"),
+            Self::TypeFn(_) => "type fn".to_string(),
         }
     }
 }
@@ -853,7 +850,7 @@ pub fn to_vars(t: &Type, names: &[&str]) -> Type {
         TypeKind::Param(name) => names
             .iter()
             .position(|n| *n == &**name)
-            .map(|index| Type::Var(index).into()),
+            .map(|index| Type::Var(index)),
         _ => None,
     })
 }

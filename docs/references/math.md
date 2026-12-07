@@ -91,7 +91,7 @@
 
 <a id="clamp"></a>
 
-### `clamp(x: T, lo: T, hi: T) -> UnitOf(T, float)`
+### `clamp(x: T, lo: T, hi: T) -> Units.Of(T, float)`
 
 > Clamp a number into [lo, hi]
 
@@ -105,11 +105,11 @@
 
 #### Returns
 
-`UnitOf(T, float)`<br/>
+`Units.Of(T, float)`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| 0 | `UnitOf(T, float)` |
+| 0 | `Units.Of(T, float)` |
 
 <a id="modf"></a>
 
@@ -159,6 +159,8 @@
 
 > Random float in [lo, hi)
 
+Flags: `@effects(nondet)`
+
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
@@ -180,6 +182,8 @@
 
 > Random integer in [lo, hi)
 
+Flags: `@effects(nondet)`
+
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
@@ -197,7 +201,7 @@
 
 <a id="max"></a>
 
-### `max(...vals: T) -> SameUnit(T)`
+### `max(...vals: T) -> Units.Keep(T)`
 
 > Calculate the maximum value in given values (or table/array)
 
@@ -209,15 +213,15 @@
 
 #### Returns
 
-`SameUnit(T)`<br/>
+`Units.Keep(T)`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| 0 | `SameUnit(T)` |
+| 0 | `Units.Keep(T)` |
 
 <a id="min"></a>
 
-### `min(...vals: T) -> SameUnit(T)`
+### `min(...vals: T) -> Units.Keep(T)`
 
 > Calculate the minimum value in given values (or table/array)
 
@@ -229,15 +233,15 @@
 
 #### Returns
 
-`SameUnit(T)`<br/>
+`Units.Keep(T)`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| 0 | `SameUnit(T)` |
+| 0 | `Units.Keep(T)` |
 
 <a id="sum"></a>
 
-### `sum(...vals: T) -> SameUnit(T)`
+### `sum(...vals: T) -> Units.Keep(T)`
 
 > Calculate sum for given values (or table/array)
 
@@ -249,11 +253,11 @@
 
 #### Returns
 
-`SameUnit(T)`<br/>
+`Units.Keep(T)`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| 0 | `SameUnit(T)` |
+| 0 | `Units.Keep(T)` |
 
 <a id="abs"></a>
 
@@ -277,7 +281,7 @@
 
 <a id="round"></a>
 
-### `round(val: T) -> UnitOf(T, int)`
+### `round(val: T) -> Units.Of(T, int)`
 
 > Returns the nearest integer to self. If a value is half-way between two integers, round away from 0.0
 
@@ -289,15 +293,15 @@
 
 #### Returns
 
-`UnitOf(T, int)`<br/>
+`Units.Of(T, int)`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| 0 | `UnitOf(T, int)` |
+| 0 | `Units.Of(T, int)` |
 
 <a id="ceil"></a>
 
-### `ceil(val: T) -> UnitOf(T, int)`
+### `ceil(val: T) -> Units.Of(T, int)`
 
 > Returns the smallest integer that is greater than or equal to self
 
@@ -309,15 +313,15 @@
 
 #### Returns
 
-`UnitOf(T, int)`<br/>
+`Units.Of(T, int)`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| 0 | `UnitOf(T, int)` |
+| 0 | `Units.Of(T, int)` |
 
 <a id="floor"></a>
 
-### `floor(val: T) -> UnitOf(T, int)`
+### `floor(val: T) -> Units.Of(T, int)`
 
 > Returns the largest integer that is less than or equal to self
 
@@ -329,11 +333,11 @@
 
 #### Returns
 
-`UnitOf(T, int)`<br/>
+`Units.Of(T, int)`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| 0 | `UnitOf(T, int)` |
+| 0 | `Units.Of(T, int)` |
 
 <a id="sin"></a>
 
@@ -478,7 +482,7 @@
 
 <a id="sqrt"></a>
 
-### `sqrt(val: T) -> Sqrt(T)`
+### `sqrt(val: T) -> Units.Sqrt(T)`
 
 > Returns the square root of a number. Returns NaN if self is a negative number other than -0.0
 
@@ -490,11 +494,11 @@
 
 #### Returns
 
-`Sqrt(T)`<br/>
+`Units.Sqrt(T)`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| 0 | `Sqrt(T)` |
+| 0 | `Units.Sqrt(T)` |
 
 <a id="deg_to_rad"></a>
 
@@ -542,6 +546,8 @@
 
 > Generate random float, from 0 to 1 (exclusive)
 
+Flags: `@effects(nondet)`
+
 #### Returns
 
 `float`<br/>
@@ -556,6 +562,8 @@
 
 > Generate random integer, from 0 to MAX
 
+Flags: `@effects(nondet)`
+
 #### Returns
 
 `int`<br/>
@@ -569,6 +577,8 @@
 ### `set_seed(seed: float)`
 
 > Set seed for random generation (only accepts integer)
+
+Flags: `@effects(mutable)`
 
 #### Params
 

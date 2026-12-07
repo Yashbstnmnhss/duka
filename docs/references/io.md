@@ -18,9 +18,9 @@ Flags: `@feature(platform)`
 
 [open](#open)
 
-[tmpfile](#tmpfile)
+[tmp_file](#tmp_file)
 
-[typeof](#typeof)
+[iotype](#iotype)
 
 [IOOut](#ioout)
 
@@ -38,11 +38,11 @@ Flags: `@feature(platform)`
 
 <a id="open"></a>
 
-### `open(path: string, mode: string = "r") -> ...`
+### `open(path: string, mode: string = "r") -> bool, userdata File`
 
 > Opens the file `path` with `mode` ("r", "w", "a", "r+", "w+", "a+", optionally with a "b" suffix)
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external, io)`
 
 #### Params
 
@@ -53,19 +53,20 @@ Flags: `@returns(result)`
 
 #### Returns
 
-`...`<br/>
+`bool, userdata File`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| - | `...` |
+| 0 | `bool` |
+| 1 | `userdata File` |
 
-<a id="tmpfile"></a>
+<a id="tmp_file"></a>
 
-### `tmpfile() -> ...`
+### `tmp_file() -> ...`
 
 > Creates and opens a unique temporary file for reading and writing
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Returns
 
@@ -75,9 +76,9 @@ Flags: `@returns(result)`
 | :--- | :--- |
 | - | `...` |
 
-<a id="typeof"></a>
+<a id="iotype"></a>
 
-### `typeof(v: any) -> FileType | nil`
+### `iotype(v: any) -> FileType | nil`
 
 > Returns "file" if `v` is an open file handle, "closed file" if it is closed, otherwise nil
 
@@ -103,17 +104,17 @@ Flags: `@returns(result)`
 
 <a id="write"></a>
 
-#### `write(self: userdata, ...vals: any) -> ...`
+#### `write(self: userdata IOOut, ...vals: any) -> ...`
 
 > Write content to this stream; nil is written as "nil". Returns [true, count] on success, [false, msg] on error
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | IOOut |
+| `self` | `userdata IOOut` | *false* | *false* | *required* | IOOut |
 | `...vals` | `any` | *true* | *false* | - | - |
 
 #### Returns
@@ -126,17 +127,17 @@ Flags: `@returns(result)`
 
 <a id="flush"></a>
 
-#### `flush(self: userdata) -> ...`
+#### `flush(self: userdata IOOut) -> ...`
 
 > Flush content to this stream
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | IOOut |
+| `self` | `userdata IOOut` | *false* | *false* | *required* | IOOut |
 
 #### Returns
 
@@ -154,17 +155,17 @@ Flags: `@returns(result)`
 
 <a id="read"></a>
 
-#### `read(self: userdata, ...what: any) -> ...`
+#### `read(self: userdata IOIn, ...what: any) -> ...`
 
 > Reads from standard input. With no argument reads one line; with an integer reads that many bytes; with a string uses a format: "a" reads all, "l"/"L" reads a line, "n" reads a number. Returns [true, data] on success, [true, nil] at end of input, [false, msg] on error
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | IOIn |
+| `self` | `userdata IOIn` | *false* | *false* | *required* | IOIn |
 | `...what` | `any` | *true* | *false* | - | - |
 
 #### Returns
@@ -177,17 +178,17 @@ Flags: `@returns(result)`
 
 <a id="lines"></a>
 
-#### `lines(self: userdata) -> ...`
+#### `lines(self: userdata IOIn) -> ...`
 
 > Returns an iterator that yields one line from standard input per iteration
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | IOIn |
+| `self` | `userdata IOIn` | *false* | *false* | *required* | IOIn |
 
 #### Returns
 
@@ -207,17 +208,17 @@ Flags: `@returns(result)`
 
 <a id="close"></a>
 
-#### `close(self: userdata) -> ...`
+#### `close(self: userdata File) -> ...`
 
 > Closes the file
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | FileData |
+| `self` | `userdata File` | *false* | *false* | *required* | File |
 
 #### Returns
 
@@ -237,7 +238,7 @@ Flags: `@returns(result)`
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | FileData |
+| `self` | `userdata` | *false* | *false* | *required* | File |
 
 #### Returns
 
@@ -249,17 +250,17 @@ Flags: `@returns(result)`
 
 <a id="read"></a>
 
-#### `read(self: userdata, ...what: any) -> ...`
+#### `read(self: userdata File, ...what: any) -> ...`
 
 > Reads from the file. With no argument reads one line; with an integer reads that many bytes; with a string uses a format: "a" reads all, "l"/"L" reads a line, "n" reads a number. Returns [true, data] on success, [true, nil] at end of file, [false, msg] on error
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | FileData |
+| `self` | `userdata File` | *false* | *false* | *required* | File |
 | `...what` | `any` | *true* | *false* | - | - |
 
 #### Returns
@@ -272,17 +273,17 @@ Flags: `@returns(result)`
 
 <a id="write"></a>
 
-#### `write(self: userdata, ...data: any) -> ...`
+#### `write(self: userdata File, ...data: any) -> ...`
 
 > Writes each argument as a string to the file; nil is written as "nil". Returns [true, count] on success, [false, msg] on error
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | FileData |
+| `self` | `userdata File` | *false* | *false* | *required* | File |
 | `...data` | `any` | *true* | *false* | - | - |
 
 #### Returns
@@ -295,18 +296,18 @@ Flags: `@returns(result)`
 
 <a id="seek"></a>
 
-#### `seek(self: userdata, whence: string = "cur", offset: int = 0) -> ...`
+#### `seek(self: userdata File, whence: "cur" | "set" | "end" = "cur", offset: int = 0) -> ...`
 
 > Sets and gets the file position; `whence` is "set", "cur" or "end". Returns [true, pos] on success, [false, msg] on error
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | FileData |
-| `whence` | `string` | *false* | *true* | `"cur"` | - |
+| `self` | `userdata File` | *false* | *false* | *required* | File |
+| `whence` | `"cur" | "set" | "end"` | *false* | *true* | `"cur"` | - |
 | `offset` | `int` | *false* | *true* | `0` | - |
 
 #### Returns
@@ -319,17 +320,17 @@ Flags: `@returns(result)`
 
 <a id="flush"></a>
 
-#### `flush(self: userdata) -> ...`
+#### `flush(self: userdata File) -> ...`
 
 > Flushes any buffered data to the file
 
-Flags: `@returns(result)`
+Flags: `@returns(result), @effects(external)`
 
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | FileData |
+| `self` | `userdata File` | *false* | *false* | *required* | File |
 
 #### Returns
 
@@ -345,13 +346,13 @@ Flags: `@returns(result)`
 
 > Returns an iterator that yields one line per iteration
 
-Flags: `@returns(iterator)`
+Flags: `@returns(iterator), @effects(external)`
 
 #### Params
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `self` | `userdata` | *false* | *false* | *required* | FileData |
+| `self` | `userdata` | *false* | *false* | *required* | File |
 
 #### Returns
 

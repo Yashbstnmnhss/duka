@@ -69,7 +69,7 @@ fn num_pat(v: Box<[TypeValue]>, op: CmpOp) -> TypeResult {
         TypeKind::Literal(cv) => cv,
         other => return Err(format!("expected a number, got {other}")),
     };
-    let pred = num_pred(op, &value, &base)?;
+    let pred = num_pred(op, value, &base)?;
     pat_of(base, pred)
 }
 
@@ -174,7 +174,7 @@ duka_builtin_type_def! {
                 TypeKind::Literal(cv) => cv,
                 other => return Err(format!("expected a number, got {other}")),
             };
-            let pred = match (bound_of(&a, &base)?, bound_of(&b, &base)?) {
+            let pred = match (bound_of(a, &base)?, bound_of(b, &base)?) {
                 (Bound::Int(a), Bound::Int(b)) => Pred::Int(NumPred::half_open(a, b)),
                 (Bound::Float(a), Bound::Float(b)) => Pred::Num(NumPred::half_open(
                     DukaFloatWrapper::from(a),

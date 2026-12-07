@@ -51,7 +51,7 @@ fn effects_of(v: &TypeValue) -> Result<Option<EffectSet>, String> {
         let Some(atom) = Effect::parse(&text) else {
             return Err(format!("`{text}` is not an effect name"));
         };
-        let TypeKind::Literal(ConstValue::Bool(on)) = &(**value).kind else {
+        let TypeKind::Literal(ConstValue::Bool(on)) = &value.kind else {
             return Err(format!("the effect `{text}` wants a bool, got {}", **value));
         };
         if *on {

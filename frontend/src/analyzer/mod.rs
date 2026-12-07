@@ -78,7 +78,7 @@ pub mod visitors;
 use duka_shared::{
     attributes::{AttrError, AttrUsage},
     config::DukaAnalyzerConfig,
-    constants::{catt, ccallish, cpar, ctype},
+    constants::{catt, ccallish, cpar},
     docs::{BuiltinInfo, ConstraintMeta, WhereMeta},
     dtype::{FunctionType, Type, TypeVar, TypeVarMode},
     errors::{DukaErrorKind, DukaSemanticError, DukaSpannedError, Span},

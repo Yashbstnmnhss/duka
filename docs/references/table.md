@@ -52,7 +52,7 @@
 
 <a id="raw_set"></a>
 
-### `raw_set(tab: table<K, V>, key: K, val: V)`
+### `raw_set(tab: mutable table<K, V>, key: K, val: V)`
 
 > Set property in table by given key and value without calling metamethod
 
@@ -60,7 +60,7 @@
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `tab` | `table<K, V>` | *false* | *false* | *required* | - |
+| `tab` | `mutable table<K, V>` | *false* | *false* | *required* | - |
 | `key` | `K` | *false* | *false* | *required* | - |
 | `val` | `V` | *false* | *false* | *required* | - |
 
@@ -148,7 +148,7 @@
 
 <a id="raw_get_set"></a>
 
-### `raw_get_set(tab: table<K, V>, key: K, val: V | nil = nil) -> V | nil`
+### `raw_get_set(tab: mutable table<K, V>, key: K, val: V | nil = nil) -> V | nil`
 
 > Get property in tab by given key without calling metamethod. If not exist, insert with val and return it
 
@@ -156,7 +156,7 @@
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `tab` | `table<K, V>` | *false* | *false* | *required* | - |
+| `tab` | `mutable table<K, V>` | *false* | *false* | *required* | - |
 | `key` | `K` | *false* | *false* | *required* | - |
 | `val` | `V | nil` | *false* | *true* | `nil` | - |
 
@@ -170,7 +170,7 @@
 
 <a id="merge"></a>
 
-### `merge(tab: table<K, V>, other: table<K2, V2>, keep: bool = false)`
+### `merge(tab: mutable table<K, V>, other: table<K2, V2>, keep: bool = false)`
 
 > Merge another table to this table
 
@@ -178,13 +178,13 @@
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `tab` | `table<K, V>` | *false* | *false* | *required* | - |
+| `tab` | `mutable table<K, V>` | *false* | *false* | *required* | - |
 | `other` | `table<K2, V2>` | *false* | *false* | *required* | - |
 | `keep` | `bool` | *false* | *true* | `false` | - |
 
 <a id="remove"></a>
 
-### `remove(tab: table<K, V>, key: K) -> V | nil`
+### `remove(tab: mutable table<K, V>, key: K) -> V | nil`
 
 > Remove property in table by given key
 
@@ -192,7 +192,7 @@
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `tab` | `table<K, V>` | *false* | *false* | *required* | - |
+| `tab` | `mutable table<K, V>` | *false* | *false* | *required* | - |
 | `key` | `K` | *false* | *false* | *required* | - |
 
 #### Returns
@@ -205,7 +205,7 @@
 
 <a id="clear"></a>
 
-### `clear(tab: table<K, V>) -> table<K, V>`
+### `clear(tab: mutable table<K, V>) -> table<K, V>`
 
 > Clear table
 
@@ -213,7 +213,7 @@
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `tab` | `table<K, V>` | *false* | *false* | *required* | - |
+| `tab` | `mutable table<K, V>` | *false* | *false* | *required* | - |
 
 #### Returns
 

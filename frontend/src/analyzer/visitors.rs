@@ -1267,7 +1267,7 @@ impl DesugarTransformer {
                         format!("cannot destructure variant {got}"),
                     ),
                     expr.1,
-                    [].into(),
+                    [],
                 );
             }
         }
@@ -1289,7 +1289,7 @@ impl DesugarTransformer {
             let check_name = (csugar::MATCHEE_CHECK.to_owned(), span);
             prelude.push(Node(
                 NodeKind::Define(
-                    [(((check_name, [].into(), Some(td)), span))].into(),
+                    [((check_name, [].into(), Some(td)), span)].into(),
                     [Node(
                         NodeKind::Access(Box::new(Path::Base((csugar::MATCHEE.to_owned(), span)))),
                         span,
@@ -2026,7 +2026,7 @@ impl DesugarTransformer {
                                 "an enum with fields needs a value for every variant".to_owned(),
                             ),
                             vname.1,
-                            [].into(),
+                            [],
                         );
                         continue;
                     }
@@ -2137,7 +2137,7 @@ impl DesugarTransformer {
                                 "a value needs an enum declared with fields".to_owned(),
                             ),
                             vname.1,
-                            [].into(),
+                            [],
                         );
                         continue;
                     }
@@ -2152,7 +2152,7 @@ impl DesugarTransformer {
                     } else {
                         let fields = params
                             .iter()
-                            .zip(args.into_iter())
+                            .zip(args)
                             .filter_map(|(p, v)| {
                                 p.name()
                                     .map(|n| Field::NameValue(name!(n.0.clone(), n.1), v, None))
@@ -2171,7 +2171,7 @@ impl DesugarTransformer {
                         self.error(
                             DukaSemanticError::InvalidEnumVariant(
                                 vname.0.into_boxed_str(),
-                                format!("a constant enum cannot have a variant with a payload"),
+                                "a constant enum cannot have a variant with a payload".to_string(),
                             ),
                             vname.1,
                             [(
@@ -2761,7 +2761,7 @@ impl DesugarTransformer {
                 vec![Node(NodeKind::VarArg, span)]
             };
             let new_body = FuncBody(
-                new_params.into(),
+                new_params,
                 type_params.clone(),
                 new_ret,
                 [].into(),
@@ -3262,7 +3262,7 @@ impl DesugarTransformer {
                     let check_name = (csugar::MATCHEE_CHECK.to_owned(), span);
                     type_checks.push(Node(
                         NodeKind::Define(
-                            [(((check_name, [].into(), Some(td)), span))].into(),
+                            [((check_name, [].into(), Some(td)), span)].into(),
                             [target.clone()].into(),
                             false,
                             false,

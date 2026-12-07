@@ -903,10 +903,9 @@ impl LanguageServer for Backend {
                     &uri,
                     &params.content_changes,
                     params.text_document.version,
-                ) {
-                    if let Ok(path) = uri.to_file_path() {
-                        lock(&self.workspace).invalidate_dependents(&path);
-                    }
+                ) && let Ok(path) = uri.to_file_path()
+                {
+                    lock(&self.workspace).invalidate_dependents(&path);
                 }
                 // Even a replay that was dropped gets a publish: the diagnostics
                 // on screen are recomputed from the text as the server knows it,

@@ -71,7 +71,7 @@
 
 <a id="compile"></a>
 
-### `compile(pattern: string) -> CompiledRegex`
+### `compile(pattern: string) -> userdata CompiledRegex`
 
 > Compile a pattern into CompiledRegex
 
@@ -83,11 +83,11 @@
 
 #### Returns
 
-`CompiledRegex`<br/>
+`userdata CompiledRegex`<br/>
 
 | Index | Type |
 | :--- | :--- |
-| 0 | `CompiledRegex` |
+| 0 | `userdata CompiledRegex` |
 
 <a id="escape"></a>
 

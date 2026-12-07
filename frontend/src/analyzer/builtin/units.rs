@@ -42,7 +42,7 @@ fn collect_numbers(t: &Type, wide: &mut Option<Type>) -> Option<()> {
     match &(t.structural_base()).kind {
         TypeKind::Tuple(items, _) => {
             for item in items {
-                collect_numbers(&item, wide)?;
+                collect_numbers(item, wide)?;
             }
             Some(())
         }

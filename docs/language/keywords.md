@@ -1,5 +1,10 @@
 # Keywords
 
+- [yield](#yield)
+- [go](#go)
+- [spawn](#spawn)
+- [where](#where)
+- [const](#const)
 - [provide](#provide)
 - [ensure](#ensure)
 - [type](#type)
@@ -11,6 +16,7 @@
 - [function](#function)
 - [lambda-function](#lambda-function)
 - [object](#object)
+- [enum](#enum)
 - [in](#in)
 - [match](#match)
 - [return](#return)
@@ -31,6 +37,48 @@
 - [true](#true)
 - [false](#false)
 - [nil](#nil)
+
+## yield
+
+<a id="yield"></a>
+
+## Coroutine
+
+ Yield results
+
+## go
+
+<a id="go"></a>
+
+## Coroutine
+
+ Run a coroutine
+
+## spawn
+
+<a id="spawn"></a>
+
+## Coroutine
+
+ Create a coroutine with a function
+
+## where
+
+<a id="where"></a>
+
+## Type Context
+
+- `where` clauses for generics in functions
+
+## const
+
+<a id="const"></a>
+
+## Type Context
+
+- Used with generic
+
+- Used in kinds
 
 ## provide(...)
 
@@ -61,6 +109,7 @@ function not_nil<T>(t: T): ensure NonNil(T)
 - Define type alias
 - Define type function
 - Turn an expression into its type
+- Used in kinds
 
 ## if
 
@@ -109,6 +158,12 @@ A lambda expression
 <a id="object"></a>
 
 Define a object
+
+## enum
+
+<a id="enum"></a>
+
+Define an enum with variants
 
 ## in
 

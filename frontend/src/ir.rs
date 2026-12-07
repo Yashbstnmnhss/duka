@@ -867,7 +867,7 @@ impl IRGenerator {
         })?;
 
         if matches!(expr, While(..) | ForNumeric(..) | ForGeneric(..)) {
-            return Ok(self.gen_loop_of(expr)?);
+            return self.gen_loop_of(expr);
         }
 
         Ok(ExpDesc::Single(match expr {

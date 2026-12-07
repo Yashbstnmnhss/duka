@@ -82,7 +82,7 @@ Flags: `@returns(iterator)`
 
 <a id="map"></a>
 
-### `map(coll: any, f: fn(...) -> U) -> Yield(false, U)`
+### `map(coll: T, f: fn(Elem(T)) -> U) -> Yield(false, U)`
 
 > Map each element of an iterable through a function, lazily
 
@@ -90,8 +90,8 @@ Flags: `@returns(iterator)`
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `coll` | `any` | *false* | *false* | *required* | - |
-| `f` | `fn(...) -> U` | *false* | *false* | *required* | - |
+| `coll` | `T` | *false* | *false* | *required* | - |
+| `f` | `fn(Elem(T)) -> U` | *false* | *false* | *required* | - |
 
 #### Returns
 
@@ -103,7 +103,7 @@ Flags: `@returns(iterator)`
 
 <a id="filter"></a>
 
-### `filter(coll: T, pred: fn(...) -> bool) -> Yield(false, Elem(T))`
+### `filter(coll: T, pred: fn(Elem(T)) -> bool) -> Yield(false, Elem(T))`
 
 > Keep elements for which pred returns truthy, lazily
 
@@ -112,7 +112,7 @@ Flags: `@returns(iterator)`
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `coll` | `T` | *false* | *false* | *required* | - |
-| `pred` | `fn(...) -> bool` | *false* | *false* | *required* | - |
+| `pred` | `fn(Elem(T)) -> bool` | *false* | *false* | *required* | - |
 
 #### Returns
 
@@ -186,7 +186,7 @@ Flags: `@returns(iterator)`
 
 <a id="all"></a>
 
-### `all(coll: any, pred: fn(...) -> bool) -> bool`
+### `all(coll: T, pred: fn(Elem(T)) -> bool) -> bool`
 
 > Collect all elements of an iterable, check whether all of them fit predication
 
@@ -194,8 +194,8 @@ Flags: `@returns(iterator)`
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `coll` | `any` | *false* | *false* | *required* | - |
-| `pred` | `fn(...) -> bool` | *false* | *false* | *required* | - |
+| `coll` | `T` | *false* | *false* | *required* | - |
+| `pred` | `fn(Elem(T)) -> bool` | *false* | *false* | *required* | - |
 
 #### Returns
 
@@ -207,7 +207,7 @@ Flags: `@returns(iterator)`
 
 <a id="any"></a>
 
-### `any(coll: any, pred: fn(...) -> bool) -> bool`
+### `any(coll: T, pred: fn(Elem(T)) -> bool) -> bool`
 
 > Collect all elements of an iterable, check whether any of them fits predication
 
@@ -215,8 +215,8 @@ Flags: `@returns(iterator)`
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `coll` | `any` | *false* | *false* | *required* | - |
-| `pred` | `fn(...) -> bool` | *false* | *false* | *required* | - |
+| `coll` | `T` | *false* | *false* | *required* | - |
+| `pred` | `fn(Elem(T)) -> bool` | *false* | *false* | *required* | - |
 
 #### Returns
 
@@ -287,7 +287,7 @@ Flags: `@returns(iterator)`
 
 <a id="for_each"></a>
 
-### `for_each(coll: any, f: fn(...))`
+### `for_each(coll: T, f: fn(Elem(T)))`
 
 > `foreach item in ...`
 
@@ -295,12 +295,12 @@ Flags: `@returns(iterator)`
 
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `coll` | `any` | *false* | *false* | *required* | - |
-| `f` | `fn(...)` | *false* | *false* | *required* | - |
+| `coll` | `T` | *false* | *false* | *required* | - |
+| `f` | `fn(Elem(T))` | *false* | *false* | *required* | - |
 
 <a id="partition"></a>
 
-### `partition(coll: T, pred: fn(...) -> bool) -> array<Elem(T)>, array<Elem(T)>`
+### `partition(coll: T, pred: fn(Elem(T)) -> bool) -> array<Elem(T)>, array<Elem(T)>`
 
 > Make partition of source by predication
 
@@ -309,7 +309,7 @@ Flags: `@returns(iterator)`
 | Name | Type | VarArg? | Optional? | Default | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `coll` | `T` | *false* | *false* | *required* | - |
-| `pred` | `fn(...) -> bool` | *false* | *false* | *required* | - |
+| `pred` | `fn(Elem(T)) -> bool` | *false* | *false* | *required* | - |
 
 #### Returns
 

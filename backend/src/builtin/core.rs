@@ -254,7 +254,7 @@ fn impl_clone(h: &mut Heap, val: RuntimeValue) -> Result<RuntimeValue, DukaRunti
             let t = t.borrow();
             RuntimeValue::Table(h.alloc(GcCell::new(RuntimeDukaTable {
                 inner: t.inner.clone(),
-                metatable: t.metatable.clone(),
+                metatable: t.metatable,
             })))
         }
         _ => val,

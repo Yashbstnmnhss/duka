@@ -312,9 +312,9 @@ pub type TypeContext = DukaType<TypeLeaf>;
 impl TypeLeaf {
     pub fn kind_of(&self) -> Kind<NoExt> {
         match self {
-            Self::Final(ty) => Kind::OfType(ty.clone().into()),
+            Self::Final(ty) => Kind::OfType(ty.clone()),
             Self::Closure(_) => Kind::TypeFn(None),
-            Self::UserData(d) => Kind::OfType(d.payload.as_type().into()),
+            Self::UserData(d) => Kind::OfType(d.payload.as_type()),
             _ => Kind::AnyType,
         }
     }
@@ -684,7 +684,7 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
             }
             other => Err(format!("expected a literal type, got {other}")),
         },
-        Kind::Shape(shape, args) => shape_accepts(*shape, &args, value),
+        Kind::Shape(shape, args) => shape_accepts(*shape, args, value),
         Kind::TypeFn(signature) => {
             let TypeKind::Ext(TypeLeaf::Closure(c)) = &value.untag().kind else {
                 return Err(format!("expected a type function, got {}", value.to_type()));
@@ -710,7 +710,7 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
                     ));
                 }
             }
-            let have: Vec<Type> = closure_return(&c);
+            let have: Vec<Type> = closure_return(c);
             if have.len() != sig.returns.len() {
                 return Err(format!(
                     "expected a type function returning {} value(s), got {}",
@@ -719,7 +719,7 @@ pub fn kind_accepts(kind: &Kind<NoExt>, value: &TypeValue) -> Result<(), String>
                 ));
             }
             for (want, have) in sig.returns.iter().zip(have.iter()) {
-                let have_kind = Kind::OfType(have.clone().into());
+                let have_kind = Kind::OfType(have.clone());
                 if !kind_compatible(want, &have_kind) {
                     return Err(format!(
                         "expected a type function returning {want}, got {have}"
@@ -839,7 +839,7 @@ fn shape_accepts(shape: KindShape, args: &[Kind<NoExt>], value: &TypeValue) -> R
         (_, other) => Err(format!(
             "expected {}, got {}",
             Kind::<NoExt>::Shape(shape, [].into()),
-            &other.to_type()
+            other.to_type()
         )),
     }
 }

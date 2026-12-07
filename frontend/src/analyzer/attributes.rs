@@ -67,7 +67,7 @@ pub fn get_effects(attrs: &Attrs) -> TryDo<EffectSet, (String, String, Span)> {
                     };
                     for value in values {
                         if let Some(text) = value.eval_to_str()
-                            && let Some(param) = EffectParam::parse(text.as_ref())
+                            && let Some(param) = EffectParam::parse(text)
                         {
                             effect_set.with_param(param);
                         }

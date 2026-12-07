@@ -31,6 +31,10 @@
 
 [concat](#concat)
 
+[builder](#builder)
+
+[Builder](#builder)
+
 ## Members
 
 <a id="find"></a>
@@ -301,4 +305,187 @@
 | Index | Type |
 | :--- | :--- |
 | 0 | `string` |
+
+<a id="builder"></a>
+
+### `builder() -> userdata`
+
+> Create a builder
+
+#### Returns
+
+`userdata`<br/>
+
+| Index | Type |
+| :--- | :--- |
+| 0 | `userdata` |
+
+<a id="builder"></a>
+
+### UserData `Builder:Builder`
+
+> String builder
+
+#### Methods
+
+<a id="len"></a>
+
+#### `len(self: userdata) -> int`
+
+> Returns the current character length of the builder.
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `self` | `userdata` | *false* | *false* | *required* | Builder |
+
+#### Returns
+
+`int`<br/>
+
+| Index | Type |
+| :--- | :--- |
+| 0 | `int` |
+
+<a id="tostring"></a>
+
+#### `tostring(self: userdata) -> int`
+
+> **Clone** a result from this builder.
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `self` | `userdata` | *false* | *false* | *required* | Builder |
+
+#### Returns
+
+`int`<br/>
+
+| Index | Type |
+| :--- | :--- |
+| 0 | `int` |
+
+<a id="append"></a>
+
+#### `append(self: userdata, ...vals: any)`
+
+> Appends each value to the builder. Returns self for chaining.
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `self` | `userdata` | *false* | *false* | *required* | Builder |
+| `...vals` | `any` | *true* | *false* | - | - |
+
+<a id="write"></a>
+
+#### `write(self: userdata, ...vals: any)`
+
+> Alias of `append`. Appends each value to the builder. Returns self for chaining.
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `self` | `userdata` | *false* | *false* | *required* | Builder |
+| `...vals` | `any` | *true* | *false* | - | - |
+
+<a id="build"></a>
+
+#### `build(self: userdata) -> string`
+
+> Returns the built string and CLEARS the builder. Zero-copy (takes the underlying buffer).
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `self` | `userdata` | *false* | *false* | *required* | Builder |
+
+#### Returns
+
+`string`<br/>
+
+| Index | Type |
+| :--- | :--- |
+| 0 | `string` |
+
+<a id="to_string"></a>
+
+#### `to_string(self: userdata) -> string`
+
+> Returns a copy of the current content WITHOUT clearing the builder.
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `self` | `userdata` | *false* | *false* | *required* | Builder |
+
+#### Returns
+
+`string`<br/>
+
+| Index | Type |
+| :--- | :--- |
+| 0 | `string` |
+
+<a id="is_empty"></a>
+
+#### `is_empty(self: userdata) -> bool`
+
+> Returns true if the builder contains no bytes.
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `self` | `userdata` | *false* | *false* | *required* | Builder |
+
+#### Returns
+
+`bool`<br/>
+
+| Index | Type |
+| :--- | :--- |
+| 0 | `bool` |
+
+<a id="clear"></a>
+
+#### `clear(self: userdata)`
+
+> Clears the builder's content, keeping its allocated capacity.
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `self` | `userdata` | *false* | *false* | *required* | Builder |
+
+<a id="reserve"></a>
+
+#### `reserve(self: userdata, n: int)`
+
+> Reserves capacity for at least `n` more bytes to avoid reallocations.
+
+#### Params
+
+| Name | Type | VarArg? | Optional? | Default | Doc |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `self` | `userdata` | *false* | *false* | *required* | Builder |
+| `n` | `int` | *false* | *false* | *required* | - |
+
+#### Example
+
+```lua
+local b = string.builder()
+for i = 1, 1000 do
+    b:append(i, ",")
+end
+local s = b:build()  -- "1,2,3,...,1000,"
+```
 

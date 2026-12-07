@@ -453,7 +453,7 @@ impl<'a> Solver<'a> {
                     }
                 }
                 TypeKind::Array(Some(actual)) => {
-                    let actuals = match &(**actual).kind {
+                    let actuals = match &actual.kind {
                         TypeKind::Union(members) => members.to_vec(),
                         other => vec![DukaType::new(other.clone())],
                     };

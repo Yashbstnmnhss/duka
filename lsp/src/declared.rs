@@ -530,9 +530,7 @@ pub fn virtual_key(tokens: &[(TokenKind, Span)], index: usize) -> Option<String>
         return Some(format!("@{name}"));
     }
 
-    if Effect::parse(name).is_none() {
-        return None;
-    }
+    Effect::parse(name)?;
 
     let mut depth = 0usize;
     let mut at = index;

@@ -194,7 +194,7 @@ pub fn inject_builtins(
         .iter()
         .filter(|(scope, _)| *scope == MetaScope::Global)
         .filter_map(|(_, meta)| match &meta.info {
-            MetaItemInfo::Module { inner } => Some(inner.as_ref()),
+            MetaItemInfo::Module { inner } => Some(*inner),
             _ => None,
         })
         .flatten()
