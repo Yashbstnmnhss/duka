@@ -246,7 +246,7 @@ Its arithmetics are the ones dimensional analysis gives:
 | `sqrt`     | the exponents halve, an odd one is refused                |
 
 A dimensionless result is the same type as carrying no label at all, so
-`(m/s) / (m/s)` is a plain `float` and so is `speed ** 0`.
+`(m/s) / (m/s)` is a plain `float` and so is `speed ^ 0`.
 
 A **literal** is dimensionless, so it can initialize a unit: `1.0` written where
 `m` is wanted is `1.0 m`. A variable cannot: `local n = as.<float>(1.0)` stays
@@ -263,7 +263,7 @@ the result's unit would be `u^n`, and `n` is not known. Take the label off with
 refused too — `m/s` to the power of `m/s` is not a quantity.
 
 :::caution[Whole exponents only]
-The unit group has integer exponents, so `m ** 0.5` has no spelling. Use `sqrt`
+The unit group has integer exponents, so `m ^ 0.5` has no spelling. Use `sqrt`
 for the half power; it is the same operation with a written-down rule.
 :::
 
@@ -299,7 +299,7 @@ There are three kinds:
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | number             | `gt, >`, `ge, >=`, `lt, <`, `le, <=`, `eq, =, (no operator)`, `ne ~=`, `0..exclusive`, `0..=inclusive`                                             |
 | text               | `has`, `starts`, `ends`, `regex`, `len_gt, # >, len >`, `len_ge, # >=, len >=`, `len_lt, # <, len <`, `len_ge, # <=, len <=`, `len_eq, # =, len =` |
-| array & tuple      | `forall(patterns)` `exsits(patterns)`                                                                                                              |
+| array & tuple      | `forall(patterns)` (`∀`) `exists(patterns)` (`∃`)                                                                                                  |
 | _all of the above_ | `a and b`, `a or b`, `not a`                                                                                                                       |
 
 ```duka {1,2} del={8}
@@ -433,6 +433,14 @@ end
 - In an object, `Self` is the class that **declares** the member or method, not
   a derived class, and it carries the class's type arguments (`Box<int>`).
 
+## Recursive type
+
+A type refers itself is a recursive type.
+
+```duka
+type function List(T) = [T, Optional(List(T))]
+```
+
 ## As
 
 - [`as`](../reference/core)
@@ -470,13 +478,14 @@ A.<string>.static()
 A generic list may carry constraints:
 
 ```duka
-function f<T>(x: T) where T: Point, Sized(T), type V = T
+function f<T>(x: T) where T: Point, require Sized(T), type V = T
 ```
 
 - `U: Point` — a subtype bound, and the body is checked against it
-- `Sized(T)` — a concept, a type-level expression read for its truth. `nil` and
+- `require Sized(T)` — a concept, a type-level expression read for its truth. `nil` and
   `false` fail, everything else answers
 - `type V = T` — a type-level binding, `type {A, B} = T` binds more than one
+- `match ... = Concept(...)` - a concept with its results
 
 The whole list is optional, each clause is checked on its own.
 

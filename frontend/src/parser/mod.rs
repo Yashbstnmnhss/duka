@@ -1132,9 +1132,22 @@ impl Parser<Token> {
         Ok(body)
     }
 
+    /// Whether the next token is one of `names`, and consumes it if so.
+    fn then_ident(&mut self, names: &[&str]) -> Result<bool, DukaSpannedError> {
+        let hit =
+            matches!(&self.peek_token(0)?.0, TokenKind::Ident(n) if names.contains(&n.as_str()));
+        if hit {
+            self.next_token()?;
+        }
+        Ok(hit)
+    }
+
     fn pattern_type(&mut self) -> Result<TypePatternDesc, DukaSpannedError> {
         let mut left = self.pattern_type_and()?;
-        while self.then(TokenKind::Or)? {
+        while self.then(TokenKind::Or)?
+            || self.then(TokenKind::BitOr)?
+            || self.then_ident(&["∨"])?
+        {
             let right = self.pattern_type_and()?;
             let span = left.span() + right.span();
             left = TypePatternDesc::Or(Box::new(left), Box::new(right), span);
@@ -1144,12 +1157,129 @@ impl Parser<Token> {
 
     fn pattern_type_and(&mut self) -> Result<TypePatternDesc, DukaSpannedError> {
         let mut left = self.pattern_type_atom()?;
-        while self.then(TokenKind::And)? {
+        while self.then(TokenKind::And)?
+            || self.then(TokenKind::BitAnd)?
+            || self.then_ident(&["∧"])?
+        {
             let right = self.pattern_type_atom()?;
             let span = left.span() + right.span();
             left = TypePatternDesc::And(Box::new(left), Box::new(right), span);
         }
         Ok(left)
+    }
+
+    /// The comparison a token writes, in words or in symbols.
+    fn cmp_token(op: &TokenKind) -> Option<CmpOp> {
+        Some(match op {
+            TokenKind::Greater => CmpOp::Gt,
+            TokenKind::GreaterEqual => CmpOp::Ge,
+            TokenKind::Less => CmpOp::Lt,
+            TokenKind::LessEqual => CmpOp::Le,
+            TokenKind::Equal => CmpOp::Eq,
+            TokenKind::NotEqual => CmpOp::Ne,
+            TokenKind::Ident(n) if n == "≤" => CmpOp::Le,
+            TokenKind::Ident(n) if n == "≥" => CmpOp::Ge,
+            TokenKind::Ident(n) if n == "≠" => CmpOp::Ne,
+            _ => return None,
+        })
+    }
+
+    fn peek_cmp(&mut self) -> Result<Option<CmpOp>, DukaSpannedError> {
+        Ok(Self::cmp_token(&self.peek_token(0)?.0))
+    }
+
+    fn take_cmp(&mut self) -> Result<Option<CmpOp>, DukaSpannedError> {
+        let Some(op) = self.peek_cmp()? else {
+            return Ok(None);
+        };
+        self.next_token()?;
+        Ok(Some(op))
+    }
+
+    fn peek_is_inf(&mut self, at: usize) -> Result<bool, DukaSpannedError> {
+        Ok(matches!(&self.peek_token(at)?.0, TokenKind::Ident(i) if i == "∞"))
+    }
+
+    /// One end of an interval: a number, or `∞` / `-∞` for no end.
+    fn interval_end(&mut self, low: bool) -> Result<Option<Expr>, DukaSpannedError> {
+        if low && matches!(&self.peek_token(0)?.0, TokenKind::Minus) && self.peek_is_inf(1)? {
+            self.next_token()?;
+            self.next_token()?;
+            return Ok(None);
+        }
+        if self.peek_is_inf(0)? {
+            self.next_token()?;
+            return Ok(None);
+        }
+        Ok(Some(must!(self.expr_limit(2, false))?))
+    }
+
+    /// `∈ [a, b)` -- the subject is one of a set, written as an interval.
+    ///
+    /// The brackets are the ends: `[` and `]` include, `(` and `)` exclude, and
+    /// `∞` is no end at all. `∈ x` is the singleton set.
+    fn pattern_set(&mut self, start: Span) -> Result<TypePatternDesc, DukaSpannedError> {
+        let opened = self.peek_token(0)?.0.clone();
+        let lo_open = match opened {
+            TokenKind::LBracket => false,
+            TokenKind::LParen => true,
+            _ => {
+                let value = must!(self.expr_limit(2, false))?;
+                let span = start + self.current_span;
+                return Ok(TypePatternDesc::Call(
+                    cpar::PAT_EQ.into(),
+                    [value].into(),
+                    span,
+                ));
+            }
+        };
+        self.next_token()?;
+        let lo = self.interval_end(true)?;
+        self.must_token(TokenKind::Comma)?;
+        let hi = self.interval_end(false)?;
+        let closed = self.peek_token(0)?.0.clone();
+        let hi_open = match closed {
+            TokenKind::RBracket => false,
+            TokenKind::RParen => true,
+            other => {
+                let got: Box<str> = other.name().into();
+                return Err(self.err(DukaParserError::UnexpectedToken {
+                    got,
+                    expected: "`]` or `)`".into(),
+                }));
+            }
+        };
+        self.next_token()?;
+        let span = start + self.current_span;
+        let mut parts: Vec<TypePatternDesc> = vec![];
+        if let Some(lo) = lo {
+            parts.push(TypePatternDesc::Compare(
+                if lo_open { CmpOp::Gt } else { CmpOp::Ge },
+                Box::new(lo),
+                span,
+            ));
+        }
+        if let Some(hi) = hi {
+            parts.push(TypePatternDesc::Compare(
+                if hi_open { CmpOp::Lt } else { CmpOp::Le },
+                Box::new(hi),
+                span,
+            ));
+        }
+        match parts.len() {
+            // `(-∞, ∞)` is every value, which is the unbounded range.
+            0 => Ok(TypePatternDesc::Call(
+                cpar::PAT_RANGE.into(),
+                [].into(),
+                span,
+            )),
+            1 => Ok(parts.pop().expect("one part")),
+            _ => {
+                let hi = parts.pop().expect("two parts");
+                let lo = parts.pop().expect("two parts");
+                Ok(TypePatternDesc::And(Box::new(lo), Box::new(hi), span))
+            }
+        }
     }
 
     fn pattern_type_atom(&mut self) -> Result<TypePatternDesc, DukaSpannedError> {
@@ -1173,7 +1303,7 @@ impl Parser<Token> {
                 start + self.current_span,
             ));
         }
-        if self.then(TokenKind::Not)? {
+        if self.then(TokenKind::Not)? || self.then_ident(&["¬"])? {
             let inner = self.pattern_type_atom()?;
             return Ok(TypePatternDesc::Not(
                 Box::new(inner),
@@ -1186,29 +1316,19 @@ impl Parser<Token> {
             self.must_token(TokenKind::RParen)?;
             return Ok(inner);
         }
+        // `∈ {…}`: the subject is a member of the set written next.
+        if self.then_ident(&["∈"])? {
+            return self.pattern_set(start);
+        }
 
         if match &self.peek_token(0)?.0 {
             TokenKind::Ident(n) if n == cpar::PAT_LEN_ID => true,
             TokenKind::Length => true,
             _ => false,
-        } && matches!(
-            &self.peek_token(1)?.0,
-            TokenKind::Greater
-                | TokenKind::GreaterEqual
-                | TokenKind::Less
-                | TokenKind::LessEqual
-                | TokenKind::Equal
-                | TokenKind::NotEqual
-        ) {
+        } && Self::cmp_token(&self.peek_token(1)?.0).is_some()
+        {
             self.next_token()?; // len or #
-            let op = match self.next_token()?.0 {
-                TokenKind::Greater => CmpOp::Gt,
-                TokenKind::GreaterEqual => CmpOp::Ge,
-                TokenKind::Less => CmpOp::Lt,
-                TokenKind::LessEqual => CmpOp::Le,
-                TokenKind::Equal => CmpOp::Eq,
-                _ => CmpOp::Ne,
-            };
+            let op = self.take_cmp()?.expect("peeked");
             let arg = must!(self.expr_limit(2, false))?;
             return Ok(TypePatternDesc::LenCompare(
                 op,
@@ -1217,17 +1337,7 @@ impl Parser<Token> {
             ));
         }
 
-        let cmp = match &self.peek_token(0)?.0 {
-            TokenKind::Greater => Some(CmpOp::Gt),
-            TokenKind::GreaterEqual => Some(CmpOp::Ge),
-            TokenKind::Less => Some(CmpOp::Lt),
-            TokenKind::LessEqual => Some(CmpOp::Le),
-            TokenKind::Equal => Some(CmpOp::Eq),
-            TokenKind::NotEqual => Some(CmpOp::Ne),
-            _ => None,
-        };
-        if let Some(op) = cmp {
-            self.next_token()?;
+        if let Some(op) = self.take_cmp()? {
             let arg = must!(self.expr_limit(2, false))?;
             return Ok(TypePatternDesc::Compare(
                 op,
@@ -1252,6 +1362,19 @@ impl Parser<Token> {
             }
             self.next_token()?;
             self.next_token()?;
+            // `field(name, <pred>)` takes a predicate where the others take
+            // values, so its second argument is read by the pattern grammar.
+            if name == cpar::PAT_FIELD {
+                let target = must!(self.expr_limit(2, false))?;
+                self.must_token(TokenKind::Comma)?;
+                let inner = self.pattern_type()?;
+                self.must_token(TokenKind::RParen)?;
+                return Ok(TypePatternDesc::Field(
+                    Box::new(target),
+                    Box::new(inner),
+                    start + self.current_span,
+                ));
+            }
             let mut args = vec![];
             if !self.lookahead_token(TokenKind::RParen, 0)? {
                 loop {
@@ -1291,6 +1414,29 @@ impl Parser<Token> {
                 false,
                 span,
             ));
+        }
+        // `0 ≤ _ < 10`: the comparison written around the subject, the way a
+        // proposition chains its inequalities. `_` is the subject.
+        if self.peek_cmp()?.is_some()
+            && matches!(&self.peek_token(1)?.0, TokenKind::Ident(n) if n == "_")
+        {
+            let op = self.take_cmp()?.expect("peeked");
+            self.next_token()?; // _
+            let first = TypePatternDesc::Compare(op.flip(), Box::new(left), span);
+            return match self.take_cmp()? {
+                Some(second) => {
+                    let right = must!(self.expr_limit(11, false))?;
+                    let right_span = right.1;
+                    let second = TypePatternDesc::Compare(second, Box::new(right), right_span);
+                    let span = first.span() + second.span();
+                    Ok(TypePatternDesc::And(
+                        Box::new(first),
+                        Box::new(second),
+                        span,
+                    ))
+                }
+                None => Ok(first),
+            };
         }
         Ok(TypePatternDesc::Call(
             cpar::PAT_EQ.into(),

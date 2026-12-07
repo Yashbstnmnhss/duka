@@ -112,6 +112,9 @@ fn combine_pat(v: Box<[TypeValue]>, and: bool) -> TypeResult {
     let (Some(a), Some(b)) = (pattern_of(&left), pattern_of(&right)) else {
         return Err(format!("expected two patterns, got {left} and {right}"));
     };
+    if !a.base.accepts(&b.base) && !b.base.accepts(&a.base) {
+        return Err("patterns must combine over the same base type".to_owned());
+    }
     let pred = match (&a.pred, &b.pred) {
         (Pred::Int(x), Pred::Int(y)) => Pred::Int(combine_num(x, y, and)),
         (Pred::Num(x), Pred::Num(y)) => Pred::Num(combine_num(x, y, and)),
@@ -120,7 +123,15 @@ fn combine_pat(v: Box<[TypeValue]>, and: bool) -> TypeResult {
         } else {
             TextPred::Or(vec![x.clone(), y.clone()].into())
         }),
-        _ => return Err("patterns must combine over the same base type".to_owned()),
+        // Different families describe different aspects of one value, and the
+        // combined predicate keeps both instead of dropping one.
+        (x, y) => {
+            if and {
+                x.clone().and(y.clone())
+            } else {
+                x.clone().or(y.clone())
+            }
+        }
     };
     pat_of(a.base.clone(), pred)
 }
@@ -135,6 +146,7 @@ fn not_pat(v: Box<[TypeValue]>) -> TypeResult {
         Pred::Num(x) => Pred::Num(x.clone().not()),
         Pred::Text(x) => Pred::Text(TextPred::Not(Box::new(x.clone()))),
         Pred::Quant(q, x) => Pred::Quant(*q, Box::new(x.clone().not())),
+        _ => p.pred.clone().not(),
     };
     pat_of(p.base.clone(), pred)
 }

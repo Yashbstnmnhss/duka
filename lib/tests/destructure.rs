@@ -149,6 +149,56 @@ fn is_works_as_a_standalone_expression() {
 }
 
 #[test]
+fn is_narrows_the_failing_branch_too() {
+    let src = "local x: int | string = \"a\"\n\
+               if is.<int>(x) then return 1 else local s: string = x return 0 end\n";
+    assert_eq!(last(src), int(0));
+}
+
+#[test]
+fn is_probes_the_fields_of_a_record() {
+    // The runtime cannot tell one table from another, so a record test reads
+    // the fields it declares rather than only checking `table`.
+    assert_eq!(
+        last("local x: { a: int | string } = { a = 5 }\nreturn is.<{ a: int }>(x)\n"),
+        duka_lib::value::RuntimeValue::Bool(true)
+    );
+    assert_eq!(
+        last("local x: { a: int | string } = { a = \"s\" }\nreturn is.<{ a: int }>(x)\n"),
+        duka_lib::value::RuntimeValue::Bool(false)
+    );
+    // a nil field is not an int
+    assert_eq!(
+        last("local x: { a: int? } = { a = nil }\nreturn is.<{ a: int }>(x)\n"),
+        duka_lib::value::RuntimeValue::Bool(false)
+    );
+}
+
+#[test]
+fn is_refuses_a_type_the_runtime_cannot_see() {
+    // A type parameter is erased, so there is nothing to test against. Saying
+    // `true` (or a table check) would answer for a type that was never seen.
+    let err = simple_run(
+        "function f<T>(x: T)\n\
+         return is.<T>(x)\n\
+         end\n\
+         return f(1)\n",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("runtime"), "{err}");
+}
+
+#[test]
+fn is_still_reads_its_target_once_when_the_answer_is_known() {
+    // The answer is known statically, but the call in the target still runs.
+    let src = "local n = 0\n\
+               local function f(): int n += 1 return 1 end\n\
+               local _ = is.<int>(f())\n\
+               return n\n";
+    assert_eq!(last(src), int(1));
+}
+
+#[test]
 fn a_condition_pattern_tests_its_annotation() {
     let src = "function f(v: { a: int | string }): int\n\
                if local { a: int } = v then local n: int = a return n end\n\

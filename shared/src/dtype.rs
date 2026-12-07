@@ -1091,8 +1091,17 @@ pub enum Pred {
     Num(NumPred<DukaFloatWrapper>),
     Int(NumPred<DukaInt>),
     Text(TextPred),
-    /// A predicate over the elements of the base container.
+
+    /// tuple-like
     Quant(Quant, Box<Pred>),
+    // record-like
+    Member(Box<str>),
+    NotMember(Box<str>),
+    Field(Box<str>, Box<Pred>),
+
+    // 连接
+    All(Box<[Pred]>),
+    Any(Box<[Pred]>),
 }
 
 impl Pred {
@@ -1107,7 +1116,7 @@ impl Pred {
             (Self::Quant(q, a), Self::Quant(q2, b)) if q == q2 => {
                 Self::Quant(q, Box::new((*a).and(*b)))
             }
-            (a, _) => a,
+            (a, b) => Self::combine(vec![a, b], true),
         }
     }
 
@@ -1122,7 +1131,37 @@ impl Pred {
             (Self::Quant(q, a), Self::Quant(q2, b)) if q == q2 => {
                 Self::Quant(q, Box::new((*a).or(*b)))
             }
-            (a, _) => a,
+            (a, b) => Self::combine(vec![a, b], false),
+        }
+    }
+
+    /// A conjunction or disjunction of parts of different families.
+    ///
+    /// The same combinator is flattened and duplicates are dropped, and the
+    /// parts are ordered so that the two ways of writing one set compare equal
+    /// -- `a & b` and `b & a` are the same constraint.
+    fn combine(parts: Vec<Pred>, all: bool) -> Self {
+        let mut flat: Vec<Pred> = vec![];
+        for part in parts {
+            match (all, part) {
+                (true, Self::All(inner)) | (false, Self::Any(inner)) => {
+                    flat.extend(inner.into_vec())
+                }
+                (_, part) => flat.push(part),
+            }
+        }
+        flat.sort_by_key(|p| p.to_string());
+        flat.dedup();
+        match flat.len() {
+            0 => Self::All([].into()),
+            1 => flat.pop().unwrap(),
+            _ => {
+                if all {
+                    Self::All(flat.into())
+                } else {
+                    Self::Any(flat.into())
+                }
+            }
         }
     }
 
@@ -1140,11 +1179,37 @@ impl Pred {
                 },
                 Box::new(p.not()),
             ),
+            // De Morgan, so a negation stays a predicate rather than a wrapper.
+            Self::All(parts) => Self::Any(parts.into_vec().into_iter().map(Self::not).collect()),
+            Self::Any(parts) => Self::All(parts.into_vec().into_iter().map(Self::not).collect()),
+            Self::Member(m) => Self::NotMember(m),
+            Self::NotMember(m) => Self::Member(m),
+            // `not (has a and a > 5)` is `not has a or not a > 5`.
+            Self::Field(m, p) => Self::Any(
+                [
+                    Self::NotMember(m.clone()),
+                    Self::Field(m, Box::new(p.not())),
+                ]
+                .into(),
+            ),
         }
     }
 
     pub fn accepts(&self, other: &Pred) -> bool {
         match (self, other) {
+            // `self` is the wider set. A conjunction is accepted by every part
+            // accepting the other; a disjunction by one part accepting it.
+            (Self::All(parts), _) => parts.iter().all(|p| p.accepts(other)),
+            (Self::Any(parts), _) => parts.iter().any(|p| p.accepts(other)),
+            (_, Self::All(parts)) => parts.iter().all(|p| self.accepts(p)),
+            (_, Self::Any(parts)) => parts.iter().all(|p| self.accepts(p)),
+            // A member claim is accepted by the same claim, or by a field
+            // claim about it (a field that must be there and satisfy something
+            // does say the member is there). A field claim needs both sides.
+            (Self::Member(m), Self::Member(n)) => m == n,
+            (Self::Member(m), Self::Field(n, _)) => m == n,
+            (Self::NotMember(m), Self::NotMember(n)) => m == n,
+            (Self::Field(m, p), Self::Field(n, q)) => m == n && p.accepts(q),
             (Self::Num(p), Self::Num(p2)) => p.accepts(p2),
             (Self::Int(p), Self::Int(p2)) => p.accepts(p2),
             (Self::Num(p), Self::Int(p2)) => {
@@ -1162,6 +1227,11 @@ impl Pred {
     /// container by `accepts_value` instead.
     pub fn holds(&self, value: &ConstValue) -> bool {
         match (self, value) {
+            (Self::All(parts), _) => parts.iter().all(|p| p.holds(value)),
+            (Self::Any(parts), _) => parts.iter().any(|p| p.holds(value)),
+            // A constant is a scalar, so it has no member to ask about; the
+            // structural claims are answered against a type by `accepts_value`.
+            (Self::Member(_) | Self::NotMember(_) | Self::Field(..), _) => false,
             (Self::Int(pred), ConstValue::Int(i)) => pred.contains(i),
             (Self::Int(pred), ConstValue::Float(f)) => pred.contains(&DukaFloatWrapper::from(*f)),
             (Self::Num(pred), ConstValue::Float(f)) => {
@@ -1186,8 +1256,24 @@ impl Display for Pred {
                 Quant::ForAll => write!(f, "∀({p})"),
                 Quant::Exists => write!(f, "∃({p})"),
             },
+            Pred::All(parts) => write!(f, "{}", join_pred(parts, " ∧ ")),
+            Pred::Any(parts) => write!(f, "{}", join_pred(parts, " ∨ ")),
+            Pred::Member(name) => write!(f, "member(\"{name}\")"),
+            Pred::NotMember(name) => write!(f, "not member(\"{name}\")"),
+            Pred::Field(name, inner) => write!(f, "field(\"{name}\", {inner})"),
         }
     }
+}
+
+fn join_pred(parts: &[Pred], sep: &str) -> String {
+    parts
+        .iter()
+        .map(|p| match p {
+            Pred::All(_) | Pred::Any(_) => format!("({p})"),
+            _ => p.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(sep)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1727,6 +1813,15 @@ impl<N: PartialOrd + Copy> NumPred<N> {
             (Some(i), None) => i.clone(),
             (Some(i), Some(e)) => i.difference(e),
         }
+    }
+
+    /// The set this predicate accepts, as [`NumSet`] keeps it: ranges are open
+    /// at both written ends, and single values are exact points. A reader that
+    /// wants to test a value elsewhere -- the language server, a generated
+    /// runtime check -- reads the set from here rather than re-deriving it.
+    pub fn members(&self) -> (Vec<(Option<N>, Option<N>)>, Vec<N>) {
+        let set = self.satisfying_set();
+        (set.ranges, set.singles)
     }
 
     pub fn map<M: PartialOrd + Copy>(self, f: impl Fn(N) -> M) -> NumPred<M> {
@@ -3028,6 +3123,15 @@ fn render_type_kind<L: Display + PartialEq>(kind: &TypeKind<L>) -> String {
 /// Check a quantified predicate against a container written as a literal. A
 /// non-literal container carries no element values to inspect, so it is
 /// trusted the way a scalar pattern trusts a non-literal value.
+/// Whether the type says so little about its shape that a member claim cannot
+/// be refused: `any` and an open table may have any member.
+fn shape_open(t: &Type) -> bool {
+    matches!(
+        t.kind,
+        TypeKind::Any | TypeKind::Unknown | TypeKind::Table(..)
+    )
+}
+
 fn quant_holds(q: Quant, inner: &Pred, actual: &Type) -> bool {
     let TypeKind::Tuple(items, _) = &actual.kind else {
         return true;
@@ -3263,11 +3367,30 @@ impl Type {
                 .marks
                 .retain(|m| !matches!(m, TypeMark::Pattern(_)));
             let pattern = Pattern {
-                base,
+                base: base.clone(),
                 pred: pred.clone(),
             };
             if let Pred::Quant(q, inner) = pred {
                 return quant_holds(*q, inner, actual);
+            }
+            // A structural claim is about a member, and a record type says
+            // which members it has without a value having to be known.
+            match pred {
+                Pred::Member(name) => {
+                    return actual.field(name).is_some() || shape_open(actual);
+                }
+                Pred::NotMember(name) => return actual.field(name).is_none(),
+                Pred::Field(name, inner) => {
+                    let Some(field) = actual.field(name) else {
+                        return shape_open(actual);
+                    };
+                    let mut expected = base.clone();
+                    expected
+                        .modifiers
+                        .push_mark(TypeMark::Pattern((**inner).clone()));
+                    return expected.accepts_value(&field, None);
+                }
+                _ => {}
             }
             return match cv {
                 Some(value) => pattern.check(value),
@@ -4187,6 +4310,74 @@ mod tests {
         assert!(!port.accepts_value(&Type::Int, Some(&ConstValue::Int(70000))));
         // 下界是开区间,边界值本身不满足
         assert!(!port.accepts_value(&Type::Int, Some(&ConstValue::Int(0))));
+    }
+
+    #[test]
+    fn combining_different_families_keeps_both() {
+        let numeric = Pred::Int(NumPred::cmp(CmpOp::Gt, 3));
+        let textual = Pred::Text(TextPred::Len(NumPred::cmp(CmpOp::Gt, 1)));
+        let both = numeric.clone().and(textual.clone());
+        assert!(matches!(both, Pred::All(_)), "{both:?}");
+        // neither part is dropped: a value has to satisfy both, and no value
+        // is an int and a string at once, so the set is empty -- but the answer
+        // is the conjunction, not whichever part was written first
+        assert!(!both.holds(&ConstValue::Int(5)));
+        assert!(!both.holds(&ConstValue::String(b"xx".to_vec().into())));
+        let shown = both.to_string();
+        assert!(shown.contains(" & "), "{shown}");
+        assert!(shown.contains("len"), "{shown}");
+        // the same combination the other way round is the same set
+        assert_eq!(both, textual.and(numeric));
+    }
+
+    #[test]
+    fn a_disjunction_keeps_every_alternative() {
+        let a = Pred::Int(NumPred::cmp(CmpOp::Lt, 0));
+        let b = Pred::Text(TextPred::Starts("x".into()));
+        let either = a.clone().or(b.clone());
+        assert!(matches!(either, Pred::Any(_)), "{either:?}");
+        assert!(either.holds(&ConstValue::Int(-1)));
+        assert!(either.holds(&ConstValue::String(b"xy".to_vec().into())));
+        assert!(!either.holds(&ConstValue::Int(1)));
+        assert!(either.accepts(&a));
+        assert!(!a.accepts(&either));
+    }
+
+    #[test]
+    fn negating_a_combination_is_de_morgan() {
+        let a = Pred::Int(NumPred::cmp(CmpOp::Gt, 0));
+        let b = Pred::Text(TextPred::Has("@".into()));
+        let not_both = a.clone().and(b.clone()).not();
+        assert_eq!(not_both, a.clone().not().or(b.clone().not()));
+        // failing one part is enough
+        assert!(not_both.holds(&ConstValue::Int(-1)));
+        assert!(not_both.holds(&ConstValue::String(b"ab".to_vec().into())));
+        assert!(!not_both.holds(&ConstValue::String(b"a@b".to_vec().into())));
+    }
+
+    #[test]
+    fn a_structural_pattern_names_a_member() {
+        let has_a = Pred::Member("a".into());
+        let field_a = Pred::Field("a".into(), Box::new(Pred::Int(NumPred::cmp(CmpOp::Gt, 0))));
+        assert_eq!(has_a.to_string(), "member(\"a\")");
+        assert!(
+            field_a.to_string().starts_with("field(\"a\", "),
+            "{field_a}"
+        );
+        // a field claim says the member is there; presence alone says less
+        assert!(has_a.accepts(&field_a));
+        assert!(!field_a.accepts(&has_a));
+        assert!(matches!(has_a.clone().not(), Pred::NotMember(n) if &*n == "a"));
+        // a record type answers the claim without a value
+        let with_a = Type::TypeTable(
+            vec![(
+                ConstValue::String(b"a".to_vec().into()),
+                Box::new(Type::Int),
+            )],
+            None,
+        );
+        assert!(pat(Type::Int, Pred::Member("a".into())).accepts_value(&with_a, None));
+        assert!(!pat(Type::Int, Pred::Member("b".into())).accepts_value(&with_a, None));
     }
 
     #[test]

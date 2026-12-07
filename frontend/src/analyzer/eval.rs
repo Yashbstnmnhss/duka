@@ -1129,6 +1129,7 @@ impl<'a> EvalCtx<'a> {
                     cpar::PAT_EQ => num_pred(CmpOp::Eq, parts.first().unwrap_or(&Type::Any)),
                     cpar::PAT_NE => num_pred(CmpOp::Ne, parts.first().unwrap_or(&Type::Any)),
                     cpar::PAT_RANGE => range_pred(parts.first(), parts.get(1), false),
+                    cpar::PAT_MEMBER => Pred::Member(string_of(parts.first())),
                     _ => {
                         self.err(
                             "annotation",
@@ -1156,6 +1157,10 @@ impl<'a> EvalCtx<'a> {
                 let a = eval_arg(lo);
                 let b = eval_arg(hi);
                 range_pred(Some(&a), Some(&b), *inclusive)
+            }
+            TypePatternDesc::Field(name, inner, _) => {
+                let who = eval_arg(name);
+                Pred::Field(string_of(Some(&who)), Box::new(self.build_pred(inner)))
             }
         }
     }

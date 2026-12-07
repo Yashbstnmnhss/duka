@@ -1148,7 +1148,7 @@ fn type_name_eq(target: Expr, name: &str) -> NodeKind {
 }
 
 // Convert type to `typeof() == ...`
-fn type_to_checker(ty: Type, target: Expr) -> NodeKind {
+pub(crate) fn type_to_checker(ty: Type, target: Expr) -> NodeKind {
     let span = target.1;
     // A bare `nil` is its own test; there is no non-nil core to read.
     if matches!(ty.kind, TypeKind::Nil) {

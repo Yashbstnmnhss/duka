@@ -21,6 +21,7 @@ duka_builtin_def! {
             impl_as,
             impl_is,
             impl_as_const,
+            impl_reify,
             impl_bang,
             impl_select,
             impl_require co,
@@ -149,9 +150,9 @@ fn impl_is(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     name = "as",
     doc = "Forces the type of a value. The type argument says what it is, and nothing checks that it is right",
     example = r#"as.<any>(1)"#,
-    type_params(...__AsT),
-    params(who: vararg<__AsT>),
-    returns(vararg<__AsT>),
+    type_params(...T),
+    params(who: vararg<T>),
+    returns(vararg<T>),
     flags(@inline(fake), @keywordish())
 )]
 fn impl_as(who: Vec<RuntimeValue>) -> Result<Vec<RuntimeValue>, DukaRuntimeError> {
@@ -169,6 +170,20 @@ fn impl_as(who: Vec<RuntimeValue>) -> Result<Vec<RuntimeValue>, DukaRuntimeError
 )]
 fn impl_as_const(who: RuntimeValue) -> Result<RuntimeValue, DukaRuntimeError> {
     Ok(who)
+}
+
+#[duka_builtin(
+    name = "reify",
+    doc = "Reify a type in type into value-context",
+    example = r#"type Num = 1
+local b = reify.<Num>()"#,
+    type_params(T),
+    params(),
+    returns(Abstract(T)),  
+    flags(@inline(fake), @keywordish(), @feature(reify_type))
+)]
+fn impl_reify() -> Result<RuntimeValue, DukaRuntimeError> {
+    Ok(RuntimeValue::Nil) // Defined in compiler
 }
 
 #[duka_builtin(

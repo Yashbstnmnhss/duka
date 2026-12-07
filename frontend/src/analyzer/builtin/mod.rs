@@ -418,7 +418,7 @@ duka_builtin_type_def! {
         },
 
         #[duka_builtin(doc = "Get the super type of a type value in type context", params(T: type))]
-        fn Super(v: Box<[TypeValue]>) -> TypeResult {
+        fn Abstract(v: Box<[TypeValue]>) -> TypeResult {
             let ty = v.into_iter().next().expect("Checked");
             plain(tv!(match &(ty.to_type()).kind {
                 TypeKind::Literal(l) => l.type_of(),

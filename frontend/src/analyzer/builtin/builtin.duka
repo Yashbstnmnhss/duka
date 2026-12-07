@@ -167,7 +167,7 @@ export type function Select(pat, vals)
         end
         -- a computed index or array: one value of the tail's type, and more may
         -- follow -- the return is a `...` position
-        if SameAs(pat, Super(pat)) then
+        if SameAs(pat, Abstract(pat)) then
             return Union(vals)
         end
         -- a literal index; the accessor counts a negative one from the tail

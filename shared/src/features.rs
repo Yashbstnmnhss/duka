@@ -29,7 +29,7 @@ pub static FEATURES: &[FeatureInfo] = &[
     },
     FeatureInfo {
         name: "type-context",
-        doc: "Compile-time type functions such as `Pick`, `Union` and `Super`.",
+        doc: "Compile-time type functions such as `Pick`, `Union` and `Abstract`.",
         since: "0.1",
     },
     FeatureInfo {

@@ -12,7 +12,7 @@ use duka_shared::{
     constants::csugar,
     dtype::{
         CmpOp, Constraint, FunctionType, Label, Nilability, NumPred, ObjectId, Pattern, Pred,
-        Subject, Type, TypeKind, TypeVar, self_marker, substitute_self, to_vars,
+        Quant, Subject, TextPred, Type, TypeKind, TypeVar, self_marker, substitute_self, to_vars,
     },
     effects::{EFFECT_ATOMS, Effect, EffectSet},
     errors::{DukaErrorKind, DukaErrorLevel, DukaSemanticError, DukaSpannedError, Span},
@@ -25,6 +25,7 @@ use crate::analyzer::destructuring::Bind;
 use crate::analyzer::postadapter::RewriteItems;
 use crate::analyzer::prelude::inject_type_builtins;
 use crate::analyzer::typeexpr::{self, make_fn_decl};
+use crate::analyzer::visitors::type_to_checker;
 use crate::analyzer::{
     BindingKind, BuiltinRules, CheckerData, GenericBinding, ModuleType, TypeBuiltinsContext,
     attributes, typevalue,
@@ -2048,6 +2049,238 @@ impl<'a> TypeCheckerCtx<'a> {
         }
     }
 
+    /// What `is.<T>(x)` has to become
+    fn is_rewrite(&mut self, at: &Node, path: &Path, args: &[Expr]) -> Option<NodeKind> {
+        // A bare `is(x)` names no type to test, so there is nothing it could
+        // answer other than yes.
+        if let Path::Base((name, _)) = path
+            && name == cpar::IS
+        {
+            self.infer_expr_list(args);
+            return Some(NodeKind::Literal(ConstValue::Bool(true)));
+        }
+        let Path::Chain(base, PathSuffix::TypeArgs(targs, sp)) = path else {
+            return None;
+        };
+        let Path::Base((name, _)) = base.as_ref() else {
+            return None;
+        };
+        if name != cpar::IS {
+            return None;
+        }
+        if targs.len() != 1 {
+            self.err(
+                DukaSemanticError::InvalidUsage(
+                    cpar::IS.into(),
+                    format!("expected one type argument but got {}", targs.len()),
+                ),
+                *sp,
+            );
+            return Some(NodeKind::Literal(ConstValue::Bool(true)));
+        }
+        let Some((targ, target)) = is_parts(path, args) else {
+            self.err(
+                DukaSemanticError::InvalidUsage(
+                    cpar::IS.into(),
+                    format!("expected one argument but got {}", args.len()),
+                ),
+                *sp,
+            );
+            return Some(NodeKind::Literal(ConstValue::Bool(true)));
+        };
+        let want = self.resolve_type(targ);
+        let have = self.infer_expr(target);
+        self.narrow_is(target, &want);
+        Some(match self.is_test(&have, &want, target) {
+            IsTest::Known(answer) => {
+                // The answer is known, but the target is still an expression:
+                // a call in it runs whether or not its result matters.
+                if is_stable(target) {
+                    NodeKind::Literal(ConstValue::Bool(answer))
+                } else {
+                    let span = at.1;
+                    let temp = (format!("{}{}", csugar::IS_CHECK, span.start.at_char), span);
+                    NodeKind::Do(
+                        Box::new(Block(
+                            [
+                                define_once(temp, target.clone(), span),
+                                break_with(NodeKind::Literal(ConstValue::Bool(answer)), span),
+                            ]
+                            .into(),
+                        )),
+                        false,
+                        None,
+                    )
+                }
+            }
+            IsTest::Check(test) => test.0,
+            IsTest::Opaque(what) => {
+                self.err(
+                    DukaSemanticError::TypeFnError(
+                        cpar::IS.into(),
+                        format!("`{what}` has no runtime representation to test").into(),
+                    ),
+                    target.1,
+                );
+                NodeKind::Literal(ConstValue::Bool(true))
+            }
+        })
+    }
+
+    /// `reify<T>()` in value context: a type that names one value becomes
+    /// that value, and any other type becomes a function that tests for it.
+    ///
+    /// A literal is the value it spells. A pattern or a shape names a set, and
+    /// the runtime check `is` already knows how to build is exactly what such
+    /// a set means, so the call is a validator around it rather than the
+    /// builtin's `nil`.
+    fn reify_rewrite(&mut self, at: &Node, path: &Path, args: &[Expr]) -> Option<NodeKind> {
+        if !args.is_empty() {
+            return None;
+        }
+        let (targ, sp) = reify_parts(path)?;
+        let ty = self.resolve_type(targ);
+        Some(match &(ty).kind {
+            TypeKind::Literal(cv) => NodeKind::Literal(cv.clone()),
+            TypeKind::Nil => NodeKind::Literal(ConstValue::Nil),
+            _ => {
+                let span = at.1;
+                let param = ("x".to_owned(), span);
+                let read = Node(NodeKind::Access(Box::new(Path::Base(param.clone()))), span);
+                let mut checks = vec![];
+                let check = match is_test_expr(&ty, &read, &mut checks) {
+                    Ok(()) if checks.is_empty() => literal(ConstValue::Bool(true), span),
+                    Ok(()) => and_checks(checks),
+                    Err(WitnessGap::Impossible) => literal(ConstValue::Bool(false), span),
+                    Err(WitnessGap::Opaque(what)) => {
+                        self.err(
+                            DukaSemanticError::TypeFnError(
+                                cpar::REIFY.into(),
+                                format!("`{what}` has no runtime representation").into(),
+                            ),
+                            sp,
+                        );
+                        return Some(NodeKind::Literal(ConstValue::Nil));
+                    }
+                };
+                validator(param, check, span)
+            }
+        })
+    }
+
+    /// The runtime test for `want`, given what the target already is.
+    ///
+    /// The static half comes first: a target that is already a `want` needs no
+    /// test, and one that shares nothing with it can never be one. Only the
+    /// remaining overlap is handed to the runtime.
+    fn is_test(&self, have: &Type, want: &Type, target: &Expr) -> IsTest {
+        // A standalone pattern names no base of its own -- `is.<where(> 3)>(x)`
+        // constrains whatever x is. Reading it against the value's type is what
+        // lets a quantified pattern pick the right iterator and a text one
+        // check the kind as well.
+        let want = &attach_patterns(want, have);
+        if !mentions_unresolved(have) && self.accepts(want, have) {
+            return IsTest::Known(true);
+        }
+        let common = self.overlap(have, want);
+        if common.kind == TypeKind::Never {
+            return IsTest::Known(false);
+        }
+        let mut checks = vec![];
+        let read = if is_stable(target) {
+            target.clone()
+        } else {
+            // A test reads the value more than once -- once per field of a
+            // record -- so an expression with effects is read into a name.
+            let span = target.1;
+            let temp = (format!("{}{}", csugar::IS_CHECK, span.start.at_char), span);
+            let read = Node(NodeKind::Access(Box::new(Path::Base(temp.clone()))), span);
+            let check = match is_test_expr(want, &read, &mut checks) {
+                Ok(()) => {
+                    if checks.is_empty() {
+                        NodeKind::Literal(ConstValue::Bool(true))
+                    } else {
+                        and_all(checks)
+                    }
+                }
+                Err(gap) => return self.gap_test(gap),
+            };
+            return IsTest::Check(Node(
+                NodeKind::Do(
+                    Box::new(Block(
+                        [
+                            define_once(temp, target.clone(), span),
+                            break_with(check, span),
+                        ]
+                        .into(),
+                    )),
+                    false,
+                    None,
+                ),
+                span,
+            ));
+        };
+        match is_test_expr(want, &read, &mut checks) {
+            Ok(()) if checks.is_empty() => IsTest::Known(true),
+            Ok(()) => IsTest::Check(Node(and_all(checks), target.1)),
+            Err(gap) => self.gap_test(gap),
+        }
+    }
+
+    fn gap_test(&self, gap: WitnessGap) -> IsTest {
+        match gap {
+            WitnessGap::Impossible => IsTest::Known(false),
+            WitnessGap::Opaque(what) => IsTest::Opaque(what),
+        }
+    }
+
+    /// What two types have in common, as far as the checker can say.
+    ///
+    /// It is a narrowing answer rather than a lattice meet: `any` is whatever
+    /// stands beside it, a union is distributed, and two shapes that cannot be
+    /// told apart statically keep the narrower one.
+    fn overlap(&self, a: &Type, b: &Type) -> Type {
+        if a == b {
+            return a.clone();
+        }
+        if self.accepts(a, b) {
+            return b.clone();
+        }
+        if self.accepts(b, a) {
+            return a.clone();
+        }
+        overlap_types(a, b)
+    }
+
+    /// The fact `is.<T>(x)` contributes to the branch it guards: `x` is the
+    /// part of what it was that is a `T`.
+    fn narrow_is(&mut self, target: &Expr, want: &Type) {
+        let NodeKind::Access(path) = &target.0 else {
+            return;
+        };
+        let Some((root, steps, _)) = member_steps(path) else {
+            return;
+        };
+        let declared = self.declared_type(&root).unwrap_or(Type::Any);
+        let narrowed = if steps.is_empty() {
+            self.overlap(&declared, want)
+        } else {
+            match narrow_by_type_path(&declared, &steps, want) {
+                Some(n) => n,
+                None => return,
+            }
+        };
+        if narrowed.kind == TypeKind::Never {
+            return;
+        }
+        if narrowed == declared {
+            return;
+        }
+        self.tables
+            .pending
+            .push((target.1, Constraint::Is(Subject::Local(root), narrowed)));
+    }
+
     fn concept_truth(&mut self, cond: &Expr, _span: Span, params: &[Box<str>]) -> bool {
         if type_expr_names_type_param(cond, params) {
             return true;
@@ -3857,48 +4090,17 @@ impl<'a> Visitor for TypeCheckerCtx<'a> {
                 if !self.tables.pipe_operands.contains(&stmt.1)
                     && let Node(NodeKind::Access(path), span) = &**callee
                 {
-                    if !self.returns.collect_mode
-                        && let Path::Base((n, _)) = &**path
-                        && n == cpar::IS
-                    {
-                        self.rewrite(stmt, NodeKind::Literal(ConstValue::Bool(true)));
+                    if let Some(rewritten) = self.is_rewrite(stmt, path, args) {
+                        if !self.returns.collect_mode {
+                            self.rewrite(stmt, rewritten);
+                        }
                         return;
                     }
 
-                    if !self.returns.collect_mode
-                        && let Path::Chain(base, PathSuffix::TypeArgs(targs, sp)) = &**path
-                        && let Path::Base((n, _)) = &**base
-                        && n == cpar::IS
-                    {
-                        if targs.len() != 1 {
-                            self.err(
-                                DukaSemanticError::InvalidUsage(
-                                    cpar::IS.into(),
-                                    format!("expected one type argument but got {}", targs.len()),
-                                ),
-                                *sp,
-                            );
-                            return;
+                    if let Some(rewritten) = self.reify_rewrite(stmt, path, args) {
+                        if !self.returns.collect_mode {
+                            self.rewrite(stmt, rewritten);
                         }
-
-                        if args.len() != 1 {
-                            self.err(
-                                DukaSemanticError::InvalidUsage(
-                                    cpar::IS.into(),
-                                    format!("expected one argument but got {}", args.len()),
-                                ),
-                                *sp,
-                            );
-                            return;
-                        }
-
-                        let target_ty = self.resolve_type(&targs[0]);
-                        let target = self.infer_expr(&args[0]);
-
-                        self.rewrite(
-                            stmt,
-                            NodeKind::Literal(ConstValue::Bool(target == target_ty)),
-                        );
                         return;
                     }
 
@@ -6457,6 +6659,12 @@ impl TypeCheckerCtx<'_> {
                     && !self.0.tables.pipe_operands.contains(&expr.1)
                     && let Node(NodeKind::Access(path), span) = &**callee
                 {
+                    // The branch below is checked after its condition, so the
+                    // narrowing has to be waiting before the block is walked.
+                    if let Some((targ, target)) = is_parts(path, args) {
+                        let want = self.0.resolve_type(targ);
+                        self.0.narrow_is(target, &want);
+                    }
                     self.0.infer_call(path, *span, args);
                 }
             }
@@ -6947,12 +7155,16 @@ impl TypeCheckerCtx<'_> {
             return None;
         }
         let ft = &ft.param_view();
-        let vars = Self::signature_vars(ft);
+        // The callee's `T` is not the caller's `T`: the signature is renamed
+        // for this call and the answer renamed back, so a generic callee cannot
+        // capture a name from the scope it is called in.
+        let (fresh, back) = solver::freshen(ft);
+        let vars = Self::signature_vars(&fresh);
         let mut solver = Solver::new(vars.clone())
             .with_objects(self.env.objects)
             .with_fn_types(self.env.strict.fn_types);
         let actuals = self.constrain_arguments(
-            ft,
+            &fresh,
             arg_types,
             args_var_arg,
             args,
@@ -6960,23 +7172,28 @@ impl TypeCheckerCtx<'_> {
             &mut solver,
             call_span,
         );
-        let solution = solver.solve(given, call_span);
-        self.report_solution(solution);
-        self.check_generic_args(&ft.params, &actuals, args, solution);
+        let solved = solver.solve(given, call_span);
+        // The returns are read while the names are still distinct: `T` in a
+        // solved value may be the caller's, and expanding it as the callee's
+        // variable would turn `[SSS<T>]` into `SSS<[SSS<T>]>`.
+        let mut multi = solved.returns_of(&fresh);
+        let mut solution = solved.clone();
+        solution.rename_back(&back);
+        self.report_solution(&solution);
+        self.check_generic_args(&ft.params, &actuals, args, &solution);
         // A member reached through a value has no declaration beside its
         // signature, so the solved variables are read off the signature itself.
         // That is what lets a hover on `push` say what `T` was this time.
-        self.record_signature_bindings(call_span, ft, solution);
+        self.record_signature_bindings(call_span, ft, &solution);
         if let Some(decl) = self.decl_of(ft) {
-            let (concepts, matched) = self.discharge_where(&decl.constraints, solution, call_span);
-            self.record_bindings(call_span, &decl, solution, &concepts, &matched);
-            self.apply_ensure(&decl, &ft.params, args, solution, call_span);
+            let (concepts, matched) = self.discharge_where(&decl.constraints, &solution, call_span);
+            self.record_bindings(call_span, &decl, &solution, &concepts, &matched);
+            self.apply_ensure(&decl, &ft.params, args, &solution, call_span);
         }
-        let mut multi = solution.returns_of(ft);
         if let Some(name) = name
             && let Some(rules) = self.env.builtin_rules.get(name).cloned()
         {
-            self.apply_builtin_rules(&rules, &ft.params, args, solution, call_span, &mut multi);
+            self.apply_builtin_rules(&rules, &ft.params, args, &solution, call_span, &mut multi);
         }
         Some(multi)
     }
@@ -7059,6 +7276,27 @@ impl TypeCheckerCtx<'_> {
             return Some(self.infer_callish(callish, args, call_span));
         }
 
+        // `reify.<T>()` is the value T names, or a validator for the set it
+        // describes. The rewrite replaces the call after checking, so the type
+        // has to be the one the replacement will have.
+        if args.is_empty()
+            && let Some((targ, _)) = reify_parts(path)
+        {
+            let ty = self.resolve_type(targ);
+            return Some((vec![reified_type(&ty)], None));
+        }
+
+        // `is.<T>(x)` answers whether x is a T. What it *narrows* is the
+        // branch's business, recorded by the walk; the call itself is a bool.
+        if matches!(path, Path::Base((n, _)) if n == cpar::IS)
+            || is_parts(path, args).is_some()
+            || matches!(path, Path::Chain(base, PathSuffix::TypeArgs(..))
+                if matches!(base.as_ref(), Path::Base((n, _)) if n == cpar::IS))
+        {
+            let _ = self.infer_expr_list(args);
+            return Some((vec![Type::Bool], None));
+        }
+
         let (arg_types, args_var_arg) = self.infer_expr_list(args);
         let call_span = call_span.cover(path.get_span());
         match &(path) {
@@ -7119,12 +7357,15 @@ impl TypeCheckerCtx<'_> {
                 }
 
                 let ft = ft.param_view();
-                let vars = Self::signature_vars(&ft);
+                // Renamed for this call: the callee's `T` and the caller's `T`
+                // are different variables that happen to share a name.
+                let (fresh, back) = solver::freshen(&ft);
+                let vars = Self::signature_vars(&fresh);
                 let mut solver = solver::Solver::new(vars.clone())
                     .with_objects(self.env.objects)
                     .with_fn_types(self.env.strict.fn_types);
                 let actuals = self.constrain_arguments(
-                    &ft,
+                    &fresh,
                     &arg_types,
                     args_var_arg.as_deref(),
                     args,
@@ -7132,16 +7373,21 @@ impl TypeCheckerCtx<'_> {
                     &mut solver,
                     call_span,
                 );
-                let solution = solver.solve(vec![], call_span);
+                let solved = solver.solve(vec![], call_span);
+                // Read before the names are folded back: the answer may hold
+                // the caller's `T` beside the callee's, and only the fresh
+                // names tell them apart.
+                let mut returns = solved.returns_of(&fresh);
+                let mut solution = solved.clone();
+                solution.rename_back(&back);
 
-                self.report_solution(solution);
-                let mut returns = solution.returns_of(&ft);
+                self.report_solution(&solution);
                 if let Some(decl) = &decl {
                     // a declaration beside the signature is checked against
                     // what the variables solved to, so the argument has to fit
                     // the type it was given
-                    self.check_generic_args(&ft.params, &actuals, args, solution);
-                    self.apply_ensure(decl, &ft.params, args, solution, call_span);
+                    self.check_generic_args(&ft.params, &actuals, args, &solution);
+                    self.apply_ensure(decl, &ft.params, args, &solution, call_span);
                     // the call reads its own `where`: the solution answers the
                     // variables, a `type` clause is evaluated here, and the
                     // return annotation is read in that same scope. A generic
@@ -7155,7 +7401,7 @@ impl TypeCheckerCtx<'_> {
                             .insert(name.clone(), ty.clone());
                     }
                     let (concepts, matched) =
-                        self.discharge_where(&decl.constraints, solution, call_span);
+                        self.discharge_where(&decl.constraints, &solution, call_span);
                     if let Some(r) = &decl.returns {
                         let tys = r
                             .tys
@@ -7190,18 +7436,18 @@ impl TypeCheckerCtx<'_> {
                         returns = (tys, var_arg);
                     }
                     self.scopes.types.pop();
-                    self.record_bindings(call_span, decl, solution, &concepts, &matched);
+                    self.record_bindings(call_span, decl, &solution, &concepts, &matched);
                 } else {
                     // a signature on its own is checked as it is written: the
                     // parameters that name a variable are the solver's business
-                    self.check_generic_args(&ft.params, &actuals, args, solution);
+                    self.check_generic_args(&ft.params, &actuals, args, &solution);
                 }
                 if let Some(rules) = rules {
                     self.apply_builtin_rules(
                         &rules,
                         &ft.params,
                         args,
-                        solution,
+                        &solution,
                         call_span,
                         &mut returns,
                     );
@@ -7271,13 +7517,16 @@ impl TypeCheckerCtx<'_> {
                         // The variables are the ones the signature declares, and they
                         // are solved for the same way wherever the signature came from.
                         let ft = ft.param_view();
-                        let vars = Self::signature_vars(&ft);
+                        // Renamed for this call, so the callee's `T` cannot be read
+                        // as the `T` of the scope the call is written in.
+                        let (fresh, back) = solver::freshen(&ft);
+                        let vars = Self::signature_vars(&fresh);
                         let mut solver = solver::Solver::new(vars.clone())
                             .with_objects(self.env.objects)
                             .with_fn_types(self.env.strict.fn_types);
-                        let actuals = self.literal_actuals(&ft.params, &arg_types, args, &vars);
+                        let actuals = self.literal_actuals(&fresh.params, &arg_types, args, &vars);
                         self.constrain_arguments(
-                            &ft,
+                            &fresh,
                             &arg_types,
                             args_var_arg.as_deref(),
                             args,
@@ -7285,27 +7534,33 @@ impl TypeCheckerCtx<'_> {
                             &mut solver,
                             call_span,
                         );
-                        let solution = solver.solve(given, call_span);
-                        self.report_solution(solution);
+                        let solved = solver.solve(given, call_span);
+                        // Read before the names are folded back: the answer may
+                        // hold the caller's `T` beside the callee's, and only the
+                        // fresh names tell them apart.
+                        let returns_from_sig = solved.returns_of(&fresh);
+                        let mut solution = solved.clone();
+                        solution.rename_back(&back);
+                        self.report_solution(&solution);
                         if let Some(decl) = &decl {
                             // a declaration beside the signature is checked against
                             // what the variables solved to, so the argument has to fit
                             // the type it was given
-                            self.check_generic_args(&ft.params, &actuals, args, solution);
-                            self.apply_ensure(decl, &ft.params, args, solution, call_span);
+                            self.check_generic_args(&ft.params, &actuals, args, &solution);
+                            self.apply_ensure(decl, &ft.params, args, &solution, call_span);
                             // the `where` is discharged first because a concept is one of the
                             // obligations the answer has to list, and reading it is the only
                             // way to know which of them this call actually discharged
                             let (concepts, matched) =
-                                self.discharge_where(&decl.constraints, solution, call_span);
-                            self.record_bindings(call_span, decl, solution, &concepts, &matched);
+                                self.discharge_where(&decl.constraints, &solution, call_span);
+                            self.record_bindings(call_span, decl, &solution, &concepts, &matched);
                         } else {
                             // a signature on its own is checked as it is written: the
                             // parameters that name a variable are the solver's business
                             self.check_args(&ft.params, &actuals, args, call_span);
                         }
 
-                        Some(solver.returns_of(&ft))
+                        Some(returns_from_sig)
                     }
                     _ => Some((vec![Type::Any], None)),
                 }
@@ -8409,7 +8664,13 @@ fn negate_pattern(pat: &Pattern) -> Option<Type> {
             mul: -1.0,
             add: 0.0,
         },
-        Pred::Text(_) | Pred::Quant(..) => return None,
+        Pred::Text(_)
+        | Pred::Quant(..)
+        | Pred::All(_)
+        | Pred::Any(_)
+        | Pred::Member(_)
+        | Pred::NotMember(_)
+        | Pred::Field(..) => return None,
     };
     apply_pattern_linear(pat, pat.base.clone(), linear)
 }
@@ -8506,6 +8767,642 @@ fn member_matches_typeof(t: &Type, kind: &str) -> bool {
 
 /// The root name a path stands on, the literal keys down to the member, and
 /// whether a `?` nil-check sits in the chain; any other suffix answers nothing.
+/// The type argument and the value argument of `is.<T>(x)`, when both were
+/// written exactly once. A call that is not an `is`, or that was written with
+/// the wrong number of parts, is not this.
+fn is_parts<'p, 'a>(path: &'p Path, args: &'a [Expr]) -> Option<(&'p TypeDesc, &'a Expr)> {
+    let Path::Chain(base, PathSuffix::TypeArgs(targs, _)) = path else {
+        return None;
+    };
+    let Path::Base((name, _)) = base.as_ref() else {
+        return None;
+    };
+    if name != cpar::IS {
+        return None;
+    }
+    match (&targs[..], args) {
+        ([targ], [arg]) => Some((targ, arg)),
+        _ => None,
+    }
+}
+
+/// The type argument of `reify.<T>`, with the span of the name.
+fn reify_parts(path: &Path) -> Option<(&TypeDesc, Span)> {
+    let Path::Chain(base, PathSuffix::TypeArgs(targs, sp)) = path else {
+        return None;
+    };
+    let Path::Base((name, _)) = base.as_ref() else {
+        return None;
+    };
+    if name != cpar::REIFY {
+        return None;
+    }
+    match &targs[..] {
+        [targ] => Some((targ, *sp)),
+        _ => None,
+    }
+}
+
+/// What `reify.<T>()` is: the value of a literal type, and a validator for
+/// anything else.
+///
+/// The validator takes what the type constrains -- a pattern's base, not the
+/// pattern itself -- because proving the pattern is the validator's job, not
+/// its caller's.
+fn reified_type(ty: &Type) -> Type {
+    match &ty.kind {
+        TypeKind::Literal(cv) => cv.type_of(),
+        TypeKind::Nil => Type::Nil,
+        _ => {
+            let param = ty.pattern().map(|p| p.base).unwrap_or_else(|| ty.clone());
+            Type::Function(Some(FunctionType {
+                params: [param].into(),
+                returns: [Type::Bool].into(),
+                ..Default::default()
+            }))
+        }
+    }
+}
+
+/// `function(x) return <check> end`, the value a reified set becomes.
+fn validator(param: (String, Span), check: Expr, span: Span) -> NodeKind {
+    NodeKind::Function(
+        FuncBody(
+            [Param::Named(param, None, None)].into(),
+            [].into(),
+            None,
+            [].into(),
+            Box::new(Block(
+                [Node(NodeKind::Return([check].into(), false), span)].into(),
+            )),
+        ),
+        [].into(),
+    )
+}
+
+/// Whether reading the expression twice reads it the same way. A name or a
+/// literal has no effects; a call may.
+fn is_stable(expr: &Expr) -> bool {
+    matches!(expr.0, NodeKind::Access(_) | NodeKind::Literal(_))
+}
+
+/// `local name = value`
+fn define_once(name: (String, Span), value: Expr, span: Span) -> Node {
+    Node(
+        NodeKind::Define(
+            [((name, [].into(), None), span)].into(),
+            [value].into(),
+            false,
+            false,
+        ),
+        span,
+    )
+}
+
+/// `break value`
+fn break_with(value: NodeKind, span: Span) -> Node {
+    Node(
+        NodeKind::Break(None, [Node(value, span)].into(), false),
+        span,
+    )
+}
+
+/// The conjunction of the checks, or the single one when there is only it.
+fn and_all(mut checks: Vec<Expr>) -> NodeKind {
+    let mut acc = checks.remove(0);
+    for next in checks {
+        let span = acc.1.cover(next.1);
+        acc = Node(
+            NodeKind::Binary(Box::new(acc), Box::new(next), BinOp::And),
+            span,
+        );
+    }
+    acc.0
+}
+
+/// The disjunction of the checks. Nothing to check is no reason to refuse:
+/// an empty one is a test that always passes.
+fn or_all(mut checks: Vec<Expr>) -> Expr {
+    let Some(mut acc) = checks.pop() else {
+        return Node(NodeKind::Literal(ConstValue::Bool(true)), Span::EMPTY);
+    };
+    for next in checks {
+        let span = acc.1.cover(next.1);
+        acc = Node(
+            NodeKind::Binary(Box::new(acc), Box::new(next), BinOp::Or),
+            span,
+        );
+    }
+    acc
+}
+
+/// Whether the type is something the checker cannot see through: an escape
+/// hatch, a type parameter, or a variable the solver has not filled in.
+fn mentions_unresolved(t: &Type) -> bool {
+    match &t.kind {
+        TypeKind::Any | TypeKind::Unknown | TypeKind::Param(_) | TypeKind::Var(_) => true,
+        TypeKind::Union(us) => us.iter().any(mentions_unresolved),
+        _ => false,
+    }
+}
+
+/// What a runtime type test can see, and what it cannot.
+enum IsTest {
+    /// The checker already knows the answer.
+    Known(bool),
+    /// The runtime can tell, and this is the test.
+    Check(Expr),
+    /// Nothing at runtime tells `what` apart from a value that is not it.
+    Opaque(Box<str>),
+}
+
+/// The part of a type a runtime test cannot see.
+enum WitnessGap {
+    /// No value is of this type.
+    Impossible,
+    /// This part has no runtime representation.
+    Opaque(Box<str>),
+}
+
+/// Builds into `out` the checks that are true exactly when the value is of
+/// `ty`, as far as the runtime can tell.
+///
+/// What the runtime holds is a value's kind, a userdata's name, a literal, and
+/// the table behind a record -- so those are what a test can ask. A type
+/// parameter, an unresolved variable and a recursive alias are erased, and a
+/// test that pretended otherwise would answer for a type it never saw.
+fn is_test_expr(ty: &Type, target: &Expr, out: &mut Vec<Expr>) -> Result<(), WitnessGap> {
+    if ty.is_nilable() {
+        let (core, _) = ty.strip_nilability();
+        let mut inner = vec![];
+        match is_test_expr(&core, target, &mut inner) {
+            Ok(()) => {
+                inner.push(Node(type_to_checker(Type::Nil, target.clone()), target.1));
+                out.push(or_all(inner));
+                return Ok(());
+            }
+            Err(WitnessGap::Impossible) => {
+                out.push(Node(type_to_checker(Type::Nil, target.clone()), target.1));
+                return Ok(());
+            }
+            Err(gap) => return Err(gap),
+        }
+    }
+    // A pattern is a set of values, and it is carried beside the kind rather
+    // than in it: `int & > 5` is an int that also satisfies the predicate. The
+    // kind check alone would accept every int, so the predicate is asked too.
+    for mark in ty.modifiers.marks() {
+        if let TypeMark::Pattern(pred) = mark {
+            out.push(pred_check(pred, target, ty)?);
+        }
+    }
+    match &ty.kind {
+        // The escape hatch accepts everything, so there is nothing to check.
+        TypeKind::Any | TypeKind::Unknown => Ok(()),
+        TypeKind::Never => Err(WitnessGap::Impossible),
+        TypeKind::Param(name) => Err(WitnessGap::Opaque(
+            format!("the type parameter `{name}`").into_boxed_str(),
+        )),
+        TypeKind::Var(_) => Err(WitnessGap::Opaque("an unresolved type variable".into())),
+        TypeKind::Recursive(_) => Err(WitnessGap::Opaque("a recursive type".into())),
+        TypeKind::Ext(_) => Err(WitnessGap::Opaque("a type-level value".into())),
+        TypeKind::Union(members) => {
+            // The test is "any member", so every member has to be testable:
+            // one that is not would make the whole test accept its values.
+            let mut any = vec![];
+            for member in members {
+                let mut one = vec![];
+                is_test_expr(member, target, &mut one)?;
+                if one.is_empty() {
+                    return Ok(());
+                }
+                any.push(or_all(one));
+            }
+            out.push(or_all(any));
+            Ok(())
+        }
+        TypeKind::Record(fields, _) => {
+            out.push(Node(
+                type_to_checker(Type::Table(None, None, None), target.clone()),
+                target.1,
+            ));
+            for (key, field) in fields {
+                let read = field_read(target, key)?;
+                is_test_expr(field, &read, out)?;
+            }
+            Ok(())
+        }
+        TypeKind::Tuple(items, _) => {
+            out.push(Node(
+                type_to_checker(Type::Array(None), target.clone()),
+                target.1,
+            ));
+            for (i, item) in items.iter().enumerate() {
+                let read = index_read(target, i)?;
+                is_test_expr(item, &read, out)?;
+            }
+            Ok(())
+        }
+        // The runtime sees the table behind these, and nothing that says
+        // which object or enum it is. That is the whole test there is.
+        TypeKind::Object { .. } | TypeKind::Enum { .. } | TypeKind::Table(..) => {
+            out.push(Node(
+                type_to_checker(Type::Table(None, None, None), target.clone()),
+                target.1,
+            ));
+            Ok(())
+        }
+        TypeKind::Nil
+        | TypeKind::Bool
+        | TypeKind::Int
+        | TypeKind::Float
+        | TypeKind::String
+        | TypeKind::Array(_)
+        | TypeKind::Function(_)
+        | TypeKind::Coroutine
+        | TypeKind::UserData { .. }
+        | TypeKind::Literal(_) => {
+            out.push(Node(type_to_checker(ty.clone(), target.clone()), target.1));
+            Ok(())
+        }
+    }
+}
+
+/// The runtime check for one pattern predicate, or the reason there is none.
+///
+/// A pattern already describes what the runtime can ask: a numeric set, a
+/// length, a substring. What it cannot ask -- a regex without the engine, a
+/// quantified pattern without a loop -- is reported instead of being answered
+/// with a kind check that would accept too much.
+fn pred_check(pred: &Pred, target: &Expr, target_ty: &Type) -> Result<Expr, WitnessGap> {
+    match pred {
+        Pred::All(parts) => {
+            let checks = parts
+                .iter()
+                .map(|p| pred_check(p, target, target_ty))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(and_checks(checks))
+        }
+        Pred::Any(parts) => {
+            let checks = parts
+                .iter()
+                .map(|p| pred_check(p, target, target_ty))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(or_checks(checks))
+        }
+        Pred::Int(np) => Ok(or_checks(int_alternatives(np, target))),
+        Pred::Num(np) => Ok(or_checks(num_alternatives(np, target))),
+        Pred::Text(tp) => text_check(tp, target),
+        Pred::Quant(q, inner) => quant_check(*q, inner, target, target_ty),
+        Pred::Member(name) => {
+            let read = field_read(target, &member_key(name))?;
+            Ok(compare(&read, ConstValue::Nil, BinOp::NotEqual))
+        }
+        Pred::NotMember(name) => {
+            let read = field_read(target, &member_key(name))?;
+            Ok(compare(&read, ConstValue::Nil, BinOp::Equal))
+        }
+        Pred::Field(name, inner) => {
+            let read = field_read(target, &member_key(name))?;
+            let field_ty = target_ty.field(name).unwrap_or(Type::Any);
+            let check = pred_check(inner, &read, &field_ty)?;
+            // A member that is not there is not a value the field predicate
+            // can read: `x.a > 0` on a missing `a` would compare nil with a
+            // number. Absence fails the predicate instead.
+            Ok(and_checks(vec![
+                compare(&read, ConstValue::Nil, BinOp::NotEqual),
+                check,
+            ]))
+        }
+    }
+}
+
+fn member_key(name: &str) -> ConstValue {
+    ConstValue::String(name.as_bytes().to_vec().into_boxed_slice())
+}
+
+/// A pattern written on its own stands for a predicate and no base. What it
+/// constrains is the value it is tested against, so the base is taken from
+/// there while the predicate is kept.
+fn attach_patterns(want: &Type, have: &Type) -> Type {
+    if !matches!(want.kind, TypeKind::Any) || want.modifiers.marks().is_empty() {
+        return want.clone();
+    }
+    let mut merged = have.clone();
+    for mark in want.modifiers.marks() {
+        merged.modifiers.push_mark(mark.clone());
+    }
+    merged
+}
+
+/// What one element of a container is, as far as the checker knows.
+fn element_of(t: &Type) -> Type {
+    match &t.kind {
+        TypeKind::Array(Some(elem)) => (**elem).clone(),
+        TypeKind::Array(None) => Type::Any,
+        TypeKind::Table(_, Some(value), _) => (**value).clone(),
+        TypeKind::Tuple(items, rest) => {
+            let mut all: Vec<Type> = items.clone();
+            if let Some(rest) = rest {
+                all.push((**rest).clone());
+            }
+            Type::from_union_kept(all)
+        }
+        _ => Type::Any,
+    }
+}
+
+fn literal(value: ConstValue, span: Span) -> Expr {
+    Node(NodeKind::Literal(value), span)
+}
+
+fn compare(target: &Expr, value: ConstValue, op: BinOp) -> Expr {
+    let span = target.1;
+    Node(
+        NodeKind::Binary(Box::new(target.clone()), Box::new(literal(value, span)), op),
+        span,
+    )
+}
+
+fn and_checks(checks: Vec<Expr>) -> Expr {
+    let mut checks = checks.into_iter();
+    let Some(mut acc) = checks.next() else {
+        return literal(ConstValue::Bool(true), Span::EMPTY);
+    };
+    for next in checks {
+        let span = acc.1.cover(next.1);
+        acc = Node(
+            NodeKind::Binary(Box::new(acc), Box::new(next), BinOp::And),
+            span,
+        );
+    }
+    acc
+}
+
+fn or_checks(checks: Vec<Expr>) -> Expr {
+    let mut checks = checks.into_iter();
+    let Some(mut acc) = checks.next() else {
+        return literal(ConstValue::Bool(false), Span::EMPTY);
+    };
+    for next in checks {
+        let span = acc.1.cover(next.1);
+        acc = Node(
+            NodeKind::Binary(Box::new(acc), Box::new(next), BinOp::Or),
+            span,
+        );
+    }
+    acc
+}
+
+/// One alternative per range or single value the numeric set accepts. A range
+/// is stored open at both ends, so its check is `x > lo and x < hi`; the
+/// inclusive ends are already in the set as singles.
+fn int_alternatives(np: &NumPred<DukaInt>, target: &Expr) -> Vec<Expr> {
+    let (ranges, singles) = np.members();
+    let mut out: Vec<Expr> = singles
+        .into_iter()
+        .map(|s| compare(target, ConstValue::Int(s), BinOp::Equal))
+        .collect();
+    for (lo, hi) in ranges {
+        let mut bounds = vec![];
+        if let Some(lo) = lo {
+            bounds.push(compare(target, ConstValue::Int(lo), BinOp::Greater));
+        }
+        if let Some(hi) = hi {
+            bounds.push(compare(target, ConstValue::Int(hi), BinOp::Less));
+        }
+        out.push(and_checks(bounds));
+    }
+    out
+}
+
+fn num_alternatives(np: &NumPred<DukaFloatWrapper>, target: &Expr) -> Vec<Expr> {
+    let (ranges, singles) = np.members();
+    let mut out: Vec<Expr> = singles
+        .into_iter()
+        .map(|s| compare(target, ConstValue::Float(s.0), BinOp::Equal))
+        .collect();
+    for (lo, hi) in ranges {
+        let mut bounds = vec![];
+        if let Some(lo) = lo {
+            bounds.push(compare(target, ConstValue::Float(lo.0), BinOp::Greater));
+        }
+        if let Some(hi) = hi {
+            bounds.push(compare(target, ConstValue::Float(hi.0), BinOp::Less));
+        }
+        out.push(and_checks(bounds));
+    }
+    out
+}
+
+fn text_check(tp: &TextPred, target: &Expr) -> Result<Expr, WitnessGap> {
+    let span = target.1;
+    Ok(match tp {
+        // `string.len` counts characters, which is what the checker's length
+        // predicate counts as well; `#` counts bytes.
+        TextPred::Len(np) => {
+            let len = Node(
+                NodeKind::Call(
+                    Box::new(Node(
+                        NodeKind::Access(Box::new(Path::Chain(
+                            Box::new(Path::Base(("string".to_owned(), span))),
+                            PathSuffix::Dot(("len".to_owned(), span)),
+                        ))),
+                        span,
+                    )),
+                    [target.clone()].into(),
+                ),
+                span,
+            );
+            or_checks(int_alternatives(np, &len))
+        }
+        TextPred::Has(part) => {
+            compare(&string_find(target, part), ConstValue::Nil, BinOp::NotEqual)
+        }
+        TextPred::Starts(part) => {
+            compare(&string_find(target, part), ConstValue::Int(0), BinOp::Equal)
+        }
+        TextPred::Ends(_) | TextPred::Regex(_) => {
+            return Err(WitnessGap::Opaque(
+                format!("the pattern `{tp}`").into_boxed_str(),
+            ));
+        }
+        TextPred::And(items) => and_checks(
+            items
+                .iter()
+                .map(|p| text_check(p, target))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        TextPred::Or(items) => or_checks(
+            items
+                .iter()
+                .map(|p| text_check(p, target))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        TextPred::Not(inner) => Node(
+            NodeKind::Unary(Box::new(text_check(inner, target)?), UnOp::Not),
+            span,
+        ),
+    })
+}
+
+fn string_find(target: &Expr, part: &str) -> Expr {
+    let span = target.1;
+    let callee = Node(
+        NodeKind::Access(Box::new(Path::Chain(
+            Box::new(Path::Base(("string".to_owned(), span))),
+            PathSuffix::Dot(("find".to_owned(), span)),
+        ))),
+        span,
+    );
+    Node(
+        NodeKind::Call(
+            Box::new(callee),
+            [
+                target.clone(),
+                literal(
+                    ConstValue::String(part.as_bytes().to_vec().into_boxed_slice()),
+                    span,
+                ),
+            ]
+            .into(),
+        ),
+        span,
+    )
+}
+
+/// A quantified pattern is a loop: every element has to satisfy the inner one,
+/// or one of them has to.
+fn quant_check(
+    q: Quant,
+    inner: &Pred,
+    target: &Expr,
+    target_ty: &Type,
+) -> Result<Expr, WitnessGap> {
+    let span = target.1;
+    let ok = ("ok".to_owned(), span);
+    let elem = ("v".to_owned(), span);
+    let elem_read = Node(NodeKind::Access(Box::new(Path::Base(elem.clone()))), span);
+    let elem_ty = element_of(target_ty);
+    let inner_check = pred_check(inner, &elem_read, &elem_ty)?;
+    let (cond, value) = match q {
+        Quant::ForAll => (
+            Node(NodeKind::Unary(Box::new(inner_check), UnOp::Not), span),
+            ConstValue::Bool(false),
+        ),
+        Quant::Exists => (inner_check, ConstValue::Bool(true)),
+    };
+    let assign = Node(
+        NodeKind::Assign(
+            [Path::Base(ok.clone())].into(),
+            [literal(value, span)].into(),
+        ),
+        span,
+    );
+    let stop = Node(NodeKind::Break(None, [].into(), false), span);
+    let guard = Node(
+        NodeKind::If(If(
+            IfClause(Box::new(Block([assign, stop].into())), Box::new(cond)),
+            [].into(),
+            None,
+        )),
+        span,
+    );
+    // A generic loop walks an iterator, not a container. `ipairs` reads an
+    // array (or the array part of a table) and `pairs` reads a table, and the
+    // static type says which the target is.
+    let reader = if matches!(target_ty.kind, TypeKind::Array(_) | TypeKind::Tuple(..)) {
+        "ipairs"
+    } else {
+        "pairs"
+    };
+    let iter = Node(
+        NodeKind::Call(
+            Box::new(Node(
+                NodeKind::Access(Box::new(Path::Base((reader.to_owned(), span)))),
+                span,
+            )),
+            [target.clone()].into(),
+        ),
+        span,
+    );
+    let walk = Node(
+        NodeKind::ForGeneric(
+            [Path::Base(("_".to_owned(), span)), Path::Base(elem)].into(),
+            [iter].into(),
+            Box::new(Block([guard].into())),
+            false,
+            None,
+        ),
+        span,
+    );
+    let init = Node(
+        NodeKind::Define(
+            [((ok.clone(), [].into(), None), span)].into(),
+            [literal(ConstValue::Bool(q == Quant::ForAll), span)].into(),
+            false,
+            false,
+        ),
+        span,
+    );
+    let answer = Node(
+        NodeKind::Break(
+            None,
+            [Node(NodeKind::Access(Box::new(Path::Base(ok))), span)].into(),
+            false,
+        ),
+        span,
+    );
+    Ok(Node(
+        NodeKind::Do(Box::new(Block([init, walk, answer].into())), false, None),
+        span,
+    ))
+}
+
+/// `target.key`, keeping whatever path the target already was.
+fn field_read(target: &Expr, key: &ConstValue) -> Result<Expr, WitnessGap> {
+    let span = target.1;
+    let suffix = match key {
+        ConstValue::String(name)
+            if name
+                .first()
+                .is_some_and(|b| duka_shared::utils::is_valid_ident(*b, true))
+                && name
+                    .iter()
+                    .all(|b| duka_shared::utils::is_valid_ident(*b, false)) =>
+        {
+            PathSuffix::Dot((String::from_utf8_lossy(name).into_owned(), span))
+        }
+        _ => PathSuffix::Index(Box::new(Node(NodeKind::Literal(key.clone()), span))),
+    };
+    match &target.0 {
+        NodeKind::Access(path) => Ok(Node(
+            NodeKind::Access(Box::new(Path::Chain(path.clone(), suffix))),
+            span,
+        )),
+        _ => Err(WitnessGap::Opaque(
+            "a field of a value that is not a name".into(),
+        )),
+    }
+}
+
+fn index_read(target: &Expr, i: usize) -> Result<Expr, WitnessGap> {
+    let span = target.1;
+    let suffix = PathSuffix::Index(Box::new(Node(
+        NodeKind::Literal(ConstValue::Int(i as i64)),
+        span,
+    )));
+    match &target.0 {
+        NodeKind::Access(path) => Ok(Node(
+            NodeKind::Access(Box::new(Path::Chain(path.clone(), suffix))),
+            span,
+        )),
+        _ => Err(WitnessGap::Opaque(
+            "an element of a value that is not a name".into(),
+        )),
+    }
+}
+
 fn member_steps(path: &Path) -> Option<(Box<str>, Box<[ConstValue]>, bool)> {
     let mut steps: Vec<ConstValue> = vec![];
     let mut nil_checked = false;
@@ -9055,6 +9952,73 @@ fn narrow_by_typeof_path(
         return Some(base.clone());
     }
     write_pos(base, key, &inner)
+}
+
+/// The `is` counterpart of [`narrow_by_typeof_path`]: it narrows the member a
+/// path reaches to what it has in common with `want`, and hands the holder
+/// back rebuilt around it.
+fn narrow_by_type_path(base: &Type, steps: &[ConstValue], want: &Type) -> Option<Type> {
+    if let TypeKind::Union(us) = &base.kind {
+        let nil = base.is_nilable();
+        let mut kept: Vec<Type> = us
+            .iter()
+            .filter_map(|m| match narrow_by_type_path(m, steps, want) {
+                Some(narrowed) if narrowed.kind == TypeKind::Never => None,
+                Some(narrowed) => Some(narrowed),
+                None => Some(m.clone()),
+            })
+            .collect();
+        if nil {
+            kept.push(Type::Nil);
+        }
+        return Some(Type::from_union_kept(kept));
+    }
+    let (key, rest) = steps.split_first()?;
+    let pos = element_type_at(base, key)?;
+    if rest.is_empty() {
+        let narrowed = overlap_types(&pos, want);
+        if narrowed == Type::Never {
+            return Some(Type::Never);
+        }
+        return match write_pos(base, key, &narrowed) {
+            Some(written) => Some(written),
+            None => Some(base.clone()),
+        };
+    }
+    let inner = narrow_by_type_path(&pos, rest, want)?;
+    if inner == Type::Never {
+        return Some(Type::Never);
+    }
+    if inner == pos {
+        return Some(base.clone());
+    }
+    write_pos(base, key, &inner)
+}
+
+/// [`TypeCheckerCtx::overlap`] without a checker: the union distribution and
+/// the `any`/`unknown` cases, which are all a member walk needs.
+fn overlap_types(a: &Type, b: &Type) -> Type {
+    if a == b {
+        return a.clone();
+    }
+    match (&a.kind, &b.kind) {
+        (TypeKind::Union(us), _) => Type::from_union_kept(
+            us.iter()
+                .map(|m| overlap_types(m, b))
+                .filter(|m| m.kind != TypeKind::Never)
+                .collect(),
+        ),
+        (_, TypeKind::Union(us)) => Type::from_union_kept(
+            us.iter()
+                .map(|m| overlap_types(a, m))
+                .filter(|m| m.kind != TypeKind::Never)
+                .collect(),
+        ),
+        (TypeKind::Any, _) | (TypeKind::Unknown, _) => b.clone(),
+        (_, TypeKind::Any) | (_, TypeKind::Unknown) => a.clone(),
+        _ if std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind) => a.clone(),
+        _ => Type::Never,
+    }
 }
 
 #[cfg(test)]

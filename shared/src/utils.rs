@@ -1558,7 +1558,7 @@ pub const fn is_valid_ident(b: u8, head: bool) -> bool {
     b.is_ascii_alphabetic() || (b.is_ascii_digit() && !head) || b > 127 || b == b'_'
 }
 
-pub const SUPPORTED_SYMBOLS: &[char] = &['_', '∃', '∀'];
+pub const SUPPORTED_SYMBOLS: &[char] = &['_', '∃', '∀', '∈', '≤', '≥', '≠', '∧', '∨', '¬', '∞'];
 /// ensure that ident is not empty, return `Ok` or `Err` with the invalid character
 ///
 /// # Panic

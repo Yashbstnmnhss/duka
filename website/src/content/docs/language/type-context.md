@@ -23,6 +23,17 @@ type ValueWithNil = Nullable(Value) -- int|nil
 
 A type function is like TypeScript's util type, one argument, returns a type.
 
+:::note
+Generics `<...>` are not allowed in duka's type aliases because in type-context types are first-class values, so "type arguments" are defined in `(...)` for "type functions" like values in value-context. So if you need a type alias with generic, use type function instead.
+
+However, there exists a little difference between type aliases with generics and type functions: normal type functions are opaque, while type aliases are transparent. To reach the same effects, you can use **inline type function** to define a type function which isn't a black box anymore.
+
+```duka
+type function List(T) = [T, List(T)?]
+```
+
+:::
+
 ## Brackets in a type position
 
 Each bracket means one thing, everywhere a type is written:
@@ -102,12 +113,24 @@ applied — not a runtime value.
 
 ## Interaction between the two contexts
 
-- type-context -> value-context: by [annotation](/language/types/#annotations)
+- type-context -> value-context: by [annotation](/language/types/#annotations) for checking proposal, or by `reify.<type_expr>()` for reification proposal.
 - value-context -> type-context: by `type(expr)`
 
 ```duka
 local a = 0
 type B = type(a) -- int
+```
+
+```duka
+type Num = 123
+local b = reify.<Num>() -- b = 123
+```
+
+When `reify` gets a literal type, it will turn the type into value directly. When it gets a complex or type with patterns, `reify` will generate a **validator** function for given type.
+
+```duka
+type Union = 0 | 1
+local is_zero_or_one = reify.<Union>() -- function(any) -> bool
 ```
 
 ## Expressions
@@ -125,7 +148,7 @@ function is `type function() ... end` or `type fn() ...`, which is what enables
 Only `for` (numeric & generic), `while`, `if`, `match` and variable definitions
 & assignments are allowed here.
 
-:::caution[Knowing Issues]
+:::caution[Known Issues]
 `break` and `continue` with **label** are not supported yet in type-context.
 :::
 
@@ -190,7 +213,9 @@ Other supported patterns: constant, compound, guard, not, bind.
 
 ## Concepts
 
-Concepts are type function whose result will be interpreted as boolean value to get `true` or `false`. A normal type function can be used asa a concept, depend on its return value's [truthiness](../expressions#truthiness).
+Concepts are type function whose result will be interpreted as boolean value to get `true` or `false`. A normal type function can be used as a concept, depend on its return value's [truthiness](../expressions#truthiness).
+
+You can mark a type function by `@concept` attribute.
 
 ### `where`
 
@@ -201,6 +226,7 @@ Concept type function can be applied in `where` clause. It will try to call this
 The pseudo function `provide(...)` can attach a constraint to a type parameter in current type function, similar to `ensure ...` return annotation in value-context function.
 
 ```duka
+@concept
 type function Abc(t)
     provide(NonNil(t))
 end
@@ -208,7 +234,31 @@ end
 
 By providing concepts as constraints to certain type parameter, the type checker will memorize them and provide a better checking for type correctness.
 
+If you want to let a concept returns reason message when it failed, you can call pseudo function `fail(...)` in it.
+
+```duka
+@concept
+type function Integral(t)
+    if t == int or t == float then return true end
+    fail("Only accepts int or float")
+end
+```
+
+You can return values from concepts when it succeed, and use `match` clause with destructuring in where clauses side to get its results (if succeed).
+
+```duka
+function add<T>(who: T, other: T): R
+    where match [O, R] = Addable(T),
+          require SameAs(T, O)
+    --...
+end
+```
+
 ## See also
 
-- [types](./types.md) - which are seen as literals in type context
+- [types](../types) - which are seen as literals in type context
 - [type-context](../reference/type-context/) — the standard library side for type context
+
+```
+
+```

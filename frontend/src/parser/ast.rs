@@ -567,6 +567,8 @@ pub enum TypePatternDesc {
     /// `forall <pred>` / `exists <pred>`: quantify the predicate over the
     /// elements of the base container.
     Quant(Quant, Box<TypePatternDesc>, Span),
+    /// `field(name, <pred>)`: the member satisfies the predicate.
+    Field(Box<Expr>, Box<TypePatternDesc>, Span),
 }
 
 impl SpanMut for TypePatternDesc {
@@ -598,6 +600,11 @@ impl SpanMut for TypePatternDesc {
                 inner.span_mut(f);
                 f(s);
             }
+            TypePatternDesc::Field(name, inner, s) => {
+                name.span_mut(f);
+                inner.span_mut(f);
+                f(s);
+            }
         }
     }
 }
@@ -612,7 +619,8 @@ impl TypePatternDesc {
             | TypePatternDesc::Or(_, _, s)
             | TypePatternDesc::Not(_, s)
             | TypePatternDesc::Range(_, _, _, s)
-            | TypePatternDesc::Quant(_, _, s) => *s,
+            | TypePatternDesc::Quant(_, _, s)
+            | TypePatternDesc::Field(_, _, s) => *s,
         }
     }
 }

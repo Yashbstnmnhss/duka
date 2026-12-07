@@ -85,14 +85,15 @@ pub mod cpar {
 
     // Preserved identifiers
     const_str!(
-        [PRESERVED; 7]
+        [PRESERVED; 8]
         REQUIRE = "require",
         TYPEOF = "typeof",
         AS = "as",
         ASCONST = "as_const",
         BANG = "bang",
         ASSERT = "assert",
-        IS = "is"
+        IS = "is",
+        REIFY = "reify"
         // SELF = "self",
         // SUPER = "super"
     );
@@ -110,9 +111,11 @@ pub mod cpar {
 
     const_str!(PAT_LEN_ID = "len");
     const_str!(
-        [TYPE_PATS; 16]
+        [TYPE_PATS; 18]
         PAT_REGEX = "regex",
         PAT_HAS = "has",
+        PAT_MEMBER = "member",
+        PAT_FIELD = "field",
         PAT_STARTS = "starts",
         PAT_ENDS = "ends",
         PAT_LEN_LE = "len_le",

@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
-use duka_shared::dtype::{DukaType, FunctionType, Type, TypeKind, TypeVarBehavior, TypeVarMode};
+use duka_shared::dtype::{
+    DukaType, FunctionType, Type, TypeKind, TypeVar, TypeVarBehavior, TypeVarMode, map_type,
+};
 use duka_shared::errors::Span;
 
 use crate::analyzer::objects::{self, ObjectType};
@@ -70,6 +72,103 @@ pub struct Solution {
     /// the call this solution came from, so a diagnostic can point at the call
     /// rather than at the type parameter's declaration
     pub span: Span,
+}
+
+/// The marker a call's own variables carry.
+///
+/// A signature is written once and called from everywhere, so its `T` and a
+/// `T` in the calling scope are different variables that happen to share a
+/// name. Renaming the callee's for the duration of one solve keeps them apart;
+/// the marker is not something a declaration can spell, so nothing collides.
+const FRESH: char = '\u{1}';
+
+/// [`freshen`]'s name for one variable.
+fn fresh_name(name: &str) -> Box<str> {
+    format!("{name}{FRESH}").into_boxed_str()
+}
+
+fn rename_params(t: &Type, map: &HashMap<Box<str>, Box<str>>) -> Type {
+    let rename_name =
+        |n: &Box<str>| -> Box<str> { map.get(n).cloned().unwrap_or_else(|| n.clone()) };
+    map_type(t, &mut |leaf| match &leaf.kind {
+        TypeKind::Param(n) => map.get(n).map(|n| Type::Param(n.clone())),
+        // A function type keeps its pack names in fields rather than in types,
+        // and a `fn() -> ...Rs` is exactly where a pack is named. The whole
+        // shape is rebuilt here so those fields are renamed with the rest.
+        TypeKind::Function(Some(ft)) => Some(Type::Function(Some(FunctionType {
+            params: ft.params.iter().map(|p| rename_params(p, map)).collect(),
+            required_params: ft.required_params,
+            var_arg: ft.var_arg,
+            var_arg_bind: ft.var_arg_bind.as_ref().map(rename_name),
+            returns: ft.returns.iter().map(|r| rename_params(r, map)).collect(),
+            return_var_arg: ft
+                .return_var_arg
+                .as_deref()
+                .map(|r| Box::new(rename_params(r, map))),
+            return_var_arg_bind: ft.return_var_arg_bind.as_ref().map(rename_name),
+            type_vars: ft
+                .type_vars
+                .iter()
+                .map(|v| TypeVar {
+                    name: rename_name(&v.name),
+                    bound: v.bound.as_deref().map(|b| Box::new(rename_params(b, map))),
+                    default: v
+                        .default
+                        .as_deref()
+                        .map(|d| Box::new(rename_params(d, map))),
+                    behavior: v.behavior,
+                    mode: v.mode,
+                })
+                .collect(),
+            decl: ft.decl.clone(),
+            effects: ft.effects,
+        }))),
+        _ => None,
+    })
+}
+
+/// A signature whose variables are renamed for one call, with the map from
+/// each fresh name back to the declared one.
+///
+/// Solving pairs the callee's formals with the caller's actuals. Both are
+/// written with names, and the same name in both is not the same variable, so
+/// the callee's are renamed first and the answer is renamed back.
+pub fn freshen(ft: &FunctionType) -> (FunctionType, HashMap<Box<str>, Box<str>>) {
+    let mut back = HashMap::new();
+    let mut forward = HashMap::new();
+    for v in ft.type_vars.iter() {
+        let fresh = fresh_name(&v.name);
+        forward.insert(v.name.clone(), fresh.clone());
+        back.insert(fresh, v.name.clone());
+    }
+    if forward.is_empty() {
+        return (ft.clone(), back);
+    }
+    let rename = |t: &Type| rename_params(t, &forward);
+    // A pack's name is a variable too, and the solver files the tail under it.
+    let rename_var = |n: &Box<str>| forward.get(n).cloned().unwrap_or_else(|| n.clone());
+    (
+        FunctionType {
+            params: ft.params.iter().map(rename).collect(),
+            returns: ft.returns.iter().map(rename).collect(),
+            return_var_arg: ft.return_var_arg.as_deref().map(|t| Box::new(rename(t))),
+            var_arg_bind: ft.var_arg_bind.as_ref().map(rename_var),
+            return_var_arg_bind: ft.return_var_arg_bind.as_ref().map(rename_var),
+            type_vars: ft
+                .type_vars
+                .iter()
+                .map(|v| TypeVar {
+                    name: forward[&v.name].clone(),
+                    bound: v.bound.as_deref().map(|t| Box::new(rename(t))),
+                    default: v.default.as_deref().map(|t| Box::new(rename(t))),
+                    behavior: v.behavior,
+                    mode: v.mode,
+                })
+                .collect(),
+            ..ft.clone()
+        },
+        back,
+    )
 }
 
 /// Collects constraints for one generic signature and solves them
@@ -638,6 +737,44 @@ impl<'a> Solver<'a> {
 }
 
 impl Solution {
+    /// Undoes [`freshen`]: the bindings come back under the names the
+    /// declaration wrote, which is what hovers and `where` clauses read.
+    pub fn rename_back(&mut self, back: &HashMap<Box<str>, Box<str>>) {
+        if back.is_empty() {
+            return;
+        }
+        let bindings = std::mem::take(&mut self.bindings);
+        for (name, ty) in bindings {
+            let name = back.get(&name).cloned().unwrap_or(name);
+            self.bindings.insert(name, rename_params(&ty, back));
+        }
+        // A diagnostic names the variable it is about, and the reader knows it
+        // by the name the declaration wrote.
+        for d in self.diagnostics.iter_mut() {
+            match d {
+                Diagnostic::Ambiguous {
+                    name,
+                    first,
+                    second,
+                    ..
+                }
+                | Diagnostic::BoundViolated {
+                    name,
+                    bound: first,
+                    candidate: second,
+                    ..
+                } => {
+                    if let Some(original) = back.get(name) {
+                        *name = original.clone();
+                    }
+                    *first = rename_params(first, back);
+                    *second = rename_params(second, back);
+                }
+                Diagnostic::ArityMismatch { .. } => {}
+            }
+        }
+    }
+
     /// Replaces every variable this solution decided, inside a type.
     ///
     /// A variable the solution says nothing about is left as it is rather than

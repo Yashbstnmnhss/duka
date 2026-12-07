@@ -450,7 +450,7 @@ pub struct GenericBinding {
     pub bound: Option<Box<str>>,
     pub kind: BindingKind,
     /// `value` still structured, so a hover can substitute into a type.
-    pub value_type: Option<std::sync::Arc<duka_shared::dtype::Type>>,
+    pub value_type: Option<Arc<Type>>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopeAnalyzer;

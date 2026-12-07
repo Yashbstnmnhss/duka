@@ -21,6 +21,7 @@ impl RewriteItems {
 pub struct NodeRef(usize);
 
 impl NodeRef {
+    /// Note: this is based on pointer address
     pub fn of(node: &Node) -> Self {
         Self(node as *const Node as usize)
     }
