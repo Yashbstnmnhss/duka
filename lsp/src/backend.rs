@@ -5366,6 +5366,7 @@ return 1
     }
 
     #[test]
+    #[ignore = "Not available in CI"]
     fn a_required_module_does_not_get_a_phantom_type_fn_error() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
